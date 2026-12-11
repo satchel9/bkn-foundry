@@ -3,8 +3,30 @@
 openbkn Go 公共依赖库。回迁自独立仓 `openbkn-ai/bkn-comm-go`，module path 现为
 `github.com/openbkn-ai/bkn-foundry/comm-go`。
 
-开发、构建和测试需要 Go 1.26.0 或更新版本。CI 从本模块的 `go.mod` 读取 Go
-版本；消费者升级到本模块的新版本时，也需要使用 Go 1.26.0 或更新版本。
+开发、构建和测试需要 Go 1.27.4 或更新版本。CI 从本模块的 `go.mod` 读取 Go
+版本；消费者升级到本模块的新版本时，也需要使用 Go 1.27.4 或更新版本。
+
+## JSON 编解码与 Garble 构建
+
+`httperrors`、`rest`、`hydra`、`audit` 和 `crypto` 在普通和 Garble 构建中统一使用
+`github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec`。该包基于 Go 标准库
+`encoding/json/v2`，将解码进空 `any` 的数字保留为 `encoding/json.Number`。
+`rest.HTTPClient` 返回的动态 JSON 数字也使用该类型。解码默认拒绝重复的对象键和无效的
+UTF-8，结构体字段名区分大小写。`UnmarshalDecode` 每次从 `jsontext.Decoder` 读取一个值。
+
+编码时，nil slice 和 map 分别输出 `[]` 和 `{}`。`omitempty` 根据编码后的 JSON 值判断，
+因此 `false` 和 `0` 会保留。需要省略 Go 零值的字段可用 `omitzero`。
+`rest.ReplyError` 遇到旧版可编码的错误详情时会兼容重试，保留原 HTTP 状态码和业务错误码。
+
+例如，在已引用包含该变更的 comm-go 版本的 bkn-safe EE 模块中：
+
+```bash
+CGO_ENABLED=0 garble build -trimpath -tags 'noasm' \
+  -ldflags '-s -w' -o bkn-safe-ee ./cmd/bkn-safe-ee
+```
+
+模块清单仍记录 Gin 的 Sonic 间接依赖，显式设置 `sonic` 构建标签时 Gin 会启用它。
+其他依赖也可能引入 Sonic，可用服务实际使用的构建标签运行 `go list -deps` 检查。
 
 ## 本地联调
 
@@ -14,7 +36,7 @@ openbkn Go 公共依赖库。回迁自独立仓 `openbkn-ai/bkn-comm-go`，modul
 ```bash
 go work init ./comm-go ./adp/bkn/bkn-backend/server
 # 已有 go.work 时，用 go work use 添加需要联调的模块
-go work use ./adp/bkn/ontology-query/server
+go work use ./vega/vega-backend/server
 ```
 
 `go.work` 和 `go.work.sum` 按仓库约定不提交。消费者的 `require` 仍需固定到已发布的
@@ -70,10 +92,14 @@ grep -rlE 'openbkn-ai/bkn-foundry/comm-go v[0-9]' --include=go.mod . | xargs -n1
   `httproute`）共用它来保证「注册只在装配期、必须声明能力与档位、重复键必炸、
   列举稳定排序」这四条。
 - `knversion` —— bkn-backend 因请求里的知识网络版本而拒绝时使用的 7 个错误码及其文案。
-  经 bkn-backend 读取的服务（如 ontology-query）原样返回这些错误码；错误码在一个进程里
+  经 bkn-backend 读取的服务（如 Context Loader）和 bkn-backend 的查询路由原样返回这些错误码；错误码在一个进程里
   只能登记一次，所以由这里统一登记，各服务引用，不再各自声明。
 - 其余（`audit` `common` `crypto` `db` `hydra` `i18n` `logger` `middleware`
   `mq` `otel` `rest`）为回迁前既有的基础设施封装。
+- `rest` 的出向 HTTPS（`NewHTTPClient*`、`NewOpenSearchClient*`）按环境变量决定是否校验证书：
+  `OUTBOUND_TLS_INSECURE_SKIP_VERIFY` 未设或为 `true` 时不校验（与过去一致，默认安装的
+  端点多是自签证书）；设为 `false` 时按系统信任库校验，`OUTBOUND_TLS_CA_FILE` 可追加一份
+  PEM CA。进程内首次建客户端时读取一次。
 
 ### 第三方源码
 

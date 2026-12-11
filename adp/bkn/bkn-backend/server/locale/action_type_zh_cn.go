@@ -11,7 +11,7 @@ var actionTypeZhCN = i18n.I18nMessages{
 	Messages: map[string]string{
 		"BknBackend.ActionType.InvalidParameter.Declarations":                                   "行动类声明不合法。按错误详情修正 aliases 或 lifecycle 后重试。",
 		"BknBackend.ActionType.DeclarationsWouldBeCleared":                                      "本次覆盖会清掉行动类已有的声明。错误详情列出了将被清掉的声明。确认要清掉时，带上 confirm_clear_declarations=true 重新提交；不想清掉时，在文件中保留这些声明。",
-		"BknBackend.ActionType.StillReferenced":                                                 "该行动类仍被同类其他定义的 lifecycle replaced_by 引用。错误详情列出了引用方。先修改或去掉这些引用再删除。",
+		"BknBackend.ActionType.StillReferenced":                                                 "该行动类仍被引用：其他行动类的 lifecycle replaced_by 指向它，或事件类用它处置事件。错误详情列出了引用方。先修改或去掉这些引用再删除。",
 		"BknBackend.ActionType.Duplicated.IDInFile":                                             "存在重复的行动类ID。请检查参数是否正确。",
 		"BknBackend.ActionType.Duplicated.Name":                                                 "存在重复的行动类名称。请检查参数是否正确。",
 		"BknBackend.ActionType.InvalidParameter":                                                "请求参数不合法。请检查参数是否正确。",
@@ -27,7 +27,7 @@ var actionTypeZhCN = i18n.I18nMessages{
 		"BknBackend.ActionType.InternalError.CheckActionTypeIfExistFailed":                      "检查行动类名称是否存在失败。请重试该操作，若再次出现该错误请提交工单或联系技术支持工程师。",
 		"BknBackend.ActionType.InternalError.GetActionTypesByIDsFailed":                         "按ID获取行动类失败。请重试该操作，若再次出现该错误请提交工单或联系技术支持工程师。",
 		"BknBackend.ActionType.InternalError.InsertOpenSearchDataFailed":                        "行动类概念索引插入失败。请重试该操作，若再次出现该错误请提交工单或联系技术支持工程师。",
-		"BknBackend.ActionType.InvalidParameter.Detail.ConditionRequiresObjectType":             "未绑定对象类的行动类不能包含行动条件。",
+		"BknBackend.ActionType.InvalidParameter.Detail.ConditionRequiresObjectType":             "未绑定对象类的行动条件必须声明条件自身的对象类。",
 		"BknBackend.ActionType.InvalidParameter.Detail.PropertyValueRequiresObjectType":         "未绑定对象类的行动类不能从数据属性获取参数值。",
 		"BknBackend.ActionType.InvalidParameter.Detail.ParameterNameRequired":                   "行动类 {{.actionType}} 存在未命名的行动资源参数。",
 		"BknBackend.ActionType.InvalidParameter.Detail.ConditionOperationRequired":              "行动条件必须指定操作符。",

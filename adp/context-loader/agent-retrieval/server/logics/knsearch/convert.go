@@ -10,7 +10,7 @@
 package knsearch
 
 import (
-	"github.com/bytedance/sonic"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/interfaces"
 )
@@ -79,12 +79,12 @@ func retrievalConfigToLocal(cfg any) *interfaces.KnSearchRetrievalConfig {
 	case interfaces.RetrievalConfig:
 		return retrievalConfigStructToLocal(&v)
 	default:
-		data, err := sonic.Marshal(cfg)
+		data, err := jsoncodec.Marshal(cfg)
 		if err != nil {
 			return nil
 		}
 		var local interfaces.KnSearchRetrievalConfig
-		if err := sonic.Unmarshal(data, &local); err != nil {
+		if err := jsoncodec.Unmarshal(data, &local); err != nil {
 			return nil
 		}
 		return &local
@@ -151,7 +151,7 @@ func KnSearchLocalResponseToResp(local *interfaces.KnSearchLocalResponse) *inter
 	resp := &interfaces.KnSearchResp{
 		ObjectTypes:   local.ObjectTypes,
 		RelationTypes: local.RelationTypes,
-		ActionTypes:   local.ActionTypes,
+		Extra:         local.Extra,
 	}
 	// Only bring nodes/message if instance recall is actually done: Schema-only responses remain as is.
 	if len(local.Nodes) > 0 {

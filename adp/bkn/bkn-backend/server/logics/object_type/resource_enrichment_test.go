@@ -15,6 +15,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
+	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	bmock "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces/mock"
 )
@@ -59,7 +60,7 @@ func newResourceSearchService(t *testing.T, visible []string, entries []map[stri
 	ota.EXPECT().GetObjectTypeIDsByKnID(gomock.Any(), gomock.Any(), gomock.Any()).Return(visible, nil).AnyTimes()
 	ps.EXPECT().FilterVisibleResources(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(allowAllPermissionResources).AnyTimes()
-	vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
+	vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
 		Return(&interfaces.DatasetQueryResponse{Entries: entries}, nil)
 	return &objectTypeService{
 		appSetting: &common.AppSetting{},
@@ -100,7 +101,7 @@ func TestSearchObjectTypesReadsResourcesInOneBatch(t *testing.T) {
 		resourceSearchEntry("ot3", "r1"),
 	})
 	// One read for all hits, each resource asked for once; no single reads at all.
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1", "r2"}).
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1", "r2"}, false).
 		Return([]*interfaces.VegaResource{vegaResource("r2"), vegaResource("r1")}, nil).Times(1)
 
 	resp, err := service.SearchObjectTypes(context.Background(), searchQuery())
@@ -128,7 +129,7 @@ func TestSearchObjectTypesFallsBackToSingleReadsWhenBatchIsRefused(t *testing.T)
 		resourceSearchEntry("ot2", "r2"),
 	})
 	// Vega refuses the whole batch when one resource is not viewable; the rest must still enrich.
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1", "r2"}).Return(nil, errors.New("GetResourcesByIDs returned HTTP 403"))
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1", "r2"}, false).Return(nil, errors.New("GetResourcesByIDs returned HTTP 403"))
 	vbs.EXPECT().GetResourceByID(gomock.Any(), "r1").Return(nil, errors.New("GetResourceByID returned HTTP 403"))
 	vbs.EXPECT().GetResourceByID(gomock.Any(), "r2").Return(vegaResource("r2"), nil)
 
@@ -148,7 +149,7 @@ func TestSearchObjectTypesLeavesMissingResourceUnenriched(t *testing.T) {
 		resourceSearchEntry("ot1", "gone"),
 		resourceSearchEntry("ot2", "r2"),
 	})
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"gone", "r2"}).
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"gone", "r2"}, false).
 		Return([]*interfaces.VegaResource{vegaResource("r2")}, nil)
 
 	resp, err := service.SearchObjectTypes(context.Background(), searchQuery())
@@ -166,8 +167,8 @@ func TestFetchObjectTypeResourcesSplitsLargeBatches(t *testing.T) {
 
 	total := vegaResourceBatchSize*2 + 7
 	var batchSizes []int
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, ids []string) ([]*interfaces.VegaResource, error) {
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), gomock.Any(), false).DoAndReturn(
+		func(_ context.Context, ids []string, _ bool) ([]*interfaces.VegaResource, error) {
 			batchSizes = append(batchSizes, len(ids))
 			out := make([]*interfaces.VegaResource, 0, len(ids))
 			for _, id := range ids {
@@ -217,7 +218,7 @@ func TestEnrichObjectTypeIndexStatusesKeepsSummaryEnrichmentLightweight(t *testi
 			ID: "r1", Name: "Stored resource name", Type: interfaces.DATA_SOURCE_TYPE_RESOURCE,
 		},
 	}}
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}).Return(nil, errors.New("batch failed"))
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}, false).Return(nil, errors.New("batch failed"))
 	vbs.EXPECT().GetResourceByID(gomock.Any(), "r1").Return(nil, errors.New("resource read failed"))
 
 	service.enrichObjectTypeIndexStatuses(context.Background(), []*interfaces.ObjectType{objectType})
@@ -255,7 +256,7 @@ func TestEnrichObjectTypeIndexStatusesSkipsDetailEnrichmentAfterSuccessfulRead(t
 			Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Keyword}},
 		}},
 	}
-	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}).
+	vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}, false).
 		Return([]*interfaces.VegaResource{resource}, nil)
 
 	service.enrichObjectTypeIndexStatuses(context.Background(), []*interfaces.ObjectType{objectType})
@@ -293,7 +294,7 @@ func TestProcessObjectTypeDetailsProjectsVegaIndexStatusAndConfiguredFeatures(t 
 	}
 	resource := &interfaces.VegaResource{
 		ID:               "r1",
-		LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		LocalIndexStatus: interfaces.ResourceLocalIndexStatusReadOnly,
 		SchemaDefinition: []*interfaces.Property{
 			{Name: "summary", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Keyword}}},
 			{Name: "fulltext_summary", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Fulltext, RefProperty: "summary"}}},
@@ -306,8 +307,9 @@ func TestProcessObjectTypeDetailsProjectsVegaIndexStatusAndConfiguredFeatures(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if objectType.IndexStatus == nil || objectType.IndexStatus.State != interfaces.ObjectTypeIndexStateAvailable {
-		t.Fatalf("index status = %#v, want available", objectType.IndexStatus)
+	if objectType.IndexStatus == nil || objectType.IndexStatus.State != interfaces.ObjectTypeIndexStateAvailable ||
+		objectType.IndexStatus.SourceStatus != interfaces.ResourceLocalIndexStatusReadOnly {
+		t.Fatalf("index status = %#v, want available with readonly source status", objectType.IndexStatus)
 	}
 	encoded, err := json.Marshal(objectType)
 	if err != nil {
@@ -334,7 +336,7 @@ func TestProcessObjectTypeDetailsKeepsConfiguredFeaturesWhenIndexIsUnavailable(t
 		DataProperties: []*interfaces.DataProperty{{Name: "summary", MappedField: &interfaces.Field{Name: "summary"}}},
 	}}
 	resource := &interfaces.VegaResource{
-		ID: "r1", LocalIndexStatus: "stale",
+		ID: "r1", LocalIndexStatus: interfaces.ResourceLocalIndexStatusStale,
 		SchemaDefinition: []*interfaces.Property{{Name: "summary", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Fulltext}}}},
 	}
 
@@ -343,8 +345,9 @@ func TestProcessObjectTypeDetailsKeepsConfiguredFeaturesWhenIndexIsUnavailable(t
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if objectType.IndexStatus == nil || objectType.IndexStatus.State != interfaces.ObjectTypeIndexStateUnavailable {
-		t.Fatalf("index status = %#v, want unavailable", objectType.IndexStatus)
+	if objectType.IndexStatus == nil || objectType.IndexStatus.State != interfaces.ObjectTypeIndexStateUnavailable ||
+		objectType.IndexStatus.SourceStatus != interfaces.ResourceLocalIndexStatusStale {
+		t.Fatalf("index status = %#v, want unavailable with stale source status", objectType.IndexStatus)
 	}
 	features := objectType.DataProperties[0].IndexFeatures
 	if len(features) != 1 || features[0].Available == nil || *features[0].Available {
@@ -463,7 +466,7 @@ func TestObjectTypeListAndSearchReuseCountResourceBatch(t *testing.T) {
 			resource := vegaResource("r1")
 			count, stamp := int64(0), int64(100)
 			resource.RowCount, resource.RowCountTime = &count, &stamp
-			vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}).Return([]*interfaces.VegaResource{resource}, nil).Times(1)
+			vbs.EXPECT().GetResourcesByIDs(gomock.Any(), []string{"r1"}, false).Return([]*interfaces.VegaResource{resource}, nil).Times(1)
 			ps := svc.ps.(*bmock.MockPermissionService)
 			ps.EXPECT().FilterVisibleResourcesWithOperations(gomock.Any(), interfaces.RESOURCE_TYPE_OBJECT_TYPE, []string{"kn1/ot1"}, gomock.Nil()).Return(map[string]interfaces.PermissionResourceOps{"kn1/ot1": {ResourceID: "kn1/ot1", Operations: []string{interfaces.OPERATION_TYPE_QUERY_DATA}}}, nil)
 			ps.EXPECT().ResolveRowFilters(gomock.Any(), []string{"kn1/ot1"}).Return([]interfaces.RowFilterDecisionEntry{{ObjectTypeRef: "kn1/ot1", Predicate: interfaces.RowFilterPredicate{Kind: "true"}}}, nil)
@@ -525,5 +528,168 @@ func TestObjectTypeRowCountsBatchesPolicies(t *testing.T) {
 		if ot.RowCount == nil || *ot.RowCount != count {
 			t.Fatalf("missing count for %s", ot.OTID)
 		}
+	}
+}
+
+// #3365: a field the bound resource cannot filter on is said so on the property, and the
+// comparisons its type would offer are not; index operators read their own index fields and stay.
+func TestProcessObjectTypeDetailsProjectsResourceFilterability(t *testing.T) {
+	service := &objectTypeService{appSetting: &common.AppSetting{}}
+	stale := true
+	objectType := &interfaces.ObjectType{
+		ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+			OTID:       "ot1",
+			DataSource: &interfaces.ResourceInfo{Type: interfaces.DATA_SOURCE_TYPE_RESOURCE, ID: "r1"},
+			DataProperties: []*interfaces.DataProperty{
+				{Name: "code", Type: "string", MappedField: &interfaces.Field{Name: "code"}},
+				// A stored definition may carry a value an earlier response had; it is not kept.
+				{Name: "claim_value", Type: "json", MappedField: &interfaces.Field{Name: "claim_value"}, Filterable: &stale},
+				{Name: "status", Type: "string", MappedField: &interfaces.Field{Name: "status"}},
+				{Name: "summary", Type: "string", MappedField: &interfaces.Field{Name: "summary"}},
+				{Name: "legacy", Type: "string", MappedField: &interfaces.Field{Name: "legacy"}},
+				{Name: "body", Type: "text", MappedField: &interfaces.Field{Name: "body"}},
+			},
+		},
+	}
+	filterable, unfilterable := true, false
+	resource := &interfaces.VegaResource{
+		ID:               "r1",
+		Category:         interfaces.ResourceCategoryDataset,
+		LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		SchemaDefinition: []*interfaces.Property{
+			{Name: "code", Type: "string", Filterable: &filterable},
+			{Name: "claim_value", Type: "json", Filterable: &unfilterable},
+			{Name: "status", Type: "string", Filterable: &unfilterable},
+			{Name: "summary", Type: "string", Filterable: &unfilterable,
+				Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Fulltext}}},
+			// An older vega-backend sends no switch at all.
+			{Name: "legacy", Type: "string"},
+			// Compared through its keyword subfield in the index, as Cypher and vega-backend do.
+			{Name: "body", Type: "text", Filterable: &unfilterable,
+				Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Keyword}}},
+		},
+	}
+
+	if err := service.processObjectTypeDetails(context.Background(), objectType, map[string]vegaResourceLookup{
+		"r1": {resource: resource},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	props := objectType.DataProperties
+	if props[0].Filterable == nil || !*props[0].Filterable || len(props[0].ConditionOperations) == 0 {
+		t.Errorf("code: filterable = %v, ops = %v, want filterable with its comparisons", props[0].Filterable, props[0].ConditionOperations)
+	}
+	if props[1].Filterable == nil || *props[1].Filterable || len(props[1].ConditionOperations) != 0 {
+		t.Errorf("claim_value: filterable = %v, ops = %v, want not filterable and no operators", props[1].Filterable, props[1].ConditionOperations)
+	}
+	if props[2].Filterable == nil || *props[2].Filterable || len(props[2].ConditionOperations) != 0 {
+		t.Errorf("status: filterable = %v, ops = %v, want the type's comparisons dropped", props[2].Filterable, props[2].ConditionOperations)
+	}
+	if props[3].Filterable == nil || *props[3].Filterable || fmt.Sprint(props[3].ConditionOperations) != fmt.Sprint(interfaces.DSL_TEXT_OPS) {
+		t.Errorf("summary: filterable = %v, ops = %v, want only its full-text operators %v",
+			props[3].Filterable, props[3].ConditionOperations, interfaces.DSL_TEXT_OPS)
+	}
+	if props[4].Filterable != nil || len(props[4].ConditionOperations) == 0 {
+		t.Errorf("legacy: filterable = %v, ops = %v, want it absent and the type's comparisons kept", props[4].Filterable, props[4].ConditionOperations)
+	}
+	if props[5].Filterable == nil || !*props[5].Filterable ||
+		fmt.Sprint(props[5].ConditionOperations) != fmt.Sprint(interfaces.DSL_KEYWORD_OPS) {
+		t.Errorf("body: filterable = %v, ops = %v, want filterable through its keyword subfield with only %v",
+			props[5].Filterable, props[5].ConditionOperations, interfaces.DSL_KEYWORD_OPS)
+	}
+	encoded, err := json.Marshal(props[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"filterable":false`) {
+		t.Errorf("claim_value encodes as %s, want filterable false on the wire", encoded)
+	}
+}
+
+// A table is read from its data source by Cypher, where a text field whose own
+// switch is off is refused even with a keyword subfield in its index; the detail
+// says so too. The index's keyword operators stay listed.
+func TestProcessObjectTypeDetailsKeepsATableTextFieldUnfilterable(t *testing.T) {
+	service := &objectTypeService{appSetting: &common.AppSetting{}}
+	objectType := &interfaces.ObjectType{
+		ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+			OTID:       "ot1",
+			DataSource: &interfaces.ResourceInfo{Type: interfaces.DATA_SOURCE_TYPE_RESOURCE, ID: "r1"},
+			DataProperties: []*interfaces.DataProperty{
+				{Name: "body", Type: "text", MappedField: &interfaces.Field{Name: "body"}},
+			},
+		},
+	}
+	unfilterable := false
+	resource := &interfaces.VegaResource{
+		ID:               "r1",
+		Category:         "table",
+		LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+		SchemaDefinition: []*interfaces.Property{
+			{Name: "body", Type: "text", Filterable: &unfilterable,
+				Features: []interfaces.PropertyFeature{{FeatureType: interfaces.FieldFeatureType_Keyword}}},
+		},
+	}
+
+	if err := service.processObjectTypeDetails(context.Background(), objectType, map[string]vegaResourceLookup{
+		"r1": {resource: resource},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := objectType.DataProperties[0]
+	if body.Filterable == nil || *body.Filterable ||
+		fmt.Sprint(body.ConditionOperations) != fmt.Sprint(interfaces.DSL_KEYWORD_OPS) {
+		t.Errorf("body: filterable = %v, ops = %v, want not filterable with the index's %v",
+			body.Filterable, body.ConditionOperations, interfaces.DSL_KEYWORD_OPS)
+	}
+}
+
+// A knn in an object type search picks its neighbours among the object types the caller may see
+// and, when concept groups are asked for, among the groups' members (#3404).
+func TestSearchObjectTypesScopesKnnToVisibleGroupMembers(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	vbs := bmock.NewMockVegaBackendService(ctrl)
+	ps := bmock.NewMockPermissionService(ctrl)
+	ota := bmock.NewMockObjectTypeAccess(ctrl)
+	cga := bmock.NewMockConceptGroupAccess(ctrl)
+	mfs := bmock.NewMockModelFactoryService(ctrl)
+	ota.EXPECT().GetObjectTypeIDsByKnID(gomock.Any(), "kn1", interfaces.MAIN_BRANCH).Return([]string{"ot1", "ot2", "ot3"}, nil)
+	ps.EXPECT().FilterVisibleResources(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(allowAllPermissionResources).AnyTimes()
+	mfs.EXPECT().GetDefaultModel(gomock.Any()).Return(&interfaces.SmallModel{}, nil)
+	mfs.EXPECT().GetVector(gomock.Any(), gomock.Any(), []string{"订单"}).
+		Return([]*cond.VectorResp{{Vector: []float32{0.1}}}, nil)
+	cga.EXPECT().GetConceptGroupsTotal(gomock.Any(), gomock.Any()).Return(1, nil)
+	cga.EXPECT().GetConceptIDsByConceptGroupIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"cg1"},
+		interfaces.MODULE_TYPE_OBJECT_TYPE).Return([]string{"ot2"}, nil)
+
+	var knnFilters []map[string]any
+	vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+			outer, _ := params.FilterCondition["sub_conditions"].([]map[string]any)
+			if len(outer) == 2 {
+				knnFilters, _ = outer[0]["sub_conditions"].([]map[string]any)
+			}
+			return &interfaces.DatasetQueryResponse{}, nil
+		})
+
+	service := &objectTypeService{
+		appSetting: &common.AppSetting{ServerSetting: common.ServerSetting{DefaultSmallModelEnabled: true}},
+		vbs:        vbs, ps: ps, ota: ota, cga: cga, mfs: mfs,
+	}
+	query := searchQuery()
+	query.ConceptGroups = []string{"cg1"}
+	query.ActualCondition = &cond.CondCfg{Field: "*", Operation: cond.OperationKNN, Value: "订单",
+		ValueFrom: cond.ValueFrom_Const, RemainCfg: map[string]any{"limit_key": "k", "limit_value": 1}}
+	if _, err := service.SearchObjectTypes(context.Background(), query); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []map[string]any{
+		{"field": "id", "operation": "in", "value": []string{"ot1", "ot2", "ot3"}, "value_from": "const"},
+		{"field": "id", "operation": "in", "value": []string{"ot2"}, "value_from": "const"},
+	}
+	if fmt.Sprint(knnFilters) != fmt.Sprint(want) {
+		t.Fatalf("knn filters = %v, want the visible IDs then the group members", knnFilters)
 	}
 }

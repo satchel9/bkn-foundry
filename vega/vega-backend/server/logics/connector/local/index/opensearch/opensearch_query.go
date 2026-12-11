@@ -11,25 +11,71 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
-	"github.com/opensearch-project/opensearch-go/v2/opensearchapi"
+	"github.com/opensearch-project/opensearch-go/v5/opensearchapi"
 	"github.com/shopspring/decimal"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 )
 
 const singleHavingGroup = "__vega_single_group"
+
+var errSearchTimedOut = errors.New("index search timed out")
+
+func searchShardsComplete(shards opensearchapi.ShardStatistics) bool {
+	return shards.Failed == 0 && shards.Total > 0 && shards.Successful == shards.Total
+}
+
+func validateSearchResponse(response *opensearchapi.SearchResp, rejectEarlyTermination bool) error {
+	if response.TimedOut {
+		return errSearchTimedOut
+	}
+	if !searchShardsComplete(response.Shards) {
+		return errors.New("incomplete index search result")
+	}
+	if rejectEarlyTermination && response.TerminatedEarly != nil && *response.TerminatedEarly {
+		return errors.New("index search terminated before completion")
+	}
+	return nil
+}
+
+func (c *OpenSearchConnector) searchDocuments(ctx context.Context, indexName string, query map[string]any, snapshot bool) (*opensearchapi.SearchResp, error) {
+	queryJSON, err := jsoncodec.Marshal(query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize query: %w", err)
+	}
+	req := opensearchapi.SearchReq{
+		BodyReader: bytes.NewReader(queryJSON),
+		Params:     &opensearchapi.SearchParams{AllowPartialSearchResults: new(false)},
+	}
+	if !snapshot {
+		req.Indices = []string{indexName}
+	}
+	apiResponse, err := c.client.Search(ctx, &req)
+	if _, partial := errors.AsType[*opensearchapi.PartialSearchError](err); err != nil && !partial {
+		if resp := apiResponse.Inspect().Response; snapshot && resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil, interfaces.ErrQueryPageSessionExpired
+		}
+		return nil, fmt.Errorf("failed to execute search: %w", err)
+	}
+	rejectEarlyTermination := snapshot || query["track_total_hits"] == true || query["aggs"] != nil || query["aggregations"] != nil
+	if err := validateSearchResponse(apiResponse, rejectEarlyTermination); err != nil {
+		return nil, err
+	}
+	return apiResponse, nil
+}
 
 func openSearchInt64(value any) (int64, bool) {
 	switch value := value.(type) {
@@ -47,21 +93,71 @@ func openSearchInt64(value any) (int64, bool) {
 	}
 }
 
-func openSearchFloat64(value any) (float64, bool) {
-	switch value := value.(type) {
-	case float64:
-		return value, true
-	case float32:
-		return float64(value), true
-	case json.Number:
-		parsed, err := value.Float64()
-		return parsed, err == nil
-	default:
+// 仅当 total 对象的 relation 为 eq 时，该值可用作精确总数。
+func typedSearchTotal(total *opensearchapi.SearchHitsMetadataTotal) (int64, bool) {
+	if total == nil {
 		return 0, false
+	}
+	if total.Type() == opensearchapi.SearchHitsMetadataTotalInt64Type {
+		n, _ := total.Int64()
+		return n, false
+	}
+	count, err := total.TotalHits()
+	if err != nil || count.Value < 0 || count.Relation != "eq" {
+		return count.Value, false
+	}
+	return count.Value, true
+}
+
+func exactHitTotal(hits opensearchapi.SearchHitsMetadata) *int64 {
+	if count, exact := typedSearchTotal(hits.Total); exact {
+		return &count
+	}
+	return nil
+}
+
+// Decode only the last hit's sort values. The SDK models numeric sort values
+// as float64, which cannot round-trip all integer search_after tokens.
+func lastHitSort(hits []opensearchapi.SearchHit) ([]any, error) {
+	if len(hits) == 0 || len(hits[len(hits)-1].Sort) == 0 {
+		return nil, nil
+	}
+	values := hits[len(hits)-1].Sort
+	after := make([]any, len(values))
+	for i, value := range values {
+		if err := jsoncodec.Unmarshal(value.RawJSON(), &after[i]); err != nil {
+			return nil, fmt.Errorf("decode search sort value: %w", err)
+		}
+	}
+	return after, nil
+}
+
+func populateHitMetadata(source map[string]any, hit opensearchapi.SearchHit) {
+	source["_id"] = nil
+	if hit.ID != nil {
+		source["_id"] = *hit.ID
+	}
+	if hit.Score != nil {
+		source["_score"] = *hit.Score
 	}
 }
 
-func (c *OpenSearchConnector) ExecuteQueryWithDsl(ctx context.Context, resourceName string, dsl string) (*interfaces.ResourceDataQueryResult, error) {
+func searchAggregations(response *opensearchapi.SearchResp) (map[string]any, error) {
+	values := make(map[string]any, len(response.Aggregations))
+	for name, agg := range response.Aggregations {
+		var value any
+		if err := jsoncodec.Unmarshal(agg.RawJSON(), &value); err != nil {
+			return nil, fmt.Errorf("decode aggregation %q: %w", name, err)
+		}
+		values[name] = value
+	}
+	return values, nil
+}
+
+func (c *OpenSearchConnector) ExecuteQueryWithDsl(ctx context.Context, resource *interfaces.Resource, dsl string) (*interfaces.ResourceDataQueryResult, error) {
+	if resource == nil || strings.TrimSpace(resource.SourceIdentifier) == "" {
+		return nil, interfaces.NewConditionBuildError("DSL queries require a Resource source index")
+	}
 	// Ensure the connector is enabled
 	if !c.enabled {
 		return nil, fmt.Errorf("OpenSearch connector is not enabled")
@@ -76,85 +172,31 @@ func (c *OpenSearchConnector) ExecuteQueryWithDsl(ctx context.Context, resourceN
 	}
 	// Parse the DSL to ensure it's valid JSON
 	var dslMap map[string]any
-	if err := common.UnmarshalPreciseJSON([]byte(dsl), &dslMap); err != nil {
+	if err := jsoncodec.Unmarshal([]byte(dsl), &dslMap); err != nil {
 		return nil, fmt.Errorf("invalid DSL JSON: %w", err)
 	}
 
-	// Execute search request with the provided DSL
-	// resourceID is used as the index name
-	req := opensearchapi.SearchRequest{
-		Index: []string{resourceName},
-		Body:  strings.NewReader(dsl),
-	}
-
-	resp, err := req.Do(ctx, c.client)
+	response, err := c.searchDocuments(ctx, resource.SourceIdentifier, dslMap, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to execute search: %w", err)
+		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.IsError() {
-		return nil, fmt.Errorf("search failed: %s", resp.String())
+	if response.Hits.Hits == nil {
+		return nil, errors.New("index search response has no document list")
 	}
-
-	// Parse response
-	var result map[string]any
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read search response: %w", err)
+	total := exactHitTotal(response.Hits)
+	if total == nil && dslMap["track_total_hits"] == true {
+		return nil, errors.New("index search has no exact total")
 	}
-	if err := common.UnmarshalPreciseJSON(responseBody, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode search result: %w", err)
-	}
-
-	hits, ok := result["hits"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("invalid search result format: missing hits")
-	}
-
-	// Extract total count
-	var total int64
-	if totalMap, ok := hits["total"].(map[string]any); ok {
-		if value, ok := openSearchInt64(totalMap["value"]); ok {
-			total = value
+	fieldTypes := rawQueryFieldTypes(resource)
+	documents := make([]map[string]any, 0, len(response.Hits.Hits))
+	for _, hit := range response.Hits.Hits {
+		source := make(map[string]any)
+		if len(hit.Source) > 0 && hit.Source[0] == '{' {
+			if err := jsoncodec.Unmarshal(hit.Source, &source); err != nil {
+				return nil, err
+			}
 		}
-	}
-
-	hitsArray, ok := hits["hits"].([]any)
-	if !ok {
-		return &interfaces.ResourceDataQueryResult{
-			Entries:    []map[string]any{},
-			TotalCount: total,
-		}, nil
-	}
-
-	fieldTypes := make(map[string]string)
-	if err := c.fetchMappingsForQuery(ctx, resourceName, fieldTypes); err != nil {
-		return nil, fmt.Errorf("failed to read JSON field types: %w", err)
-	}
-
-	// Extract documents from hits
-	documents := make([]map[string]any, 0, len(hitsArray))
-	for _, hit := range hitsArray {
-		hitMap, ok := hit.(map[string]any)
-		if !ok {
-			continue
-		}
-
-		source, ok := hitMap["_source"].(map[string]any)
-		if !ok {
-			// If _source is not present, create an empty map
-			source = make(map[string]any)
-		}
-
-		// Add _id to the source
-		source["_id"] = hitMap["_id"]
-
-		// Add _score field if present
-		if score, ok := openSearchFloat64(hitMap["_score"]); ok {
-			source["_score"] = score
-		}
-
+		populateHitMetadata(source, hit)
 		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
 			return nil, err
 		}
@@ -168,7 +210,15 @@ func (c *OpenSearchConnector) ExecuteQueryWithDsl(ctx context.Context, resourceN
 }
 
 // ExecuteRawQuery executes a raw OpenSearch DSL query on the specified index.
-func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, indexName string, query map[string]any) (*interfaces.RawQueryResponse, error) {
+func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, resource *interfaces.Resource, query map[string]any) (*interfaces.ResourceDataQueryResult, error) {
+	if resource == nil || strings.TrimSpace(resource.SourceIdentifier) == "" {
+		return nil, interfaces.NewConditionBuildError("DSL queries require a Resource source index")
+	}
+	return c.executeRawQuery(ctx, resource.SourceIdentifier, query, rawQueryFieldTypes(resource), false)
+}
+
+func (c *OpenSearchConnector) executeRawQuery(ctx context.Context, indexName string, query map[string]any,
+	fieldTypes map[string]string, snapshot bool) (*interfaces.ResourceDataQueryResult, error) {
 	aggregationPlan, err := compileRawAggregationPlan(query)
 	if err != nil {
 		return nil, err
@@ -177,86 +227,76 @@ func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, indexName str
 		return nil, fmt.Errorf("connect failed: %w", err)
 	}
 
-	// Convert query to JSON
-	queryJSON, err := sonic.Marshal(query)
+	searchResp, err := c.searchDocuments(ctx, indexName, query, snapshot)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal query: %w", err)
+		return nil, err
 	}
-
-	logger.Debugf("Executing OpenSearch DSL query")
-
-	// Create search request
-	req := opensearchapi.SearchRequest{
-		Index: []string{indexName},
-		Body:  strings.NewReader(string(queryJSON)),
+	totalCount, exact := typedSearchTotal(searchResp.Hits.Total)
+	if query["track_total_hits"] == true && !exact {
+		return nil, errors.New("index search has no exact total")
 	}
-
-	// Execute search
-	resp, err := req.Do(ctx, c.client)
-	if err != nil {
-		return nil, fmt.Errorf("execute query failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.IsError() {
-		return nil, fmt.Errorf("opensearch API error: %s", resp.String())
-	}
-
-	// Parse response
-	var searchResp struct {
-		Hits struct {
-			Total struct {
-				Value int64 `json:"value"`
-			} `json:"total"`
-			Hits []struct {
-				Source map[string]any `json:"_source"`
-				Sort   []any          `json:"sort"` // Add the "sort" field
-			} `json:"hits"`
-		} `json:"hits"`
-		Aggregations map[string]any `json:"aggregations"`
-	}
-
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read raw query response: %w", err)
-	}
-	if err := common.UnmarshalPreciseJSON(responseBody, &searchResp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-	totalCount := searchResp.Hits.Total.Value
 	if aggregationPlan != nil {
-		entries, err := aggregationPlan.flatten(searchResp.Aggregations)
+		aggregations, err := searchAggregations(searchResp)
 		if err != nil {
 			return nil, err
 		}
-		return &interfaces.RawQueryResponse{
+		entries, err := aggregationPlan.flatten(aggregations)
+		if err != nil {
+			return nil, err
+		}
+		return &interfaces.ResourceDataQueryResult{
 			Columns:    []interfaces.ColumnInfo{},
 			Entries:    entries,
 			TotalCount: &totalCount,
 		}, nil
 	}
 
-	// If no hits, return empty result
+	if searchResp.Hits.Hits == nil {
+		return nil, errors.New("index search response has no document list")
+	}
 	if len(searchResp.Hits.Hits) == 0 {
-		return &interfaces.RawQueryResponse{
+		return &interfaces.ResourceDataQueryResult{
 			Columns:    []interfaces.ColumnInfo{},
 			Entries:    []map[string]any{},
 			TotalCount: &totalCount,
 		}, nil
 	}
 
-	// Obtain the mapping information of the index to determine the field type
-	fieldTypeMap := make(map[string]string)
-	if err := c.fetchMappingsForQuery(ctx, indexName, fieldTypeMap); err != nil {
-		return nil, fmt.Errorf("failed to read JSON field types: %w", err)
+	var columns []interfaces.ColumnInfo
+	entries := make([]map[string]any, 0, len(searchResp.Hits.Hits))
+	for i, hit := range searchResp.Hits.Hits {
+		var source map[string]any
+		if len(hit.Source) > 0 {
+			if err := jsoncodec.Unmarshal(hit.Source, &source); err != nil {
+				return nil, err
+			}
+		}
+		if i == 0 {
+			columns = rawHitColumns(source, fieldTypes)
+		}
+		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
+			return nil, err
+		}
+		entries = append(entries, source)
 	}
 
-	// Collect all field names from the first hit
-	firstHit := searchResp.Hits.Hits[0].Source
-	columns := make([]interfaces.ColumnInfo, 0, len(firstHit))
-	for fieldName := range firstHit {
-		fieldType := "string" // Default type
-		if mappedType, ok := fieldTypeMap[fieldName]; ok {
+	after, err := lastHitSort(searchResp.Hits.Hits)
+	if err != nil {
+		return nil, err
+	}
+	return &interfaces.ResourceDataQueryResult{
+		Columns:     columns,
+		Entries:     entries,
+		TotalCount:  &totalCount,
+		SearchAfter: after,
+	}, nil
+}
+
+func rawHitColumns(source map[string]any, fieldTypes map[string]string) []interfaces.ColumnInfo {
+	columns := make([]interfaces.ColumnInfo, 0, len(source))
+	for fieldName := range source {
+		fieldType := interfaces.DataType_String
+		if mappedType, ok := fieldTypes[fieldName]; ok {
 			fieldType = mappedType
 		}
 		columns = append(columns, interfaces.ColumnInfo{
@@ -264,107 +304,29 @@ func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, indexName str
 			Type: fieldType,
 		})
 	}
-
-	// Convert hits to entries
-	entries := make([]map[string]any, 0, len(searchResp.Hits.Hits))
-	for _, hit := range searchResp.Hits.Hits {
-		if err := stringifyJSONQueryFields(hit.Source, fieldTypeMap); err != nil {
-			return nil, err
-		}
-		entries = append(entries, hit.Source)
-	}
-
-	// Build response
-	// total_count is set to the total amount of data returned by OpenSearch
-	response := &interfaces.RawQueryResponse{
-		Columns:    columns,
-		Entries:    entries,
-		TotalCount: &totalCount,
-	}
-
-	// If there is a result, check whether search_after needs to be returned
-	if len(searchResp.Hits.Hits) > 0 {
-		lastHit := searchResp.Hits.Hits[len(searchResp.Hits.Hits)-1]
-		// If the last record has a sort value, return it as search_after
-		if len(lastHit.Sort) > 0 {
-			response.SearchAfter = lastHit.Sort
-		}
-	}
-
-	return response, nil
+	return columns
 }
 
-// fetchMappingsForQuery retrieves the mapping information of the index and builds the field type mapping
-func (c *OpenSearchConnector) fetchMappingsForQuery(ctx context.Context, indexName string, fieldTypeMap map[string]string) error {
-	req := opensearchapi.IndicesGetMappingRequest{
-		Index: []string{indexName},
-	}
-	resp, err := req.Do(ctx, c.client)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.IsError() {
-		return fmt.Errorf("opensearch API error: %s", resp.String())
-	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	// Parse JSON
-	var dataMapping map[string]struct {
-		Mappings struct {
-			Properties map[string]Property `json:"properties"`
-		} `json:"mappings"`
-	}
-	if err := sonic.Unmarshal(bodyBytes, &dataMapping); err != nil {
-		return fmt.Errorf("failed to unmarshal mappings: %w", err)
-	}
-
-	// 别名和通配符响应使用实际索引名，逐索引解析后再合并类型。
-	indexNames := make([]string, 0, len(dataMapping))
-	for name := range dataMapping {
-		indexNames = append(indexNames, name)
-	}
-	sort.Strings(indexNames)
-	mergedTypes := make(map[string]string)
-	for _, name := range indexNames {
-		properties := dataMapping[name].Mappings.Properties
-		fields := make(map[string]interfaces.IndexFieldMeta)
-		parseProperties("", properties, fields)
-		// 发现流程展开 object 子字段；查询还需保留顶层 object 的 JSON 类型。
-		for fieldName, property := range properties {
-			if property.Type == "object" || (property.Type == "" && property.Properties != nil) {
-				fields[fieldName] = interfaces.IndexFieldMeta{Type: "object"}
-			}
-		}
-		resolveIndexAliasTypes(fields)
-		fieldNames := make([]string, 0, len(fields))
-		for fieldName := range fields {
-			fieldNames = append(fieldNames, fieldName)
-		}
-		sort.Strings(fieldNames)
-		for _, fieldName := range fieldNames {
-			meta := fields[fieldName]
-			nativeType := meta.Type
-			if meta.ResolvedType != "" {
-				nativeType = meta.ResolvedType
-			}
-			fieldType := c.MapType(nativeType)
-			if previous, exists := mergedTypes[fieldName]; exists && previous != fieldType {
-				return fmt.Errorf("conflicting mapping types for field %q", fieldName)
-			}
-			mergedTypes[fieldName] = fieldType
+// rawQueryFieldTypes 按源字段名取类型，显式 schema 优先于探查记录的对象类型。
+func rawQueryFieldTypes(resource *interfaces.Resource) map[string]string {
+	objects, _ := resource.SourceMetadata["object_fields"].([]any)
+	fieldTypes := make(map[string]string, len(resource.SchemaDefinition)+len(objects))
+	for _, object := range objects {
+		if name, ok := object.(string); ok && name != "" {
+			fieldTypes[name] = interfaces.DataType_Json
 		}
 	}
-	for fieldName, fieldType := range mergedTypes {
-		fieldTypeMap[fieldName] = fieldType
+	for _, field := range resource.SchemaDefinition {
+		if field == nil {
+			continue
+		}
+		name := field.OriginalName
+		if name == "" {
+			name = field.Name
+		}
+		fieldTypes[name] = field.Type
 	}
-
-	return nil
+	return fieldTypes
 }
 
 // ExecuteQuery executes a query on the OpenSearch index.
@@ -537,59 +499,20 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		// Add the aggregation to the query
 		query["aggs"] = aggs
 
-		// Serialized query
-		queryJSON, err := sonic.Marshal(query)
-		if err != nil {
-			return nil, fmt.Errorf("failed to serialize aggregate query: %w", err)
-		}
-
 		logger.Debugf("Executing OpenSearch aggregate query")
-
-		// Execute the search request
-		req := opensearchapi.SearchRequest{
-			Index: []string{indexName},
-			Body:  bytes.NewReader(queryJSON),
+		response, err := c.searchDocuments(ctx, indexName, query, false)
+		if errors.Is(err, errSearchTimedOut) {
+			return nil, interfaces.NewQueryExecutionBudgetError("aggregation_time", nil)
 		}
-
-		resp, err := req.Do(ctx, c.client)
 		if err != nil {
-			return nil, fmt.Errorf("failed to execute aggregate search: %w", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-
-		if resp.IsError() {
-			return nil, fmt.Errorf("aggregate search failed: %s", resp.String())
-		}
-
-		// Read the response body for diagnostic logging.
-		bodyBytes, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read response body: %w", err)
-		}
-		logger.Debugf("OpenSearch aggregate response: %s", string(bodyBytes))
-
-		// Parsing response
-		var result map[string]any
-		if err := common.UnmarshalPreciseJSON(bodyBytes, &result); err != nil {
-			return nil, fmt.Errorf("failed to decode aggregate search result: %w", err)
-		}
-		if err := validateCompleteAggregationResponse(result); err != nil {
 			return nil, err
 		}
-
-		// Extract the total number of documents
-		var totalCount int64
-		if hits, ok := result["hits"].(map[string]any); ok {
-			if totalMap, ok := hits["total"].(map[string]any); ok {
-				if value, ok := openSearchInt64(totalMap["value"]); ok {
-					totalCount = value
-				}
-			}
+		totalCount := exactHitTotal(response.Hits)
+		aggregations, err := searchAggregations(response)
+		if err != nil {
+			return nil, err
 		}
-
-		// Extract the aggregation results
-		aggregations, ok := result["aggregations"].(map[string]any)
-		if !ok {
+		if response.Aggregations == nil {
 			if params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct" {
 				return nil, fmt.Errorf("distinct count response is missing aggregations")
 			}
@@ -634,7 +557,14 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		}, nil
 	}
 
-	// Detailed inquiry
+	query, err := c.buildDocumentQuery(resource, params)
+	if err != nil {
+		return nil, err
+	}
+	return c.executeDocumentQuery(ctx, indexName, resource, query, false)
+}
+
+func (c *OpenSearchConnector) buildDocumentQuery(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (map[string]any, error) {
 	// Build the OpenSearch query
 	query := map[string]any{
 		"query": map[string]any{
@@ -718,52 +648,28 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		}
 	}
 
-	// Serialize query
-	queryJSON, err := sonic.Marshal(query)
+	return query, nil
+}
+
+func (c *OpenSearchConnector) executeDocumentQuery(ctx context.Context, indexName string, resource *interfaces.Resource,
+	query map[string]any, snapshot bool,
+) (*interfaces.ResourceDataQueryResult, error) {
+	response, err := c.searchDocuments(ctx, indexName, query, snapshot)
 	if err != nil {
-		return nil, fmt.Errorf("failed to serialize query: %w", err)
+		return nil, err
 	}
-	logger.Debugf("Executing OpenSearch query")
-
-	// Execute search request
-	req := opensearchapi.SearchRequest{
-		Index: []string{indexName},
-		Body:  bytes.NewReader(queryJSON),
+	needTotal := query["track_total_hits"] == true
+	total := exactHitTotal(response.Hits)
+	if snapshot && needTotal && total == nil {
+		return nil, errors.New("index search has no exact total")
 	}
 
-	resp, err := req.Do(ctx, c.client)
-	if err != nil {
-		return nil, fmt.Errorf("failed to execute search: %w", err)
+	hitsArray := response.Hits.Hits
+	if hitsArray == nil {
+		return nil, errors.New("index search response has no document list")
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.IsError() {
-		return nil, fmt.Errorf("search failed: %s", resp.String())
-	}
-
-	// Parse response
-	var result map[string]any
-	responseBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read search response: %w", err)
-	}
-	if err := common.UnmarshalPreciseJSON(responseBody, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode search result: %w", err)
-	}
-
-	hits, ok := result["hits"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("invalid search result format: missing hits")
-	}
-
-	total, _ := openSearchInt64(hits["total"].(map[string]any)["value"])
-
-	hitsArray, ok := hits["hits"].([]any)
-	if !ok {
-		return &interfaces.ResourceDataQueryResult{
-			Entries:    []map[string]any{},
-			TotalCount: int64(total),
-		}, nil
+	if needTotal && total != nil && int64(len(hitsArray)) > *total {
+		return nil, errors.New("index search returned more documents than its exact total")
 	}
 
 	fieldTypes := make(map[string]string, len(resource.SchemaDefinition))
@@ -775,35 +681,25 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 
 	// Extract documents from hits
 	documents := make([]map[string]any, 0, len(hitsArray))
-	var searchAfter []any
 	for _, hit := range hitsArray {
-		hitMap, ok := hit.(map[string]any)
-		if !ok {
-			continue
+		var source map[string]any
+		if len(hit.Source) == 0 || jsoncodec.Unmarshal(hit.Source, &source) != nil || source == nil {
+			return nil, errors.New("index search hit has no _source object")
 		}
-
-		source, ok := hitMap["_source"].(map[string]any)
-		if !ok {
-			continue
-		}
-
-		source["_id"] = hitMap["_id"]
-		// Add _score field if present
-		if score, ok := openSearchFloat64(hitMap["_score"]); ok {
-			source["_score"] = score
-		}
+		populateHitMetadata(source, hit)
 		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
 			return nil, err
 		}
 		documents = append(documents, source)
-		if sort, ok := hitMap["sort"].([]any); ok {
-			searchAfter = sort
-		}
+	}
+	searchAfter, err := lastHitSort(hitsArray)
+	if err != nil {
+		return nil, err
 	}
 
 	return &interfaces.ResourceDataQueryResult{
 		Entries:     documents,
-		TotalCount:  int64(total),
+		TotalCount:  total,
 		SearchAfter: searchAfter,
 	}, nil
 }

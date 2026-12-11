@@ -6,6 +6,7 @@ package opensearch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,24 +14,68 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bytedance/sonic"
-	"github.com/opensearch-project/opensearch-go/v2"
+	"github.com/opensearch-project/opensearch-go/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 )
+
+func TestOpenSearchConnectorGetMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withFlavor bool
+	}{
+		{name: "standard fields"},
+		{name: "optional build flavor", withFlavor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			version := map[string]any{
+				"number": "2.18.0", "distribution": "opensearch", "build_type": "tar",
+				"build_hash": "abc123", "build_date": "2024-10-29", "build_snapshot": false,
+				"lucene_version": "9.12.0", "minimum_wire_compatibility_version": "7.10.0",
+				"minimum_index_compatibility_version": "7.0.0",
+			}
+			info := map[string]any{
+				"name": "node-1", "cluster_name": "search", "cluster_uuid": "test-uuid",
+				"version": version, "tagline": "test cluster",
+			}
+			want := map[string]any{
+				"name": "node-1", "cluster_name": "search", "cluster_uuid": "test-uuid", "tagline": "test cluster",
+				"version_number": "2.18.0", "version_distribution": "opensearch",
+				"build_type": "tar", "build_hash": "abc123", "build_date": "2024-10-29", "build_snapshot": false,
+				"lucene_version": "9.12.0", "minimum_wire_compatibility_version": "7.10.0",
+				"minimum_index_compatibility_version": "7.0.0",
+			}
+			if tc.withFlavor {
+				version["build_flavor"] = "default"
+				want["build_flavor"] = "default"
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				assert.NoError(t, json.NewEncoder(w).Encode(info))
+			}))
+			t.Cleanup(server.Close)
+			client, err := newTestOpenSearchClient(t, opensearch.Config{Addresses: []string{server.URL}})
+			require.NoError(t, err)
+			got, err := (&OpenSearchConnector{client: client}).GetMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
 
 func TestPropertyUnmarshalJSON(t *testing.T) {
 	t.Run("keeps dynamic attributes and nested fields", func(t *testing.T) {
 		var prop Property
 
-		err := sonic.Unmarshal([]byte(`{
+		err := jsoncodec.Unmarshal([]byte(`{
 			"type": "text",
 			"index": false,
 			"analyzer": "ik_max_word",
 			"meta": {"description": "商品标题"},
+			"numeric_metadata": 9007199254740993,
 			"fields": {
 				"keyword": {"type": "keyword", "ignore_above": 256}
 			},
@@ -44,6 +89,7 @@ func TestPropertyUnmarshalJSON(t *testing.T) {
 		assert.Equal(t, false, prop.Attributes["index"])
 		assert.Equal(t, "ik_max_word", prop.Attributes["analyzer"])
 		assert.Equal(t, map[string]any{"description": "商品标题"}, prop.Attributes["meta"])
+		assert.Equal(t, json.Number("9007199254740993"), prop.Attributes["numeric_metadata"])
 		out := map[string]interfaces.IndexFieldMeta{}
 		parseProperties("", map[string]Property{"title": prop}, out)
 		assert.Equal(t, "商品标题", out["title"].Description)
@@ -51,10 +97,10 @@ func TestPropertyUnmarshalJSON(t *testing.T) {
 		assert.Equal(t, "ik_max_word", out["title"].Attributes["analyzer"])
 		require.NotNil(t, out["title"].Filterable)
 		assert.False(t, *out["title"].Filterable, "父字段不能借助 keyword 子字段开放过滤")
-		encoded, err := sonic.Marshal(out["title"])
+		encoded, err := jsoncodec.Marshal(out["title"])
 		require.NoError(t, err)
 		var metadata map[string]any
-		require.NoError(t, sonic.Unmarshal(encoded, &metadata))
+		require.NoError(t, jsoncodec.Unmarshal(encoded, &metadata))
 		assert.NotContains(t, metadata, "analyzer")
 		assert.NotContains(t, metadata, "searchable")
 		attributes, ok := metadata["attributes"].(map[string]any)
@@ -63,7 +109,7 @@ func TestPropertyUnmarshalJSON(t *testing.T) {
 		assert.Equal(t, "ik_max_word", attributes["analyzer"])
 		require.Contains(t, prop.Fields, "keyword")
 		assert.Equal(t, "keyword", prop.Fields["keyword"].Type)
-		assert.Equal(t, float64(256), prop.Fields["keyword"].Attributes["ignore_above"])
+		assert.Equal(t, json.Number("256"), prop.Fields["keyword"].Attributes["ignore_above"])
 		require.Contains(t, prop.Properties, "title")
 		assert.Equal(t, "keyword", prop.Properties["title"].Type)
 	})
@@ -161,7 +207,11 @@ func TestFetchMappingsExtractsMappingMeta(t *testing.T) {
 			"products": {
 				"mappings": {
 					"_meta": {"description": "产品索引", "version": "1.0", "owner": {"team": "search"}},
-					"properties": {"title": {"type": "text"}}
+					"properties": {
+						"title": {"type": "text"},
+						"payload": {"properties": {"n": {"type": "long"}}},
+						"disabled": {"type": "object", "enabled": false}
+					}
 				}
 			}
 		}`))
@@ -169,7 +219,7 @@ func TestFetchMappingsExtractsMappingMeta(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
+	client, err := newTestOpenSearchClient(t, opensearch.Config{Addresses: []string{server.URL}})
 	require.NoError(t, err)
 	connector := &OpenSearchConnector{client: client}
 	index := &interfaces.IndexMeta{Name: "products", Description: "索引描述", MappingMeta: map[string]any{"old": true}}
@@ -181,7 +231,10 @@ func TestFetchMappingsExtractsMappingMeta(t *testing.T) {
 		"version":     "1.0",
 		"owner":       map[string]any{"team": "search"},
 	}, index.MappingMeta)
-	require.Contains(t, index.Mapping, "title")
+	assert.Len(t, index.Mapping, 2)
+	assert.Contains(t, index.Mapping, "title")
+	assert.Contains(t, index.Mapping, "payload.n")
+	assert.Equal(t, []string{"disabled", "payload"}, index.ObjectFields)
 }
 
 func TestOpenSearchConnectorGetIndexMeta(t *testing.T) {
@@ -192,7 +245,7 @@ func TestOpenSearchConnectorGetIndexMeta(t *testing.T) {
 	for _, pattern := range []string{"products-alias", "products-a,products-b"} {
 		t.Run("uses resolved index for pattern "+pattern, func(t *testing.T) {
 			calls := map[string]int{}
-			client, err := opensearch.NewClient(opensearch.Config{
+			client, err := newTestOpenSearchClient(t, opensearch.Config{
 				Addresses: []string{"http://opensearch.test"}, DisableRetry: true,
 				Transport: countRowsTransport(func(request *http.Request) (*http.Response, error) {
 					calls[request.URL.Path]++
@@ -201,7 +254,20 @@ func TestOpenSearchConnectorGetIndexMeta(t *testing.T) {
 					case "/products/_mapping":
 						body = `{"products":{"mappings":{"properties":{"title":{"type":"keyword"}}}}}`
 					case "/products/_settings":
-						body = `{"products":{"settings":{"index.number_of_shards":"1"}}}`
+						assert.Equal(t, "true", request.URL.Query().Get("flat_settings"))
+						body = `{
+							"products":{"settings":{
+								"index.number_of_shards":"1",
+								"index.creation_date":"1772682337114",
+								"index.version.created":"136287827",
+								"index.routing_path":["tenant","day"],
+								"index.analysis.analyzer.keyword_lower.type":"custom",
+								"index.analysis.analyzer.keyword_lower.tokenizer":"keyword",
+								"index.analysis.analyzer.keyword_lower.filter":["lowercase"],
+								"index.plugin_x.custom":"unmodeled"
+							}},
+							"other":{"settings":{"index.number_of_shards":"2","index.plugin_x.other":"ignored"}}
+						}`
 					default:
 						t.Fatalf("unexpected request: %s", request.URL.Path)
 					}
@@ -214,8 +280,14 @@ func TestOpenSearchConnectorGetIndexMeta(t *testing.T) {
 			require.NoError(t, connector.GetIndexMeta(context.Background(), index))
 			assert.Equal(t, map[string]int{"/products/_mapping": 1, "/products/_settings": 1}, calls)
 			assert.Equal(t, int64(123), index.CreationTime)
-			assert.Equal(t, "3", index.Properties["docs.count"])
-			assert.Equal(t, "1", index.Properties["index.number_of_shards"])
+			assert.Equal(t, map[string]any{
+				"docs.count": "3", "index.number_of_shards": "1", "index.creation_date": "1772682337114",
+				"index.version.created": "136287827", "index.routing_path": []any{"tenant", "day"},
+				"index.analysis.analyzer.keyword_lower.type":      "custom",
+				"index.analysis.analyzer.keyword_lower.tokenizer": "keyword",
+				"index.analysis.analyzer.keyword_lower.filter":    []any{"lowercase"},
+				"index.plugin_x.custom":                           "unmodeled",
+			}, index.Properties)
 			assert.Contains(t, index.Mapping, "title")
 		})
 	}
@@ -237,31 +309,40 @@ func TestFetchMappingsDefaultsMissingMappingMetaToEmpty(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
+	client, err := newTestOpenSearchClient(t, opensearch.Config{Addresses: []string{server.URL}})
 	require.NoError(t, err)
 	connector := &OpenSearchConnector{client: client}
-	index := &interfaces.IndexMeta{Name: "products", Description: "索引描述", MappingMeta: map[string]any{"old": true}}
+	index := &interfaces.IndexMeta{Name: "products", Description: "索引描述", MappingMeta: map[string]any{"old": true}, ObjectFields: []string{"removed"}}
 
 	require.NoError(t, connector.fetchMappings(context.Background(), index))
 	assert.Equal(t, "索引描述", index.Description)
 	assert.Empty(t, index.MappingMeta)
+	assert.Empty(t, index.ObjectFields)
 }
 
-func TestFetchMappingsReturnsErrorForInvalidJSON(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, err := w.Write([]byte(`{`))
-		require.NoError(t, err)
-	}))
-	t.Cleanup(server.Close)
+func TestFetchMappingsRejectsMalformedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "invalid JSON", body: "{"},
+		{name: "non-string alias path", body: `{"products":{"mappings":{"properties":{"age":{"type":"long"},"bad_alias":{"type":"alias","path":42}}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, err := io.WriteString(w, tc.body)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
 
-	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
-	require.NoError(t, err)
-	connector := &OpenSearchConnector{client: client}
-
-	err = connector.fetchMappings(context.Background(), &interfaces.IndexMeta{Name: "products"})
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "failed to parse mappings")
+			client, err := newTestOpenSearchClient(t, opensearch.Config{Addresses: []string{server.URL}})
+			require.NoError(t, err)
+			connector := &OpenSearchConnector{client: client}
+			err = connector.fetchMappings(t.Context(), &interfaces.IndexMeta{Name: "products"})
+			require.ErrorIs(t, err, opensearch.ErrJSONUnmarshalBody)
+		})
+	}
 }
 
 func TestCollectSubFields(t *testing.T) {
@@ -299,14 +380,14 @@ func TestOpenSearchConnectorCountRows(t *testing.T) {
 		wantError    bool
 		noRequest    bool
 	}{
-		{name: "count", body: `{"count":42,"_shards":{"failed":0}}`, count: 42},
-		{name: "empty", body: `{"count":0,"_shards":{"failed":0}}`},
-		{name: "large count", body: `{"count":9007199254740993,"_shards":{"failed":0}}`, count: 9007199254740993},
+		{name: "count", body: `{"count":42,"_shards":{"total":1,"successful":1,"failed":0}}`, count: 42},
+		{name: "empty", body: `{"count":0,"_shards":{"total":1,"successful":1,"failed":0}}`},
+		{name: "large count", body: `{"count":9007199254740993,"_shards":{"total":1,"successful":1,"failed":0}}`, count: 9007199254740993},
 		{name: "http error", status: 403, body: `{"error":"private source details"}`, wantError: true},
 		{name: "transport error", transportErr: context.DeadlineExceeded, wantError: true},
-		{name: "failed shard", body: `{"count":4,"_shards":{"failed":1}}`, wantError: true},
-		{name: "missing count", body: `{"_shards":{"failed":0}}`, wantError: true},
-		{name: "negative count", body: `{"count":-1,"_shards":{"failed":0}}`, wantError: true},
+		{name: "failed shard", body: `{"count":4,"_shards":{"total":2,"successful":1,"failed":1}}`, wantError: true},
+		{name: "unavailable shard", body: `{"count":4,"_shards":{"total":2,"successful":1,"failed":0}}`, wantError: true},
+		{name: "negative count", body: `{"count":-1,"_shards":{"total":1,"successful":1,"failed":0}}`, wantError: true},
 		{name: "missing shards", body: `{"count":42}`, wantError: true},
 		{name: "invalid json", body: `{`, wantError: true},
 		{name: "nil index", noRequest: true, wantError: true},
@@ -315,7 +396,7 @@ func TestOpenSearchConnectorCountRows(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := 0
-			client, err := opensearch.NewClient(opensearch.Config{
+			client, err := newTestOpenSearchClient(t, opensearch.Config{
 				Addresses: []string{"http://opensearch.test"}, DisableRetry: true,
 				Transport: countRowsTransport(func(request *http.Request) (*http.Response, error) {
 					calls++
@@ -372,37 +453,33 @@ func TestFetchMappingsResolvesAliasTypes(t *testing.T) {
 			"missing_alias":{"type":"alias","path":"missing"},
 			"cycle_alias":{"type":"alias","path":"cycle_alias"},
 			"chain_alias":{"type":"alias","path":"age_alias"},
-			"object_alias":{"type":"alias","path":"profile"},
-			"invalid_alias":{"type":"alias","path":42}
+			"object_alias":{"type":"alias","path":"profile"}
 		}}}}`))
 		require.NoError(t, err)
 	}))
 	t.Cleanup(server.Close)
-	client, err := opensearch.NewClient(opensearch.Config{Addresses: []string{server.URL}})
+	client, err := newTestOpenSearchClient(t, opensearch.Config{Addresses: []string{server.URL}})
 	require.NoError(t, err)
 	connector := &OpenSearchConnector{client: client}
 	index := &interfaces.IndexMeta{Name: "products"}
 
 	require.NoError(t, connector.fetchMappings(t.Context(), index))
-	queryTypes := map[string]string{}
-	require.NoError(t, connector.fetchMappingsForQuery(t.Context(), "products", queryTypes))
 	for name, want := range map[string]string{
 		"age_alias": "long", "date_alias": "date", "name_alias": "keyword",
-		"missing_alias": "", "cycle_alias": "", "chain_alias": "", "object_alias": "", "invalid_alias": "",
+		"missing_alias": "", "cycle_alias": "", "chain_alias": "", "object_alias": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			field := index.Mapping[name]
 			assert.Equal(t, "alias", field.Type)
 			assert.Equal(t, want, field.ResolvedType)
 			assert.Contains(t, field.Attributes, "path")
-			assert.Equal(t, connector.MapType(want), queryTypes[name])
-			encoded, err := sonic.Marshal(field)
+			encoded, err := jsoncodec.Marshal(field)
 			require.NoError(t, err)
 			assert.NotContains(t, string(encoded), "ResolvedType")
 		})
 	}
 	for _, name := range []string{"age_alias", "date_alias"} {
-		property := &interfaces.Property{Name: name, Type: queryTypes[name]}
+		property := &interfaces.Property{Name: name, Type: connector.MapType(index.Mapping[name].ResolvedType)}
 		cfg := &interfaces.FilterCondCfg{Field: name, ValueFrom: interfaces.ValueFrom_Const, Value: []any{1, 10}}
 		condition, err := (&filter_condition.RangeCond{}).New(t.Context(), cfg,
 			map[string]*interfaces.Property{name: property})

@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -85,6 +85,9 @@ func (kns *knowledgeNetworkService) persistNormalizedImportPlan(ctx context.Cont
 		}
 	}
 	if len(plan.ActionTypes) > 0 {
+		if kns.ats == nil {
+			return logics.DynamicModelEditionError(defCtx)
+		}
 		if _, err = kns.ats.CreateActionTypes(defCtx, tx, plan.ActionTypes, mode, strictMode); err != nil {
 			logger.Errorf("CreateActionTypes error: %s", err.Error())
 			return logics.PreserveHTTPError(ctx, err,
@@ -442,14 +445,14 @@ func (kns *knowledgeNetworkService) restoreImportGroupMembers(ctx context.Contex
 			if _, exists := existing[objectID]; exists {
 				continue
 			}
-			relationID, generateErr := uuid.NewV7()
-			if generateErr != nil {
-				return fmt.Errorf("generate concept group relation UUIDv7: %w", generateErr)
-			}
 			relations = append(relations, &interfaces.ConceptGroupRelation{
-				ID: relationID.String(), KNID: plan.KNID, Branch: plan.Branch, CGID: groupID,
-				ConceptType: interfaces.MODULE_TYPE_OBJECT_TYPE, ConceptID: objectID,
-				CreateTime: currentTime,
+				ID:          uuid.NewV7().String(),
+				KNID:        plan.KNID,
+				Branch:      plan.Branch,
+				CGID:        groupID,
+				ConceptType: interfaces.MODULE_TYPE_OBJECT_TYPE,
+				ConceptID:   objectID,
+				CreateTime:  currentTime,
 			})
 		}
 	}
@@ -550,6 +553,9 @@ func (kns *knowledgeNetworkService) refuseClearingDeclarations(ctx context.Conte
 		}
 	}
 	if len(plan.ActionTypes) > 0 {
+		if kns.ats == nil {
+			return logics.DynamicModelEditionError(ctx)
+		}
 		if err := kns.ats.CheckOverwriteDeclarations(ctx, plan.KNID, plan.Branch, plan.ActionTypes, mode); err != nil {
 			return err
 		}

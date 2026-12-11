@@ -8,8 +8,7 @@ package index
 import (
 	"fmt"
 
-	"github.com/bytedance/sonic"
-
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
@@ -24,8 +23,8 @@ func FieldMetadata(resource *interfaces.Resource) (map[string]interfaces.IndexFi
 	}
 	fields, ok := raw.(map[string]interfaces.IndexFieldMeta)
 	if !ok {
-		encoded, err := sonic.Marshal(raw)
-		if err != nil || sonic.Unmarshal(encoded, &fields) != nil {
+		encoded, err := jsoncodec.Marshal(raw)
+		if err != nil || jsoncodec.Unmarshal(encoded, &fields) != nil {
 			return nil, fmt.Errorf("invalid stored source index metadata")
 		}
 	}

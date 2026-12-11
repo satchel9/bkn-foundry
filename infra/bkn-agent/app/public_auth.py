@@ -10,11 +10,12 @@ import aiohttp
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app import observability
-from app.auth import Account
+from app import dao, observability
+from app.auth import Account, Delegation
 from app.commons import locale
 from app.config import config
 from app.errors import err
+from app.extension import enterprise, professional
 
 
 async def _post(url: str, **kwargs) -> dict:
@@ -50,7 +51,13 @@ def _set_subject(request: Request, account: Account | None) -> None:
             application_principal_id=None,
             effective_subject_type=None,
             effective_subject_id=None,
-            delegation_id=None,
+            # The grant an execution credential was verified under, for the trace to
+            # tell work done for a person in a background run from their own.
+            delegation_id=(
+                account.delegation.delegation_id
+                if account and account.delegation
+                else None
+            ),
         )
         observability.set_context(ctx)
         request.state.bkn_trace_context = ctx
@@ -63,6 +70,29 @@ async def get_public_account(
     request: Request,
     _credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> Account:
+    """A sign-in or an AppKey. An execution credential is refused here: it
+    acts only on the execution routes, through get_execution_account."""
+    return await _verify(request, delegated=False)
+
+
+async def get_execution_account(
+    request: Request,
+    _credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> Account:
+    """As get_public_account, and also an execution credential bkn-safe issued
+    for a background run: it acts for the person who issued it, and the
+    account carries the network and Agent the run is held to."""
+    return await _verify(request, delegated=True)
+
+
+def _delegation(info: dict) -> Delegation:
+    fields = [info.get(key) for key in ("delegation_id", "kn_id", "agent_id")]
+    if not all(isinstance(value, str) and value and value == value.strip() for value in fields):
+        raise err(401, "BknAgent.Auth.TokenRequired")
+    return Delegation(*fields)
+
+
+async def _verify(request: Request, *, delegated: bool) -> Account:
     # Middleware captures headers before authentication. Do not send unverified
     # caller identity or attribution even to the introspection service.
     _set_subject(request, None)
@@ -71,7 +101,19 @@ async def get_public_account(
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise err(401, "BknAgent.Auth.TokenRequired")
     token = parts[1]
-    if token.startswith("bak_"):
+    delegation = None
+    if token.startswith("bex_"):
+        if not delegated:
+            raise err(401, "BknAgent.Auth.TokenRequired")
+        info = await _post(
+            f"{config.BKN_SAFE_BASE}/execution-grants/introspect", json={"token": token}
+        )
+        if info.get("active") is not True:
+            raise err(401, "BknAgent.Auth.TokenRequired")
+        delegation = _delegation(info)
+        # bkn-safe issues execution credentials to people only.
+        account_type = "user" if info.get("account_type") not in (None, "", "app") else None
+    elif token.startswith("bak_"):
         info = await _post(
             f"{config.BKN_SAFE_BASE}/api-keys/introspect", json={"token": token}
         )
@@ -132,7 +174,7 @@ async def get_public_account(
     # Request.headers was already read above; invalidate its cached view too.
     if hasattr(request, "_headers"):
         del request._headers
-    account = Account(subject, account_type)
+    account = Account(subject, account_type, delegation)
     _set_subject(request, account)
     return account
 
@@ -146,25 +188,32 @@ PUBLIC_AGENT_IDS = frozenset(
 # and edits these only; creating Agents is not a product operation.
 CORE_BUILTIN_AGENT_IDS = (
     "studio_smart_qa",
-    "eval_assistant",
     "cypher_generation",
-    "graph_explorer",
-    "analysis_writer",
-    "object_metric_designer",
-    "business_provenance_claim_attribution",
-    "business_provenance_optimizer",
     "catalog-semantic-understanding",
     "resource-semantic-understanding",
+)
+
+# Agents an edition seeds through its own migrations: the Agents behind
+# Professional and Enterprise features, whose code and prompts are in the
+# enterprise repository, and the BKN project Agents. The core does not seed
+# them (rows it seeded before 0.3.0 are kept); it reserves their ids so that,
+# when present, they are built-in too: listed in System Admin, never deleted
+# and never unpublished.
+EDITION_RESERVED_AGENT_IDS = (
+    "eval_assistant",
+    "graph_explorer",
+    "analysis_writer",
+    "whatif_planner",
+    "whatif_builder",
+    "whatif_game",
+    "object_metric_designer",
+    "business_knowledge_assistant",
+    "business_provenance_claim_attribution",
+    "business_provenance_optimizer",
     "bkn-project-requirements",
     "bkn-project-answer-judge",
     "bkn-project-ontology-ask",
     "bkn-project-draft-naming",
-)
-
-# Agents an edition seeds through its own migrations. The core does not seed
-# them; it reserves their ids so that, when present, they are built-in too:
-# listed in System Admin, never deleted and never unpublished.
-EDITION_RESERVED_AGENT_IDS = (
     "bkn-project-concept-extraction",
     "bkn-project-document-extraction",
     "bkn-project-document-ask",
@@ -173,6 +222,62 @@ EDITION_RESERVED_AGENT_IDS = (
 # Every built-in Agent id, core first. The protections and the System Admin
 # list use this; an id that is not seeded in a deployment is skipped.
 BUILTIN_AGENT_IDS = CORE_BUILTIN_AGENT_IDS + EDITION_RESERVED_AGENT_IDS
+
+# Built-in Agents behind Community features: Smart QA, Cypher generation and
+# Vega's semantic understanding.
+COMMUNITY_AGENT_IDS = frozenset(
+    {
+        "studio_smart_qa",
+        "cypher_generation",
+        "catalog-semantic-understanding",
+        "resource-semantic-understanding",
+    }
+)
+
+# Every other built-in Agent serves a Professional feature or above: Eval,
+# object metric design, the graph explorer, business provenance and BKN
+# projects. A new built-in Agent is Professional until it is listed above.
+# Business provenance and the what-ifs are Enterprise features: their Agents
+# are gated at Enterprise (below).
+# Every edition keeps their rows, so their configuration survives an upgrade or
+# a licence change; below Professional they answer as missing on every route.
+PROFESSIONAL_AGENT_IDS = frozenset(BUILTIN_AGENT_IDS) - COMMUNITY_AGENT_IDS
+
+# The Agents behind Enterprise features, the what-if stages and business
+# provenance: below Enterprise they answer as missing on every route as well.
+ENTERPRISE_AGENT_IDS = frozenset(
+    {
+        "whatif_planner",
+        "whatif_builder",
+        "whatif_game",
+        "business_provenance_claim_attribution",
+        "business_provenance_optimizer",
+    }
+)
+
+
+def builtin_served(agent_id: str) -> bool:
+    """Whether this deployment serves the built-in Agent now. The licence is
+    asked on every call, so a change takes effect without a restart."""
+    if agent_id in ENTERPRISE_AGENT_IDS:
+        return enterprise()
+    return agent_id not in PROFESSIONAL_AGENT_IDS or professional()
+
+
+def unserved_agent_ids() -> frozenset[str]:
+    """The built-in Agents this deployment does not serve now."""
+    if not professional():
+        return PROFESSIONAL_AGENT_IDS
+    return frozenset() if enterprise() else ENTERPRISE_AGENT_IDS
+
+
+async def get_served_agent(session, agent_id: str):
+    """The Agent, or None when it does not exist or this deployment does not
+    serve it. Lookups by id go through here, so an Agent that is not served
+    answers as missing on every route."""
+    if not builtin_served(agent_id):
+        return None
+    return await dao.get_agent(session, agent_id)
 
 
 async def authorize(account: Account, checks: list[dict]) -> None:

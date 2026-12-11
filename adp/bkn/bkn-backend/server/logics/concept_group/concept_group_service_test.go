@@ -9,6 +9,7 @@ package concept_group
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -780,7 +781,7 @@ func Test_conceptGroupService_InsertDatasetData(t *testing.T) {
 				Branch: interfaces.MAIN_BRANCH,
 			}
 
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 
 			err := service.InsertDatasetData(ctx, conceptGroup)
 			So(err, ShouldBeNil)
@@ -794,7 +795,7 @@ func Test_conceptGroupService_InsertDatasetData(t *testing.T) {
 				Branch: interfaces.MAIN_BRANCH,
 			}
 
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
 
 			err := service.InsertDatasetData(ctx, conceptGroup)
 			So(err, ShouldNotBeNil)
@@ -834,7 +835,7 @@ func Test_conceptGroupService_InsertDatasetData(t *testing.T) {
 
 			mfs.EXPECT().GetDefaultModel(gomock.Any()).Return(&interfaces.SmallModel{ModelID: "model1"}, nil)
 			mfs.EXPECT().GetVector(gomock.Any(), gomock.Any(), gomock.Any()).Return(vectors, nil)
-			vbaWithVector.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbaWithVector.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 
 			err := serviceWithVector.InsertDatasetData(ctx, conceptGroup)
 			So(err, ShouldBeNil)
@@ -927,7 +928,7 @@ func Test_conceptGroupService_DeleteConceptGroupByID(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			cga.EXPECT().DeleteConceptGroupByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1), nil)
 			cga.EXPECT().DeleteObjectTypesFromGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
-			vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).Return(nil)
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(nil)
 			smock.ExpectCommit()
 
 			err := service.DeleteConceptGroupByID(ctx, nil, knID, branch, cgID)
@@ -983,11 +984,30 @@ func Test_conceptGroupService_DeleteConceptGroupByID(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			cga.EXPECT().DeleteConceptGroupByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1), nil)
 			cga.EXPECT().DeleteObjectTypesFromGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
-			vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
 			smock.ExpectRollback()
 
 			err := service.DeleteConceptGroupByID(ctx, nil, knID, branch, cgID)
 			So(err, ShouldNotBeNil)
+		})
+
+		Convey("Returns an HTTPError when Vega answers the concept document delete with a plain error\n", func() {
+			knID := "kn1"
+			branch := interfaces.MAIN_BRANCH
+			cgID := "cg1"
+
+			smock.ExpectBegin()
+			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			cga.EXPECT().DeleteConceptGroupByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1), nil)
+			cga.EXPECT().DeleteObjectTypesFromGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(errors.New("DeleteDatasetDocumentByID returned HTTP 500"))
+			smock.ExpectRollback()
+
+			err := service.DeleteConceptGroupByID(ctx, nil, knID, branch, cgID)
+			httpErr, ok := err.(*httperrors.HTTPError)
+			So(ok, ShouldBeTrue)
+			So(httpErr.HTTPCode, ShouldEqual, http.StatusInternalServerError)
+			So(httpErr.BaseError.ErrorCode, ShouldEqual, berrors.BknBackend_ConceptGroup_InternalError)
 		})
 
 		Convey("Success with rowsAffect != 1\n", func() {
@@ -999,7 +1019,7 @@ func Test_conceptGroupService_DeleteConceptGroupByID(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			cga.EXPECT().DeleteConceptGroupByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
 			cga.EXPECT().DeleteObjectTypesFromGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
-			vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).Return(nil)
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(nil)
 			smock.ExpectCommit()
 
 			err := service.DeleteConceptGroupByID(ctx, nil, knID, branch, cgID)
@@ -1045,7 +1065,7 @@ func Test_conceptGroupService_UpdateConceptGroup(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			cga.EXPECT().GetConceptIDsByConceptGroupIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"cg1"}, interfaces.MODULE_TYPE_OBJECT_TYPE).Return([]string{}, nil)
 			cga.EXPECT().UpdateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			err := service.UpdateConceptGroup(ctx, nil, conceptGroup, false)
@@ -1070,8 +1090,7 @@ func Test_conceptGroupService_UpdateConceptGroup(t *testing.T) {
 			cga.EXPECT().GetConceptIDsByConceptGroupIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH,
 				[]string{"cg1"}, interfaces.MODULE_TYPE_OBJECT_TYPE).Return([]string{}, nil)
 			cga.EXPECT().UpdateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID,
-				gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			err := service.UpdateConceptGroup(ctx, nil, conceptGroup, true)
@@ -1143,7 +1162,7 @@ func Test_conceptGroupService_UpdateConceptGroup(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			cga.EXPECT().GetConceptIDsByConceptGroupIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"cg1"}, interfaces.MODULE_TYPE_OBJECT_TYPE).Return([]string{}, nil)
 			cga.EXPECT().UpdateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
 			smock.ExpectRollback()
 
 			err := service.UpdateConceptGroup(ctx, nil, conceptGroup, false)
@@ -1462,7 +1481,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			cga.EXPECT().CheckConceptGroupExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CreateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1524,7 +1543,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			}).Return("", false, nil)
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CreateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1568,7 +1587,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("cg1", true, nil).Times(2)
 			cga.EXPECT().GetConceptIDsByConceptGroupIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"cg1"}, interfaces.MODULE_TYPE_OBJECT_TYPE).Return([]string{}, nil)
 			cga.EXPECT().UpdateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1611,7 +1630,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			cga.EXPECT().CheckConceptGroupExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CreateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_ConceptGroup_InternalError))
 			smock.ExpectRollback()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1656,7 +1675,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			ots.EXPECT().CreateObjectTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"ot1"}, nil).AnyTimes()
 			cga.EXPECT().ListConceptGroupRelations(gomock.Any(), gomock.Any(), gomock.Any()).Return([]interfaces.ConceptGroupRelation{}, nil).AnyTimes()
 			cga.EXPECT().CreateConceptGroupRelation(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1787,7 +1806,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CreateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			rts.EXPECT().CreateRelationTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"rt1"}, nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)
@@ -1868,7 +1887,7 @@ func Test_conceptGroupService_CreateConceptGroup(t *testing.T) {
 			cga.EXPECT().CheckConceptGroupExistByName(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			cga.EXPECT().CreateConceptGroup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			ats.EXPECT().CreateActionTypes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return([]string{"at1"}, nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			cgID, err := service.CreateConceptGroup(ctx, nil, conceptGroup, mode, true)

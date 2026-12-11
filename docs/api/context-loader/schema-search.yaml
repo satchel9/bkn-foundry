@@ -4,7 +4,7 @@ info:
   title: 上下文加载 · Schema 检索 API
   description: |
     Context Loader（服务名 `agent-retrieval`）的 Schema 探索入口：把一句自然语言
-    映射到知识网络里的**概念**（对象类 / 关系类 / 行动类 / 指标类），供 Agent
+    映射到知识网络里的**概念**（对象类 / 关系类），供 Agent
     据此决定下一步调哪个查询接口。
 
     两个端点的分工：
@@ -60,6 +60,14 @@ paths:
         **`unit`**：非精简模式下，`data_properties[].unit` 来自属性本身，或来自它引用的值类型
         （引用了值类型的属性不能自己声明单位，单位只写在值类型里）；枚举与非枚举值类型都适用。
         精简模式不输出；读取值类型失败时不输出，属性保留 `value_type`。
+
+        **`field_scope`**：宽对象类（默认指数据属性超过 20 个）在 `field_scope=relevant` 时只返回与问题
+        相关的属性和主键，省略的属性名在 `omitted_data_properties`，原有数量在 `data_properties_total`；
+        不传时为 `all`，返回全部属性。
+
+        **`filterable`**：`data_properties[].filterable` 只在为 `false` 时出现，表示绑定资源能返回该属性、
+        但拒绝按它过滤（JSON 字段默认如此）。这时按类型推断的比较算子都不能用，查询条件和 Cypher 的 WHERE
+        里都不要写它，取回值后再比对。精简模式同样输出；取自 bkn-backend 对象类详情，读不到时不输出。
       parameters:
         - $ref: '#/components/parameters/ResponseFormat'
         - name: x-kn-id
@@ -86,8 +94,8 @@ paths:
                   kn_id: kn_medical
                   query: 药品与生产企业的关系
                   search_scope:
-                    include_action_types: false
-                    include_metric_types: false
+                    include_object_types: true
+                    include_relation_types: true
                   include_columns: true
                   max_concepts: 5
       responses:
@@ -255,11 +263,27 @@ components:
             超过展开上限（默认 50 项）的大字典，以及精简模式下的所有枚举。不传时这些枚举只给
             `value_type` 与 `enum_count`。命中超过展开上限时只列前面一部分，另给 `enum_match_count`
             表示命中总数。
+        field_scope:
+          type: string
+          enum: [all, relevant]
+          default: all
+          description: |
+            对象类数据属性的返回范围。`all`（REST 默认）返回全部数据属性。`relevant`（MCP
+            默认）只对数据属性超过 20 个的对象类收窄：按语义取与 `query` 最相关的至多 12 个，
+            加上主键；其余属性名列在 `omitted_data_properties`，`data_properties_total`
+            给出原有数量，`sample_data` 与 `effective_permissions` 也只保留留下的属性。
+            要看被省略的属性，调 `get_object_types` 并传 `fields`。
+
+            收窄依赖概念索引里的字段记录。启用默认小模型时按向量取最接近的属性，总会选出
+            若干个，`query` 与该对象类关系不大时也一样；没有字段记录、检索出错或超时、
+            或者一个属性都没检索到时，该对象类照常返回全部属性。没有默认小模型时只能按字面
+            匹配，问题里没写出的属性大多匹配不到，因此只收窄数据属性超过 100 个的对象类。
+            20、12、100 都是部署配置的默认值。
 
     SearchSchemaScope:
       type: object
       description: |
-        Schema 探索范围。不传时四类概念全开。四个开关不能同时为 `false`，否则返回 400。
+        Schema 探索范围。不传时对象类与关系类全开。两个开关不能同时为 `false`，否则返回 400。
 
         `search_scope` 只约束**响应输出**，不阻断系统内部用相关线索辅助召回。
       properties:
@@ -283,14 +307,6 @@ components:
           type: boolean
           default: true
           description: 是否包含关系类。
-        include_action_types:
-          type: boolean
-          default: true
-          description: 是否包含行动类。
-        include_metric_types:
-          type: boolean
-          default: true
-          description: 是否包含指标类。
 
     KnSearchScope:
       type: object
@@ -406,10 +422,9 @@ components:
       type: object
       description: |
         Schema 探索结果。各数组元素为对应概念的定义对象，字段随知识网络建模而变，
-        故此处不逐字段约束；对象类 / 关系类 / 行动类的完整字段见
-        [kn-explore.yaml](kn-explore.yaml) 的 `ObjectType` / `RelationType` / `ActionType`。
+        故此处不逐字段约束；对象类 / 关系类的完整字段见
+        [kn-explore.yaml](kn-explore.yaml) 的 `ObjectType` / `RelationType`。
 
-        `metric_types` 仅 `search_schema` 返回；`kn_search` 兼容口不返回该字段。
         `nodes` 只有 `kn_search` 传 `only_schema: false` 时才出现；`message` 在检索层
         有话要说时出现（见该字段说明）。
       properties:
@@ -422,18 +437,6 @@ components:
         relation_types:
           type: array
           description: 关系类列表。
-          items:
-            type: object
-            additionalProperties: true
-        action_types:
-          type: array
-          description: 行动类列表。
-          items:
-            type: object
-            additionalProperties: true
-        metric_types:
-          type: array
-          description: 指标类列表（仅 `search_schema`）。
           items:
             type: object
             additionalProperties: true

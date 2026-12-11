@@ -4,18 +4,17 @@ For Chinese documentation, please see [README-zh.md](README-zh.md).
 
 ## Module Overview
 
-Agent Retrieval is the retrieval service component of the context-loader in ADP. It provides knowledge-network semantic search, action recall, ontology query proxying, logic property resolution, and MCP (Model Context Protocol) server capabilities. It integrates with ontology-query, ontology-manager, operator integration, and other services to support agent-driven knowledge retrieval and tool invocation.
+Agent Retrieval is the retrieval service component of the context-loader in ADP. It provides knowledge-network semantic search, ontology query proxying, logic property resolution, and MCP (Model Context Protocol) server capabilities. It integrates with ontology-query, ontology-manager, operator integration, and other services to support agent-driven knowledge retrieval.
 
 ## Core Features
 
-Core features are five tools and the Context Loader MCP server:
+Core features are four tools and the Context Loader MCP server:
 
 1. **kn_search**: Knowledge network search (concept- and instance-level semantic retrieval)
 2. **query_object_instance**: Query object-type instances in a knowledge network
 3. **query_instance_subgraph**: Query subgraph around instances with configurable depth and relations
-4. **get_action_info**: Get action metadata, the input schema and the execution result schema (`output_schema`) for operator/agent tooling
-5. **get_logic_properties_values**: Resolve logic properties and get property values
-6. **Context Loader MCP Server**: Exposes the five tools above to MCP clients (e.g. Cursor, Claude Desktop)
+4. **get_logic_properties_values**: Resolve Cypher-backed logic properties and get property values
+5. **Context Loader MCP Server**: Exposes the four tools above to MCP clients (e.g. Cursor, Claude Desktop)
 
 ## Durable answer handoff
 
@@ -52,19 +51,7 @@ can still leave an unaccepted Interaction active until Core's normal lease expir
 
 Object surfaces (`search_schema`, `get_kn_detail`, `get_object_types`, object instances, subgraphs, and logic properties) consume ontology-query's authorization-safe results. Properties at `none` are omitted, `schema` properties expose metadata only, and `masked` instance values use Column Masking: the configured rule is applied only to the returned property value and never modifies source data. Only `full` properties may be used for filters, sorting, identities, or logic-property dependencies. REST and MCP adapters share these services; schema, object-instance, and logic-property responses expose the effective-permission summary supplied by ontology-query.
 
-`list_resources`, `describe_resource`, and `run_sql` have been removed. They used the caller's own Vega resource permissions, were not constrained by object-property levels, and could expose raw physical columns. Aggregate with `run_cypher`; read a modelled figure with `query_metric`.
-
-## Object Metric MCP tools
-
-`query_metric` and `drill_through_metric` return published object metric data
-through the full and compact MCP profiles. Numeric entries include an exact
-`display_value` string for presentation while retaining the original `value`.
-Both tools accept the knowledge-network `branch` and default it to `main`, so a
-published version is never silently read from a different branch. `get_kn_detail`
-and `get_object_types` use that same branch for metric discovery; on a large
-non-main branch, page through `get_object_types` without ids to find object
-types before requesting their definitions. Clients can render metric results
-using their own capabilities.
+`list_resources`, `describe_resource`, and `run_sql` have been removed. They used the caller's own Vega resource permissions, were not constrained by object-property levels, and could expose raw physical columns. Aggregate with `run_cypher`.
 
 ## Optional HTTP MCP extensions
 
@@ -114,7 +101,7 @@ own backend. Existing business tools and their evidence handling are unchanged.
 
 ### Tech Stack
 
-- **Language**: Go 1.26.0
+- **Language**: Go 1.27.4
 - **Web framework**: Gin 1.11
 - **Observability**: OpenTelemetry
 - **Cache**: Redis (optional, sentinel mode supported)
@@ -125,7 +112,6 @@ own backend. Existing business tools and their evidence handling are unchanged.
 ``` bash
 server/
 ├── driveradapters/     # HTTP/MCP adapters
-│   ├── knactionrecall/
 │   ├── knlogicpropertyresolver/
 │   ├── knqueryobjectinstance/
 │   ├── knquerysubgraph/
@@ -135,13 +121,11 @@ server/
 ├── drivenadapters/     # Data/backend clients
 │   ├── ontology_query.go
 │   ├── ontology_manager.go
-│   ├── operator_integration.go
 │   ├── data_retrieval.go
 │   ├── agent_app.go
 │   └── ...
 ├── interfaces/         # Port interfaces
 ├── logics/             # Business logic
-│   ├── knactionrecall/
 │   ├── knlogicpropertyresolver/
 │   ├── knquerysubgraph/
 │   └── knsearch/
@@ -157,7 +141,7 @@ server/
 
 ### Requirements
 
-- Go 1.26.0+
+- Go 1.27.4+
 - Access to ontology-query, ontology-manager, and other configured backends (or use ktctl to connect to a remote cluster)
 
 ### Local Development
@@ -188,9 +172,7 @@ server/
    cd server && go run main.go
    ```
 
-   The service listens on `http://0.0.0.0:30779` by default. A second listener
-   on port `30780` exposes only authenticated public routes for sandbox
-   workloads; trusted `/in` routes remain exclusive to port `30779`.
+   The service listens on `http://0.0.0.0:30779` by default.
 
 ### Make Targets
 
@@ -233,13 +215,28 @@ Main config file: `server/infra/config/agent-retrieval.yaml`.
 
 Key sections:
 
-- **project**: `host`, `port` (default 30779), `sandbox_port` (default 30780), `language`, `logger_level`, `debug`
+- **project**: `host`, `port` (default 30779), `language`, `logger_level`, `debug`
 - **ontology_query**, **ontology_manager**, **data_retrieval**, **operator_integration**: backend service URLs/ports
 - **oauth**: Hydra OAuth (for public API)
 - **redis**: optional Redis (e.g. sentinel) for cache
 - **concept_search_config**, **deploy_agent**, **rerank_llm**: feature-specific settings
 
 Secrets and sensitive values: `server/infra/config/agent-retrieval-secret.yaml` (excluded from version control as needed).
+
+### Outbound TLS
+
+Outbound HTTPS calls skip certificate verification by default, because default installs reach
+endpoints with self-signed certificates. To verify instead:
+
+| Helm value | Env | Default |
+| --- | --- | --- |
+| `outboundTLS.insecureSkipVerify` | `OUTBOUND_TLS_INSECURE_SKIP_VERIFY` | `true` |
+| `outboundTLS.caSecretName` / `caSecretKey` (mounted at `/sysvol/tls-ca/`) | `OUTBOUND_TLS_CA_FILE` | empty |
+
+With `insecureSkipVerify: false`, certificates are verified against the system trust store plus
+the optional CA bundle; the bundle is ignored while verification is off. An unreadable bundle is
+logged and verification falls back to the system trust store. Plain-HTTP in-cluster calls are
+unaffected.
 
 `options.max_concurrency` of the logic-property resolver is limited to 64; larger values are
 rejected with 400 (0 or negative still means the default of 4).

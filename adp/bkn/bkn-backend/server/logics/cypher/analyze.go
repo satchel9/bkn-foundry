@@ -8,6 +8,7 @@ package cypher
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -410,17 +411,29 @@ func (b *patternBuilder) refuseConditionsThatFilterNothing(match parsing.IOC_Mat
 }
 
 func (b *patternBuilder) addPath(element parsing.IOC_PatternElementContext) error {
-	left, err := b.addNode(element.OC_NodePattern())
+	chains := element.AllOC_PatternElementChain()
+	// A node at the end of a relationship of any type may leave its label
+	// out: it stands for a neighbour of whatever type, which expandUntyped
+	// settles per relation type.
+	firstUntyped := false
+	if len(chains) > 0 {
+		first, err := analyzeRelationship(chains[0].OC_RelationshipPattern())
+		if err != nil {
+			return err
+		}
+		firstUntyped = first.Type == ""
+	}
+	left, err := b.addNode(element.OC_NodePattern(), firstUntyped)
 	if err != nil {
 		return err
 	}
 
-	for _, chain := range element.AllOC_PatternElementChain() {
+	for _, chain := range chains {
 		edge, err := analyzeRelationship(chain.OC_RelationshipPattern())
 		if err != nil {
 			return err
 		}
-		right, err := b.addNode(chain.OC_NodePattern())
+		right, err := b.addNode(chain.OC_NodePattern(), edge.Type == "")
 		if err != nil {
 			return err
 		}
@@ -444,7 +457,7 @@ func (b *patternBuilder) addPath(element parsing.IOC_PatternElementContext) erro
 // variable already seen names the node it named before -- that is how two
 // paths become one shape -- and a label written again there has to agree with
 // the one it was declared with.
-func (b *patternBuilder) addNode(ctx parsing.IOC_NodePatternContext) (int, error) {
+func (b *patternBuilder) addNode(ctx parsing.IOC_NodePatternContext, untypedNeighbour bool) (int, error) {
 	node, conditions, err := analyzeNode(ctx, b.anonymous)
 	if err != nil {
 		return 0, err
@@ -471,7 +484,7 @@ func (b *patternBuilder) addNode(ctx parsing.IOC_NodePatternContext) (int, error
 		}
 		node.Label = label
 	}
-	if node.Label == "" {
+	if node.Label == "" && !untypedNeighbour {
 		// A first mention has to say what it is: without a label there is no
 		// object type, and without an object type there is no table to read.
 		return 0, unsupportedf(ctx, "a node that names nothing",
@@ -618,8 +631,9 @@ func analyzeRelationship(ctx parsing.IOC_RelationshipPatternContext) (*EdgeRef, 
 
 	detail := ctx.OC_RelationshipDetail()
 	if detail == nil {
-		return nil, unsupportedf(ctx, "relationships without a type",
-			"every relationship must name one relation type, as in -[:RELATION]->")
+		// -- or --> with no brackets: a relationship of any type, which
+		// expandUntyped accepts only for counting neighbours.
+		return edge, nil
 	}
 	if variable := detail.OC_Variable(); variable != nil {
 		name, err := namedIdentifier(variable, "relationship variable")
@@ -637,19 +651,30 @@ func analyzeRelationship(ctx parsing.IOC_RelationshipPatternContext) (*EdgeRef, 
 
 	types := detail.OC_RelationshipTypes()
 	if types == nil {
-		return nil, unsupportedf(detail, "relationships without a type",
-			"every relationship must name one relation type, as in -[:RELATION]->")
+		if edge.Variable != "" {
+			return nil, unsupportedf(detail, "relationships without a type",
+				"a relationship variable needs one relation type, as in -[r:RELATION]->; "+
+					"to count the neighbours of a node over every relation type, write -[]- without a variable")
+		}
+		// -[]- : a relationship of any type; see expandUntyped.
+		return edge, nil
 	}
-	names := types.AllOC_RelTypeName()
-	if len(names) != 1 {
-		return nil, unsupportedf(detail, "alternative relationship types",
-			"a relationship maps to exactly one relation type, got %d", len(names))
+	// -[:A|B]-> is a relationship of either type. A type written twice is one
+	// choice, as openCypher reads it.
+	var written []string
+	for _, name := range types.AllOC_RelTypeName() {
+		relationshipType, err := namedIdentifier(name, "relationship type")
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(written, relationshipType) {
+			written = append(written, relationshipType)
+		}
 	}
-	relationshipType, err := namedIdentifier(names[0], "relationship type")
-	if err != nil {
-		return nil, err
+	edge.Type = written[0]
+	if len(written) > 1 {
+		edge.Alternatives = written
 	}
-	edge.Type = relationshipType
 	return edge, nil
 }
 
@@ -2199,6 +2224,13 @@ const supportedFunctions = "the aggregates count, sum, avg, min, max and collect
 // not say which one to change.
 func unsupportedFunction(invocation parsing.IOC_FunctionInvocationContext) error {
 	name := identifier(invocation.OC_FunctionName().GetText())
+	if _, aggregate := aggregateFunctions[strings.ToLower(name)]; aggregate {
+		// The function is known; the place is not. Listing it as callable
+		// would leave the author no way to tell what to change.
+		return unsupportedf(invocation, name+"() here",
+			"aggregate in a WITH and test the name it gives in that WITH's WHERE, as in "+
+				"WITH o, %s(...) AS v WHERE v > o.property", name)
+	}
 	return unsupportedf(invocation, "the function "+name+"()", "a query may call %s", supportedFunctions)
 }
 

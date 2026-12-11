@@ -6,7 +6,9 @@ package knowledge_network
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -70,13 +72,15 @@ func Test_knowledgeNetworkService_UpdateKN_RewritesOtherBranchDocuments(t *testi
 		written := map[string]map[string]any{}
 		writes := map[string]int{}
 		failOn := ""
-		vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, _ string, docID string, doc map[string]any) error {
-				writes[docID]++
-				if docID == failOn {
+		vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, documents []interfaces.DatasetDocument) error {
+				So(documents, ShouldHaveLength, 1)
+				document := documents[0]
+				writes[document.ID]++
+				if document.ID == failOn {
 					return errors.New("vega unavailable")
 				}
-				written[docID] = doc
+				written[document.ID] = document.Document
 				return nil
 			}).AnyTimes()
 		ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
@@ -98,6 +102,36 @@ func Test_knowledgeNetworkService_UpdateKN_RewritesOtherBranchDocuments(t *testi
 			KNID: "kn1", KNName: "renamed", Branch: interfaces.DRAFT_BRANCH,
 			CommonInfo: interfaces.CommonInfo{Tags: []string{"t"}, Comment: "c"},
 		}
+		// The request carries no creation info; the stored draft row does.
+		draftRow := row("draft", "old", "draft-raw")
+		draftRow.Creator = interfaces.AccountInfo{ID: "creator-draft", Type: "user"}
+		draftRow.CreateTime = 1700000000000
+		readDraft := kna.EXPECT().GetKNByID(gomock.Any(), "kn1", interfaces.DRAFT_BRANCH).Return(draftRow, nil).AnyTimes()
+
+		// Editing only the basic information must not empty the requested branch's creator and
+		// create time in its concept document (#3433).
+		Convey("the requested branch's document keeps its stored creation info", func() {
+			kna.EXPECT().ListKNBranches(gomock.Any(), "kn1").Return([]string{"draft"}, nil)
+
+			So(service.UpdateKN(ctx, nil, kn, false), ShouldBeNil)
+
+			So(written, ShouldContainKey, docID("draft"))
+			doc := written[docID("draft")]
+			So(doc["name"], ShouldEqual, "renamed")
+			So(fmt.Sprint(doc["create_time"]), ShouldEqual, "1700000000000")
+			creator, err := json.Marshal(doc["creator"])
+			So(err, ShouldBeNil)
+			So(string(creator), ShouldContainSubstring, `"creator-draft"`)
+		})
+
+		Convey("a failed read of the stored row leaves the update standing", func() {
+			readDraft.Return(nil, errors.New("db down"))
+			kna.EXPECT().ListKNBranches(gomock.Any(), "kn1").Return([]string{"draft"}, nil)
+
+			So(service.UpdateKN(ctx, nil, kn, false), ShouldBeNil)
+
+			So(written, ShouldContainKey, docID("draft"))
+		})
 
 		Convey("main and every version get the new name with their own content", func() {
 			kna.EXPECT().ListKNBranches(gomock.Any(), "kn1").Return([]string{"draft", "main", "v1"}, nil)
@@ -132,7 +166,9 @@ func Test_knowledgeNetworkService_UpdateKN_RewritesOtherBranchDocuments(t *testi
 			for i, branch := range []string{"main", "v1", "v2"} {
 				So(writes[docID(branch)], ShouldEqual, 1)
 				So(written[docID(branch)]["name"], ShouldEqual, "renamed")
-				So(written[docID(branch)]["_vector"], ShouldResemble, []any{float64(i + 1)})
+				vector, err := json.Marshal(written[docID(branch)]["_vector"])
+				So(err, ShouldBeNil)
+				So(string(vector), ShouldEqual, fmt.Sprintf("[%d]", i+1))
 			}
 			So(writes[docID("draft")], ShouldEqual, 1)
 		})

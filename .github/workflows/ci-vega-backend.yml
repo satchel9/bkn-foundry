@@ -8,8 +8,12 @@ name: ci-vega-backend
 # coverage, race detection, and compilation.
 
 on:
+  # Feature branches are covered by pull_request; running on their pushes too
+  # tests the same commit twice.
   push:
-    branches: ["**"]
+    branches:
+      - main
+      - "release/**"
     paths:
       - "vega/vega-backend/**"
       - ".github/workflows/ci-vega-backend.yml"
@@ -37,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.9'
+          go-version-file: vega/vega-backend/server/go.mod
           cache: true
           cache-dependency-path: vega/vega-backend/server/go.sum
 

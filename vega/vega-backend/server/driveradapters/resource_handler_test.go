@@ -9,6 +9,7 @@ package driveradapters
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,7 +25,164 @@ import (
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
+	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
+
+func TestRestHandlerAPIResourceSaveErrorDetails(t *testing.T) {
+	const body = `{"catalog_id":"catalog-1","name":"orders","category":"api","api_effect_type":"read","api_definition":{},"schema_definition":[{"name":"id","type":"integer","filterable":false}],"expected_update_time":1}`
+	const upstreamBody = `{"message":"upstream fixture details"}`
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			engine, _, rs := setupResourceHandlerTest(t)
+			publicErr := httperrors.NewHTTPError(t.Context(), http.StatusBadGateway, verrors.VegaBackend_Query_ExecuteFailed).
+				WithErrorDetails(upstreamBody).
+				WithMetadata(map[string]any{"stage": "response", "upstream_status": 503})
+			url := "/api/vega-backend/in/v1/resources"
+			if method == http.MethodPost {
+				rs.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil, publicErr)
+			} else {
+				url += "/res-1"
+				rs.EXPECT().Update(gomock.Any(), gomock.Any()).Return(publicErr)
+			}
+			_, traced := captureResourceFailureTelemetry(t)
+			request := httptest.NewRequest(method, url, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadGateway, recorder.Code, recorder.Body.String())
+			var response httperrors.BaseError
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, upstreamBody, response.ErrorDetails)
+			require.Len(t, *traced, 1)
+			assert.Equal(t, http.StatusBadGateway, (*traced)[0].HTTPCode)
+			assert.Equal(t, "response", (*traced)[0].Metadata["stage"])
+			assert.NotContains(t, (*traced)[0].ErrorDetails, "upstream fixture details")
+		})
+	}
+}
+
+func TestRestHandlerResourceStatus(t *testing.T) {
+	previous := resourcelogic.GetLogicalViewService()
+	resourcelogic.SetLogicalViewService(&validatingViewService{})
+	t.Cleanup(func() { resourcelogic.SetLogicalViewService(previous) })
+	for _, category := range []string{"dataset", "api", "logical_view"} {
+		for _, method := range []string{http.MethodPost, http.MethodPut} {
+			for _, status := range []string{"", `,"status":"__unsupported__"`, `,"status":"active"`, `,"status":"stale"`, `,"status":null`, `,"status":42`, `,"status":true`, `,"status":{}`} {
+				t.Run(category+"/"+method+"/"+status, func(t *testing.T) {
+					engine, _, rs := setupResourceHandlerTest(t)
+					check := func(req *interfaces.ResourceRequest) {
+						assert.Equal(t, "resource", req.Name)
+						assert.Equal(t, category, req.Category)
+						encoded, err := json.Marshal(req)
+						require.NoError(t, err)
+						var fields map[string]any
+						require.NoError(t, json.Unmarshal(encoded, &fields))
+						assert.NotContains(t, fields, "status")
+						assert.NotContains(t, fields, "unknown_field")
+					}
+					url, want := "/api/vega-backend/in/v1/resources", http.StatusCreated
+					if method == http.MethodPost {
+						rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+							check(req)
+							return &interfaces.Resource{ID: "res-1"}, nil
+						})
+					} else {
+						url, want = url+"/res-1", http.StatusNoContent
+						rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) error {
+							check(req)
+							return nil
+						})
+					}
+					api := ""
+					if category == "api" {
+						api = `,"api_effect_type":"read","api_definition":{}`
+					}
+					body := fmt.Sprintf(`{"catalog_id":"catalog-1","name":"resource","category":%q,"expected_update_time":1,"unknown_field":{"ignored":true},"schema_definition":[{"name":"id","type":"integer","filterable":false}]%s%s}`, category, api, status)
+					request := httptest.NewRequest(method, url, strings.NewReader(body))
+					request.Header.Set("Content-Type", "application/json")
+					recorder := httptest.NewRecorder()
+					engine.ServeHTTP(recorder, request)
+					assert.Equal(t, want, recorder.Code, recorder.Body.String())
+				})
+			}
+		}
+	}
+}
+
+func TestRestHandlerAPIResourceInvalidBody(t *testing.T) {
+	const fixtureValue = "fixture-only"
+	const body = `{"category":"api","api_definition":{"variables":{"key":{"sensitive":true,"value":"` + fixtureValue + `" ?}}}}`
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			engine, _, _ := setupResourceHandlerTest(t)
+			_, traced := captureResourceFailureTelemetry(t)
+			url := "/api/vega-backend/in/v1/resources"
+			if method == http.MethodPut {
+				url += "/res-1"
+			}
+			request := httptest.NewRequest(method, url, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var response httperrors.BaseError
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, verrors.VegaBackend_InvalidParameter_RequestBody, response.ErrorCode)
+			assert.NotContains(t, recorder.Body.String(), fixtureValue)
+			assert.Equal(t, "invalid resource request body", response.ErrorDetails)
+			require.Len(t, *traced, 1)
+			assert.Equal(t, "invalid resource request body", (*traced)[0].ErrorDetails)
+		})
+	}
+}
+
+func TestRestHandlerAPIResourceValidationInput(t *testing.T) {
+	const body = `{"catalog_id":"catalog-1","name":"orders","category":"api","api_effect_type":"read","api_definition":{},"schema_definition":[{"name":"id","type":"integer","filterable":true}],"expected_update_time":1,"validation":{"filter_condition":{"field":"id","operation":"eq","value":9007199254740993},"paging":{"offset":2,"limit":1}}}`
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			engine, _, rs := setupResourceHandlerTest(t)
+			check := func(req *interfaces.ResourceRequest) {
+				require.NotNil(t, req.Validation)
+				filter, ok := req.Validation.FilterCondition.(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, json.Number("9007199254740993"), filter["value"])
+				assert.Equal(t, interfaces.PagingRequest{Offset: 2, Limit: 1}, req.Validation.Paging)
+			}
+			url := "/api/vega-backend/in/v1/resources"
+			status := http.StatusCreated
+			if method == http.MethodPost {
+				rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+					check(req)
+					return &interfaces.Resource{ID: "res-1"}, nil
+				})
+			} else {
+				url += "/res-1"
+				status = http.StatusNoContent
+				rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) error {
+					check(req)
+					return nil
+				})
+			}
+			request := httptest.NewRequest(method, url, strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, status, recorder.Code, recorder.Body.String())
+
+			const datasetBody = `{"catalog_id":"catalog-1","name":"orders","category":"dataset","schema_definition":[{"name":"id","type":"integer","filterable":true}],"expected_update_time":1,"validation":{}}`
+			request = httptest.NewRequest(method, url, strings.NewReader(datasetBody))
+			request.Header.Set("Content-Type", "application/json")
+			recorder = httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			var response httperrors.BaseError
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, verrors.VegaBackend_Resource_InvalidParameter, response.ErrorCode)
+		})
+	}
+}
 
 func setupResourceHandlerTest(t *testing.T) (*gin.Engine, *vmock.MockCatalogService, *vmock.MockResourceService) {
 	t.Helper()
@@ -213,6 +371,30 @@ func Test_ResourceRestHandler_SetResourceEnabled(t *testing.T) {
 }
 
 func Test_ResourceRestHandler_CreateResource(t *testing.T) {
+	t.Run("creates a read-only POST API resource", func(t *testing.T) {
+		engine, _, rs := setupResourceHandlerTest(t)
+		rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+			assert.Equal(t, interfaces.ResourceCategoryAPI, req.Category)
+			assert.Equal(t, interfaces.APIEffectRead, req.APIEffectType)
+			require.NotNil(t, req.APIDefinition)
+			assert.Equal(t, "POST", req.APIDefinition.Request.Method)
+			assert.Equal(t, "application/json", req.APIDefinition.Response.ContentType)
+			assert.Equal(t, false, req.APIDefinition.Response.Statuses["default"].Schema)
+			require.NotNil(t, req.APIDefinition.Response.Statuses["200"].ResultRows)
+			assert.Equal(t, json.Number("9007199254740993"), req.APIDefinition.Request.Parameters[0]["value"])
+			value, exists := req.APIDefinition.SuccessRule.BodyFilterCondition["value"]
+			assert.True(t, exists)
+			assert.Nil(t, value)
+			return &interfaces.Resource{ID: "api-resource"}, nil
+		})
+		body := `{"catalog_id":"catalog-1","name":"orders","category":"api","api_effect_type":"read","schema_definition":[{"name":"id","original_name":"id","type":"integer"}],"api_definition":{"request":{"method":"POST","path":"orders","parameters":[{"name":"id","value":9007199254740993}]},"response":{"content_type":"application/json","statuses":{"200":{"description":"orders","schema":{"type":"array","items":{"type":"object"}},"result_rows":""},"default":{"description":"rejected","schema":false}}},"success_rule":{"http_status":[200],"body_filter_condition":{"field":"data","operation":"eq","value":null}}}}`
+		request := httptest.NewRequest(http.MethodPost, "/api/vega-backend/in/v1/resources", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		assert.Equal(t, http.StatusCreated, response.Code)
+	})
+
 	restoreGinMode := setGinMode()
 	defer restoreGinMode()
 
@@ -223,11 +405,10 @@ func Test_ResourceRestHandler_CreateResource(t *testing.T) {
 		engine, _, rs := setupResourceHandlerTest(t)
 		rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
-				definition := req.LogicalViewDefinition.(map[string]any)
-				assert.Equal(t, json.Number("9007199254740993"), definition["value"])
+				assert.Equal(t, json.Number("9007199254740993"), req.SchemaDefinition[0].Attributes["value"])
 				return &interfaces.Resource{ID: "res-1", Name: req.Name}, nil
 			})
-		preciseBody := `{"id":"res-1","catalog_id":"catalog-1","name":"dataset","category":"dataset","schema_definition":[{"name":"title","type":"string"}],"logical_view_definition":{"value":9007199254740993}}`
+		preciseBody := `{"id":"res-1","catalog_id":"catalog-1","name":"dataset","category":"dataset","schema_definition":[{"name":"title","type":"string","attributes":{"value":9007199254740993}}]}`
 		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(preciseBody))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -295,6 +476,112 @@ func Test_ResourceRestHandler_CreateResource(t *testing.T) {
 	})
 }
 
+func TestRestHandlerGetResourceSchemaByIn(t *testing.T) {
+	restoreGinMode := setGinMode()
+	defer restoreGinMode()
+
+	for _, test := range []struct {
+		name    string
+		prefix  string
+		proxyID string
+		subject string
+	}{
+		{"caller defaults to view_detail", "", "", "caller"},
+		{"proxy defaults to view_detail", "/proxy", "schema-proxy", "schema-proxy"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine, _, rs := setupResourceHandlerTest(t)
+			rs.EXPECT().InternalGetByID(gomock.Any(), nil, "resource-1").Return(&interfaces.Resource{
+				ID: "resource-1", Name: "orders", Category: "table",
+			}, nil)
+			rs.EXPECT().CheckResourcePermission(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_VIEW_DETAIL).
+				DoAndReturn(func(ctx context.Context, _, _ string) error {
+					caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+					assert.Equal(t, "caller", caller.ID)
+					assert.Equal(t, test.subject, interfaces.AuthorizationAccount(ctx).ID)
+					return nil
+				})
+
+			req := httptest.NewRequest(http.MethodGet,
+				"/api/vega-backend/in/v1"+test.prefix+"/resources/resource-1/schema", nil)
+			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "caller")
+			req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_TYPE, interfaces.ACCESSOR_TYPE_USER)
+			if test.proxyID != "" {
+				req.Header.Set(interfaces.HTTP_HEADER_PROXY_ACCOUNT_ID, test.proxyID)
+				req.Header.Set(interfaces.HTTP_HEADER_PROXY_ACCOUNT_TYPE, interfaces.ACCESSOR_TYPE_USER)
+			}
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.JSONEq(t, `{"id":"resource-1","name":"orders","category":"table","schema_definition":[]}`, w.Body.String())
+		})
+	}
+
+	t.Run("checks explicit operation as the proxy", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		resources := vmock.NewMockResourceService(ctrl)
+		resources.EXPECT().InternalGetByID(gomock.Any(), nil, "resource-1").Return(&interfaces.Resource{
+			ID:               "resource-1",
+			Category:         "table",
+			SchemaDefinition: []*interfaces.Property{{Name: "order_id", Type: "integer"}},
+		}, nil)
+		resources.EXPECT().CheckResourcePermission(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA).
+			DoAndReturn(func(ctx context.Context, _ string, _ string) error {
+				account, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+				assert.Equal(t, interfaces.AccountInfo{ID: "publisher", Type: interfaces.ACCESSOR_TYPE_USER}, account)
+				assert.Equal(t, interfaces.AccountInfo{ID: "historical-grantor", Type: interfaces.ACCESSOR_TYPE_USER}, interfaces.AuthorizationAccount(ctx))
+				return nil
+			})
+
+		engine := gin.New()
+		handler := &restHandler{rs: resources}
+		handler.RegisterPublic(engine)
+		req := httptest.NewRequest(http.MethodGet,
+			"/api/vega-backend/in/v1/proxy/resources/resource-1/schema?operation=query_data", nil)
+		req.Header.Set(interfaces.HTTP_HEADER_PROXY_ACCOUNT_ID, "historical-grantor")
+		req.Header.Set(interfaces.HTTP_HEADER_PROXY_ACCOUNT_TYPE, interfaces.ACCESSOR_TYPE_USER)
+		req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "publisher")
+		req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_TYPE, interfaces.ACCESSOR_TYPE_USER)
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Contains(t, w.Body.String(), `"schema_definition"`)
+		assert.Contains(t, w.Body.String(), `"order_id"`)
+		assert.Contains(t, w.Body.String(), `"category":"table"`)
+	})
+
+	for _, operation := range []string{"modify", ""} {
+		t.Run("rejects invalid operation "+fmt.Sprintf("%q", operation), func(t *testing.T) {
+			engine, _, _ := setupResourceHandlerTest(t)
+			req := httptest.NewRequest(http.MethodGet,
+				"/api/vega-backend/in/v1/resources/resource-1/schema?operation="+operation, nil)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+		})
+	}
+
+	t.Run("returns not found for a missing resource", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		resources := vmock.NewMockResourceService(ctrl)
+		resources.EXPECT().InternalGetByID(gomock.Any(), nil, "missing").Return(nil, nil)
+
+		engine := gin.New()
+		engine.GET("/api/vega-backend/in/v1/resources/:id/schema", (&restHandler{rs: resources}).GetResourceSchemaByIn)
+		req := httptest.NewRequest(http.MethodGet,
+			"/api/vega-backend/in/v1/resources/missing/schema?operation=view_detail", nil)
+		w := httptest.NewRecorder()
+
+		engine.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusNotFound, w.Code)
+	})
+}
+
 func Test_ResourceRestHandler_GetResources(t *testing.T) {
 	restoreGinMode := setGinMode()
 	defer restoreGinMode()
@@ -317,6 +604,41 @@ func Test_ResourceRestHandler_GetResources(t *testing.T) {
 		require.Equal(t, http.StatusOK, w.Result().StatusCode)
 		assert.Contains(t, w.Body.String(), `"id":"res-1"`)
 		assert.Contains(t, w.Body.String(), `"id":"res-2"`)
+	})
+
+	t.Run("preserves empty values of public API variables", func(t *testing.T) {
+		engine, _, rs := setupResourceHandlerTest(t)
+		rs.EXPECT().GetByIDs(gomock.Any(), []string{"res-1"}, true).Return([]*interfaces.Resource{{
+			ID:       "res-1",
+			Category: interfaces.ResourceCategoryAPI,
+			APIDefinition: &interfaces.APIDefinition{Variables: map[string]interfaces.CatalogVariable{
+				"emptyText":   {Value: ""},
+				"emptyArray":  {Value: []any{}},
+				"emptyObject": {Value: map[string]any{}},
+				"redacted":    {Sensitive: true},
+			}},
+		}}, nil)
+
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/vega-backend/in/v1/resources/res-1", nil)
+		engine.ServeHTTP(recorder, req)
+
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var response struct {
+			Entries []struct {
+				APIDefinition struct {
+					Variables map[string]map[string]any `json:"variables"`
+				} `json:"api_definition"`
+			} `json:"entries"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+		require.Len(t, response.Entries, 1)
+		assert.Equal(t, map[string]map[string]any{
+			"emptyText":   {"value": "", "sensitive": false},
+			"emptyArray":  {"value": []any{}, "sensitive": false},
+			"emptyObject": {"value": map[string]any{}, "sensitive": false},
+			"redacted":    {"sensitive": true},
+		}, response.Entries[0].APIDefinition.Variables)
 	})
 
 	t.Run("adds dataset row count only to resource detail responses", func(t *testing.T) {
@@ -435,11 +757,10 @@ func Test_ResourceRestHandler_UpdateResource(t *testing.T) {
 		engine, _, rs := setupResourceHandlerTest(t)
 		rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, req *interfaces.ResourceRequest) error {
-				definition := req.LogicalViewDefinition.(map[string]any)
-				assert.Equal(t, json.Number("9007199254740993"), definition["value"])
+				assert.Equal(t, json.Number("9007199254740993"), req.SchemaDefinition[0].Attributes["value"])
 				return nil
 			})
-		preciseBody := `{"id":"res-1","catalog_id":"catalog-1","name":"dataset-new","category":"dataset","schema_definition":[{"name":"title","type":"string"}],"expected_update_time":1,"logical_view_definition":{"value":9007199254740993}}`
+		preciseBody := `{"id":"res-1","catalog_id":"catalog-1","name":"dataset-new","category":"dataset","schema_definition":[{"name":"title","type":"string","attributes":{"value":9007199254740993}}],"expected_update_time":1}`
 		req := httptest.NewRequest(http.MethodPut, url, strings.NewReader(preciseBody))
 		req.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -705,4 +1026,236 @@ func TestRestHandlerDiscoverResource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResourceRequestHTTPContract(t *testing.T) {
+	restore := setGinMode()
+	defer restore()
+	urlForMethod := func(method string) string {
+		const url = "/api/vega-backend/in/v1/resources"
+		if method == http.MethodPut {
+			return url + "/res-1"
+		}
+		return url
+	}
+	bodyForField := func(t *testing.T, field string) string {
+		t.Helper()
+		body := map[string]json.RawMessage{
+			"catalog_id":           json.RawMessage(`"catalog-1"`),
+			"name":                 json.RawMessage(`"resource"`),
+			"category":             json.RawMessage(`"api"`),
+			"api_effect_type":      json.RawMessage(`"read"`),
+			"api_definition":       json.RawMessage(`{}`),
+			"schema_definition":    json.RawMessage(`[{"name":"id","type":"integer","filterable":false}]`),
+			"expected_update_time": json.RawMessage(`1`),
+		}
+		key, value, _ := strings.Cut(field, ":")
+		body[strings.Trim(key, `"`)] = json.RawMessage(value)
+		encoded, err := json.Marshal(body)
+		require.NoError(t, err)
+		return string(encoded)
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		t.Run(method+"/duplicate key is rejected", func(t *testing.T) {
+			engine, _, _ := setupResourceHandlerTest(t)
+			body := strings.TrimSuffix(bodyForField(t, `"name":"resource"`), "}") + `,"name":"other"}`
+			request := httptest.NewRequest(method, urlForMethod(method), strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		})
+		for _, fields := range []string{
+			`"name":false`, `"api_effect_type":123`, `"schema_definition":{}`,
+			`"logical_type":"derived"`, `"logical_view_definition":{"sql":"SELECT 1"}`,
+			`"api_definition":[]`,
+			`"api_definition":{"request":{"method":false,"path":"read"}}`,
+			`"api_definition":{"response":{"statuses":{"200":{"result_rows":false}}}}`,
+		} {
+			t.Run(method+"/invalid/"+fields, func(t *testing.T) {
+				engine, _, rs := setupResourceHandlerTest(t)
+				rs.EXPECT().Create(gomock.Any(), gomock.Any()).Times(0)
+				rs.EXPECT().Update(gomock.Any(), gomock.Any()).Times(0)
+				request := httptest.NewRequest(method, urlForMethod(method), strings.NewReader(bodyForField(t, fields)))
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, request)
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			})
+		}
+		for _, fields := range []string{
+			`"unknown":null`, `"logic_type":"ignored"`, `"logic_definition":{"ignored":true}`, `"condition_constraints":{}`,
+			`"api_definition":{"input_schema":{}}`,
+			`"schema_definition":[{"name":"id","type":"integer","filterable":false,"condition_constraints":{"operations":["eq"]}}]`,
+			`"schema_definition":[{"name":"id","type":"integer","filterable":false,"foreign_property":0}]`,
+		} {
+			t.Run(method+"/unknown is ignored/"+fields, func(t *testing.T) {
+				engine, _, rs := setupResourceHandlerTest(t)
+				check := func(req *interfaces.ResourceRequest) {
+					assert.Equal(t, "resource", req.Name)
+					assert.Equal(t, "catalog-1", req.CatalogID)
+					assert.Equal(t, interfaces.ResourceCategoryAPI, req.Category)
+					assert.Equal(t, interfaces.APIEffectRead, req.APIEffectType)
+					assert.Equal(t, &interfaces.APIDefinition{}, req.APIDefinition)
+					require.Len(t, req.SchemaDefinition, 1)
+					assert.Equal(t, "id", req.SchemaDefinition[0].Name)
+					assert.Equal(t, interfaces.DataType_Integer, req.SchemaDefinition[0].Type)
+					assert.Empty(t, req.LogicalType)
+					assert.Nil(t, req.LogicalViewDefinition)
+				}
+				status := http.StatusCreated
+				if method == http.MethodPost {
+					rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+						check(req)
+						return &interfaces.Resource{ID: "res-1"}, nil
+					})
+				} else {
+					status = http.StatusNoContent
+					rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) error {
+						check(req)
+						assert.Equal(t, "res-1", req.ID)
+						return nil
+					})
+				}
+				request := httptest.NewRequest(method, urlForMethod(method), strings.NewReader(bodyForField(t, fields)))
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, request)
+				require.Equal(t, status, recorder.Code, recorder.Body.String())
+			})
+		}
+	}
+	t.Run("API update null definition mapping and effect are omitted for service preservation", func(t *testing.T) {
+		engine, _, rs := setupResourceHandlerTest(t)
+		rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *interfaces.ResourceRequest) error {
+			assert.Equal(t, "res-1", request.ID)
+			assert.Equal(t, "renamed", request.Name)
+			assert.Equal(t, interfaces.ResourceCategoryAPI, request.Category)
+			assert.Nil(t, request.APIDefinition)
+			assert.Nil(t, request.SchemaDefinition)
+			assert.Empty(t, request.APIEffectType)
+			return nil
+		})
+		body := `{"name":"renamed","category":"api","api_definition":null,"schema_definition":null,"api_effect_type":null,"logical_type":null,"logical_view_definition":null,"expected_update_time":1}`
+		request := httptest.NewRequest(http.MethodPut, "/api/vega-backend/in/v1/resources/res-1", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+	})
+	for _, method := range []string{http.MethodPost, http.MethodPut} {
+		for _, test := range []struct {
+			name, fields string
+			valid        bool
+		}{
+			{"foreign null and empty values", `"api_definition":null,"api_effect_type":"","logical_view_definition":null,"logical_type":""`, true},
+			{"foreign API effect", `"api_effect_type":"read"`, false},
+			{"foreign API definition", `"api_definition":{}`, false},
+			{"foreign logical type", `"logical_type":"derived"`, false},
+			{"foreign logical definition", `"logical_view_definition":{"sql":"SELECT 1"}`, false},
+		} {
+			t.Run(method+"/dataset/"+test.name, func(t *testing.T) {
+				engine, _, rs := setupResourceHandlerTest(t)
+				url := "/api/vega-backend/in/v1/resources"
+				if method == http.MethodPut {
+					url += "/res-1"
+				}
+				if test.valid {
+					if method == http.MethodPost {
+						rs.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+							assert.Nil(t, req.APIDefinition)
+							assert.Empty(t, req.APIEffectType)
+							assert.Nil(t, req.LogicalViewDefinition)
+							assert.Empty(t, req.LogicalType)
+							return &interfaces.Resource{ID: "res-1"}, nil
+						})
+					} else {
+						rs.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req *interfaces.ResourceRequest) error {
+							assert.Nil(t, req.APIDefinition)
+							assert.Empty(t, req.APIEffectType)
+							assert.Nil(t, req.LogicalViewDefinition)
+							assert.Empty(t, req.LogicalType)
+							return nil
+						})
+					}
+				} else {
+					rs.EXPECT().Create(gomock.Any(), gomock.Any()).Times(0)
+					rs.EXPECT().Update(gomock.Any(), gomock.Any()).Times(0)
+				}
+				body := `{"name":"dataset","category":"dataset","schema_definition":[{"name":"id","type":"integer"}],"expected_update_time":1,` + test.fields + `}`
+				request := httptest.NewRequest(method, url, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, request)
+				status := http.StatusBadRequest
+				if test.valid {
+					status = http.StatusCreated
+					if method == http.MethodPut {
+						status = http.StatusNoContent
+					}
+				}
+				require.Equal(t, status, recorder.Code, recorder.Body.String())
+			})
+		}
+	}
+	for _, fields := range []string{
+		`"api_effect_type":null,"api_definition":null,"schema_definition":null`,
+		`"api_effect_type":"read","api_definition":null,"schema_definition":[{"name":"id","type":"integer"}]`,
+		`"api_effect_type":"read","api_definition":{},"schema_definition":null`,
+		`"api_effect_type":null,"api_definition":{},"schema_definition":[{"name":"id","type":"integer"}]`,
+	} {
+		t.Run("API creation requires meaningful values/"+fields, func(t *testing.T) {
+			engine, _, rs := setupResourceHandlerTest(t)
+			rs.EXPECT().Create(gomock.Any(), gomock.Any()).Times(0)
+			request := httptest.NewRequest(http.MethodPost, "/api/vega-backend/in/v1/resources", strings.NewReader(`{"name":"resource","category":"api",`+fields+`}`))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+func TestRestHandlerPreviewResource(t *testing.T) {
+	engine, _, rs := setupResourceHandlerTest(t)
+	const path = "/api/vega-backend/in/v1/resources/preview"
+	const draft = `{"id":"view","catalog_id":"sales","category":"logical_view","logical_type":"query","name":"regions","tags":["orders"],"description":"draft","enabled":true,"logical_view_definition":{"query_format":"sql","query":"SELECT 1 AS v FROM {{orders}}"}}`
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(interfaces.HTTP_HEADER_ACCOUNT_ID, "author")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		return recorder
+	}
+	t.Run("invalid body", func(t *testing.T) {
+		assert.Equal(t, http.StatusBadRequest, post("{").Code)
+	})
+	t.Run("forwards the complete draft and returns metadata for an empty page", func(t *testing.T) {
+		rs.EXPECT().Preview(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, req *interfaces.ResourceRequest) (*interfaces.ResourcePreview, error) {
+				assert.Equal(t, "author", ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo).ID)
+				assert.Equal(t, "view", req.ID)
+				assert.Equal(t, "sales", req.CatalogID)
+				assert.Equal(t, interfaces.ResourceCategoryLogicalView, req.Category)
+				assert.Equal(t, interfaces.LogicalType_Query, req.LogicalType)
+				assert.Equal(t, "regions", req.Name)
+				assert.Equal(t, []string{"orders"}, req.Tags)
+				assert.Equal(t, "draft", req.Description)
+				assert.True(t, req.Enabled)
+				def, err := interfaces.DecodeQueryLogicalViewDefinition(req.LogicalViewDefinition)
+				require.NoError(t, err)
+				assert.Equal(t, interfaces.QueryFormatSQL, def.QueryFormat)
+				assert.Equal(t, "SELECT 1 AS v FROM {{orders}}", def.Query)
+				return &interfaces.ResourcePreview{SchemaDefinition: []*interfaces.Property{{Name: "v", Type: "integer"}}, Entries: []map[string]any{}}, nil
+			})
+		res := post(draft)
+		require.Equal(t, http.StatusOK, res.Code)
+		assert.Contains(t, res.Body.String(), `"schema_definition"`)
+		assert.Contains(t, res.Body.String(), `"entries":[]`)
+	})
+	t.Run("reports unavailable preview implementation", func(t *testing.T) {
+		rs.EXPECT().Preview(gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(t.Context(), http.StatusNotImplemented, httperrors.PublicError_NotImplemented))
+		assert.Equal(t, http.StatusNotImplemented, post(draft).Code)
+	})
 }

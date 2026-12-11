@@ -11,13 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/src/domain/valueobject/evidencevo"
-	"github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/src/port/driven/iartifactstore"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/src/domain/valueobject/evidencevo"
+	"github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/src/port/driven/iartifactstore"
 
 	docs "github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/docs/swagger"
 	observabilitylocale "github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/locale"
@@ -86,6 +87,7 @@ type App struct {
 	server         *httpserver.Server
 	internalServer *httpserver.Server
 	closeDatabase  func() error
+	openSearch     *opensearch.Client
 	stopWorkers    context.CancelFunc
 	workers        sync.WaitGroup
 	projection     *projectorsvc.Worker
@@ -101,7 +103,7 @@ func localizedHTTPClient(timeout time.Duration) *http.Client {
 	return observabilitylocale.WrapHTTPClient(&http.Client{Timeout: timeout})
 }
 
-func NewApp() (*App, error) {
+func NewApp() (_ *App, err error) {
 	observabilitylocale.Register()
 	httpServerConfig := conf.NewHTTPServerConfig()
 	openSearchConfig := conf.NewOpenSearchConfig()
@@ -110,19 +112,26 @@ func NewApp() (*App, error) {
 	resolverConfig := conf.NewBusinessResolverConfig()
 	docs.SwaggerInfo.BasePath = APIBasePath
 
-	openSearchClient := opensearch.New(
+	const openSearchTimeout = 3 * time.Second
+	openSearchClient, err := opensearch.New(
 		openSearchConfig.Endpoint,
 		opensearch.AuthConfig{
 			Enabled:  openSearchConfig.Auth.Enabled,
 			Username: openSearchConfig.Auth.Username,
 			Password: openSearchConfig.Auth.Password,
 		},
-		openSearchConfig.Timeout,
+		openSearchTimeout,
 	)
-	if err := openSearchClient.EnsureTraceTimestampPipeline(
-		context.Background(), openSearchConfig.TraceTimestampPipeline,
-		openSearchConfig.TraceIndex,
-	); err != nil {
+	if err != nil {
+		return nil, fmt.Errorf("initialize trace OpenSearch client: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			openSearchClient.Close()
+		}
+	}()
+	if err := openSearchClient.EnsureTraceTimestampPipeline(context.Background(),
+		openSearchConfig.TraceTimestampPipeline, openSearchConfig.TraceIndex); err != nil {
 		return nil, fmt.Errorf("initialize trace timestamp pipeline: %w", err)
 	}
 	traceDetailClient := opensearchtraceaccess.New(openSearchClient, openSearchConfig.TraceIndex)
@@ -562,7 +571,8 @@ func NewApp() (*App, error) {
 	if openSearchConfig.LogIndex != "" {
 		archiveSource.Log = opensearchconversationaudit.NewArchiveSource(openSearchClient, openSearchConfig.LogIndex)
 	}
-	archiveHandler := httphandler.NewArchiveHandler(archivesvc.New(archiveStore, archiveSource, archiveObjectStore, archivesvc.Options{LogLimits: conf.ReadLogArchiveLimits}), evidenceHandler)
+	archiveService := archivesvc.New(archiveStore, archiveSource, archiveObjectStore, archivesvc.Options{LogLimits: conf.ReadLogArchiveLimits, ChunkedTraceWrites: observabilityConfig.ChunkedTraceArchiveWrites})
+	archiveHandler := httphandler.NewArchiveHandler(archiveService, evidenceHandler)
 	traceHandler := httphandler.NewTraceHandlerWithTechnicalSources(
 		traceQueryService, evidenceService, sessionService, observabilityConfig.CursorSigningKey,
 	)
@@ -592,6 +602,7 @@ func NewApp() (*App, error) {
 		sessionHandler, ledgerHandler, metrics, capturePolicyHandler, enterpriseReader,
 	)
 	app.closeDatabase = closeDatabase
+	app.openSearch = openSearchClient
 	app.captureAudit = captureAudit
 	app.kafkaRuntimes = kafkaRuntimes
 	if evidenceKafkaRuntime != nil {
@@ -608,6 +619,12 @@ func NewApp() (*App, error) {
 	go func() {
 		defer app.workers.Done()
 		runRecordIntegritySupervisor(workerContext, evidenceService, 5*time.Second)
+	}()
+	// Archive runs continue in the background; a stop lets the current batch finish.
+	app.workers.Add(1)
+	go func() {
+		defer app.workers.Done()
+		archiveService.RunWorker(workerContext, 5*time.Second)
 	}()
 	if captureController != nil {
 		app.workers.Add(1)
@@ -1037,6 +1054,11 @@ func newAppWithArchiveAndCapture(
 		mux.HandleFunc(ObservabilityAPIBasePath+"/log-archive-jobs", readAuth(archiveHandler.ListOrCreate(observabilityvo.ArchiveKindLog)))
 		mux.HandleFunc(ObservabilityAPIBasePath+"/trace-archive-jobs", readAuth(archiveHandler.ListOrCreate(observabilityvo.ArchiveKindTrace)))
 		mux.HandleFunc(ObservabilityAPIBasePath+"/archive-jobs/", readAuth(archiveHandler.GetOrRetry))
+		mux.HandleFunc(ObservabilityAPIBasePath+"/archive-history", readAuth(archiveHandler.History))
+		mux.HandleFunc(ObservabilityAPIBasePath+"/archive-history/runs", readAuth(archiveHandler.RunHistory))
+		mux.HandleFunc(ObservabilityAPIBasePath+"/archive-history/batches", readAuth(archiveHandler.RunBatches))
+		mux.HandleFunc(ObservabilityAPIBasePath+"/archive-runs/", readAuth(archiveHandler.RunResult))
+		mux.HandleFunc(ObservabilityAPIBasePath+"/trace-archive-retained", readAuth(archiveHandler.Retained))
 	}
 	var enterpriseReader enterpriseroute.Reader
 	if len(enterpriseReaders) > 0 {
@@ -1140,6 +1162,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 		shutdownErr = errors.Join(shutdownErr, a.closeDatabase())
 	}
 	shutdownErr = errors.Join(shutdownErr, a.captureAudit.close())
+	if a.openSearch != nil {
+		a.openSearch.Close()
+	}
 	return shutdownErr
 }
 

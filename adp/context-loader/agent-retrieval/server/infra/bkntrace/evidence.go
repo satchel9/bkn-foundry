@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -19,15 +20,14 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/common"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/bkntrace/evidencepublisher"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -119,12 +119,9 @@ type eventContext struct {
 	businessRefs      []BusinessRef
 }
 
-// HashValue is ConfigStd, not the default sonic config, and the difference is not cosmetic: the
-// default config neither sorts map keys nor escapes HTML, so hashing a map returns a different
-// digest on every call - Go randomises map iteration order. ConfigStd reproduces encoding/json
-// byte for byte, which is what every peer that recomputes one of these digests still uses.
+// HashValue reports a stable digest of business values, including maps.
 func HashValue(value any) string {
-	raw, err := sonic.ConfigStd.Marshal(value)
+	raw, err := jsoncodec.Marshal(value, jsonv2.Deterministic(true))
 	if err != nil {
 		raw = []byte(fmt.Sprintf("%v", value))
 	}
@@ -354,13 +351,6 @@ func EmitQueryObjectInstanceEvents(ctx context.Context, logger interfaces.Logger
 	return submitAndReturnFirstEventID(ctx, logger, req, BuildQueryObjectInstanceEvents(ctx, req, resp))
 }
 
-func EmitQueryMetricEvents(ctx context.Context, logger interfaces.Logger, req *interfaces.QueryMetricReq, resp *interfaces.QueryMetricResp) string {
-	if !EvidenceEnabled() {
-		return ""
-	}
-	return submitAndReturnFirstEventID(ctx, logger, req, BuildQueryMetricEvents(ctx, req, resp))
-}
-
 func EmitQueryInstanceSubgraphEvents(ctx context.Context, logger interfaces.Logger, req *interfaces.QueryInstanceSubgraphReq, resp *interfaces.QueryInstanceSubgraphResp) string {
 	if !EvidenceEnabled() {
 		return ""
@@ -436,7 +426,9 @@ func BuildSearchSchemaEvents(ctx context.Context, req *interfaces.SearchSchemaRe
 	refs := schemaEvidenceRefs(resolvedKnID(req), resp)
 	candidateCount := 0
 	if resp != nil {
-		candidateCount = len(resp.ObjectTypes) + len(resp.RelationTypes) + len(resp.ActionTypes) + len(resp.MetricTypes)
+		candidateCount = len(resp.ObjectTypes) + len(resp.RelationTypes)
+		_, extra := extensionConceptEvidence(resp.Extra)
+		candidateCount += extra
 	}
 	return buildRetrievalEvents(ec, "context.search_schema", HashValue(strings.TrimSpace(req.Query)), candidateCount, false, refs)
 }
@@ -504,51 +496,6 @@ func BuildQueryObjectInstanceEvents(ctx context.Context, req *interfaces.QueryOb
 	return buildRetrievalEvents(ec, "context.query_object", queryObjectConditionHash(req), candidateCount, queryObjectTruncated(req, resp), refs)
 }
 
-func BuildQueryMetricEvents(ctx context.Context, req *interfaces.QueryMetricReq, resp *interfaces.QueryMetricResp) []Event {
-	ec, ok := contextFromRequest(ctx, nil)
-	if !ok || req == nil || strings.TrimSpace(req.KnID) == "" || strings.TrimSpace(req.MetricID) == "" {
-		return nil
-	}
-	rows := []map[string]any{}
-	status := ""
-	if resp != nil {
-		status = resp.Status
-		for _, entry := range resp.Entries {
-			row := map[string]any{"dimension_cells": entry.DimensionCells, "value": entry.Value, "status": entry.Status}
-			if entry.Time != nil {
-				row["time"] = *entry.Time
-			}
-			rows = append(rows, row)
-		}
-	}
-	metricRef := fmt.Sprintf("metric:%s:%s:v%d", strings.TrimSpace(req.KnID), strings.TrimSpace(req.MetricID), req.Version)
-	truncated := resp != nil && (resp.NextCursor != "" || resp.Status == "partial")
-	payload := map[string]any{
-		"metric_ref": metricRef, "network_ref": "kn:" + strings.TrimSpace(req.KnID),
-		"branch": req.Branch, "version": req.Version, "group_by": req.Query.GroupBy, "conditions": req.Query.Filter,
-		"having": req.Query.Having, "order_by": req.Query.OrderBy,
-		"page_size": req.Query.PageSize, "cursor": req.Query.Cursor,
-		"time": req.Query.Time, "status": status,
-		"aggregation_definition": "defined_by_metric", "rows": rows, "row_count": len(rows),
-		"complete": resp != nil && !truncated, "truncated": truncated, "cardinality": "object_metric_entries",
-		"source_refs": []map[string]any{
-			controlledRef("kn:"+strings.TrimSpace(req.KnID), "knowledge_network"),
-			controlledRef(metricRef, "metric"),
-		},
-	}
-	if resp != nil {
-		payload["total_count"] = resp.TotalCount
-		payload["empty_reason"] = resp.EmptyReason
-		payload["next_cursor"] = resp.NextCursor
-	}
-	if req.Query.BucketSelection != nil {
-		payload["bucket_selection"] = req.Query.BucketSelection
-	}
-	event := buildEvent(ec, "metric.query.completed", "context.query_metric", payload, "", ec.causationEventID)
-	event["bkn.trace.schema.version"] = "2.2.0"
-	return []Event{event}
-}
-
 func BuildQueryInstanceSubgraphEvents(ctx context.Context, req *interfaces.QueryInstanceSubgraphReq, resp *interfaces.QueryInstanceSubgraphResp) []Event {
 	ec, ok := contextFromRequest(ctx, nil)
 	if !ok {
@@ -578,7 +525,7 @@ func BuildRunCypherEvents(ctx context.Context, knID, query string, rowCount int,
 	truncationReason := ""
 	if descriptorMap, ok := descriptorPayload.(map[string]any); ok {
 		limitSource, _ := descriptorMap["limit_source"].(string)
-		effectiveLimit, hasLimit := descriptorMap["effective_limit"].(float64)
+		effectiveLimit, hasLimit := floatValue(descriptorMap["effective_limit"])
 		if limitSource == "default" && hasLimit && effectiveLimit > 0 && rowCount >= int(effectiveLimit) {
 			truncated = true
 			truncationReason = "default_limit_reached"
@@ -643,7 +590,7 @@ func descriptorValue(raw json.RawMessage) any {
 		return nil
 	}
 	var value map[string]any
-	if sonic.ConfigStd.Unmarshal(raw, &value) != nil ||
+	if jsoncodec.Unmarshal(raw, &value) != nil ||
 		stringValue(value["version"]) != "semantic-query-descriptor/v1" ||
 		stringValue(value["producer_profile"]) == "" {
 		return nil
@@ -762,9 +709,11 @@ func BuildSchemaSnapshotEvents(ctx context.Context, kind, knID string, ids []str
 		}
 		refs = append(refs, controlledRef(kind+":"+strings.TrimSpace(knID)+":"+id, refType))
 	}
+	count, done := schemaDefinitionCount(kind, definition), schemaSnapshotComplete(kind, definition, complete)
+	definition, count, done = extendSnapshot(ctx, kind, strings.TrimSpace(knID), ids, definition, count, done)
 	payload := map[string]any{
 		"network_ref": "kn:" + strings.TrimSpace(knID), "schema_kind": kind,
-		"definition_refs": refs, "definition_count": schemaDefinitionCount(kind, definition), "complete": schemaSnapshotComplete(kind, definition, complete),
+		"definition_refs": refs, "definition_count": count, "complete": done,
 		"definition": definition, "source_refs": refs,
 	}
 	event := buildEvent(ec, "ontology.schema.snapshot", "context.get_"+kind+"_schema", payload, "", ec.causationEventID)
@@ -777,8 +726,7 @@ func schemaDefinitionCount(kind string, definition any) int {
 		return 0
 	}
 	if kind == "network" {
-		count, _ := mountedCapabilityTotal(definition)
-		return count
+		return networkConceptCount(definition)
 	}
 	value := reflect.ValueOf(definition)
 	for value.Kind() == reflect.Pointer || value.Kind() == reflect.Interface {
@@ -799,24 +747,23 @@ func schemaSnapshotComplete(kind string, definition any, complete bool) bool {
 	if kind != "network" {
 		return complete
 	}
-	_, known := mountedCapabilityTotal(definition)
-	return complete && known
+	return complete
 }
 
-func mountedCapabilityTotal(definition any) (int, bool) {
+// networkConceptCount counts the object and relation types a network snapshot carries.
+func networkConceptCount(definition any) int {
 	raw, err := json.Marshal(definition)
 	if err != nil {
-		return 0, false
+		return 0
 	}
 	var snapshot struct {
-		MountedCapabilities *struct {
-			Total int `json:"total"`
-		} `json:"mounted_capabilities"`
+		ObjectTypes   []json.RawMessage `json:"object_types"`
+		RelationTypes []json.RawMessage `json:"relation_types"`
 	}
-	if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot.MountedCapabilities == nil || snapshot.MountedCapabilities.Total < 0 {
-		return 0, false
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return 0
 	}
-	return snapshot.MountedCapabilities.Total, true
+	return len(snapshot.ObjectTypes) + len(snapshot.RelationTypes)
 }
 
 func buildRetrievalEvents(ec eventContext, operation, queryHash string, candidateCount int, truncated bool, refs []map[string]any) []Event {
@@ -953,7 +900,7 @@ func coreHTTPError(resp *http.Response) error {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	_ = sonic.Unmarshal(body, &payload)
+	_ = jsoncodec.Unmarshal(body, &payload)
 	if payload.Error.Code != "" || payload.Error.Message != "" {
 		payload.Code = payload.Error.Code
 		payload.Message = payload.Error.Message
@@ -1005,14 +952,8 @@ type trace30OperationEdge struct {
 }
 
 func trace30EvidenceEvent(traceBlock map[string]any, event Event, derivedRefs []BusinessRef) (trace30Event, error) {
-	// agent-observability admits an event only if payload_hash equals the canonical hash of the
-	// envelope it receives (ledgervo.CanonicalPayloadHash), so the digest is taken over that same
-	// canonical form rather than over these bytes. Hashing the bytes as marshalled held only while
-	// every value in the envelope already came out the way encoding/json writes it: default sonic
-	// left map keys unsorted and every event was rejected (#1092), and ConfigStd still writes struct
-	// fields in declaration order, so the schema snapshot, whose definition is a struct, was
-	// rejected on every call (#1711). ConfigStd stays for sorted, stable output.
-	envelope, err := sonic.ConfigStd.Marshal(event)
+	// The receiver compares payload_hash against its canonical form of the envelope.
+	envelope, err := jsoncodec.Marshal(event)
 	if err != nil {
 		return trace30Event{}, err
 	}
@@ -1055,8 +996,8 @@ func trace30EvidenceEvent(traceBlock map[string]any, event Event, derivedRefs []
 
 // canonicalPayloadHash reproduces agent-observability's ledgervo.CanonicalPayloadHash, the value
 // the ledger compares payload_hash against: decode into generic JSON, re-encode with
-// encoding/json, sha256. Keep it on encoding/json rather than sonic - escaping and float
-// formatting have to match the receiver byte for byte. The shared test vector in both modules
+// encoding/json, sha256. Escaping and float formatting have to match the receiver byte for byte.
+// The shared test vector in both modules
 // fails if either side changes the algorithm.
 func canonicalPayloadHash(envelope []byte) string {
 	var decoded any
@@ -1135,29 +1076,22 @@ func trace30BusinessRefs(event Event, derivedRefs []BusinessRef) []trace30Busine
 func trace30CanonicalRefID(refType, refID string) bool {
 	prefix, ok := businessRefPrefixes[refType]
 	if !ok {
+		if class, found := extensionRefClass(refType); found {
+			return canonicalExtensionRefID(class, refID)
+		}
 		return false
 	}
 	count := 3
 	switch refType {
 	case "knowledge_network", "data_resource":
 		count = 2
-	case "object_instance", "action_instance", "property", "logic":
+	case "object_instance", "property", "logic":
 		count = 4
 	}
 	parts := strings.Split(refID, ":")
-	if refType == "object_instance" || refType == "action_instance" {
+	if refType == "object_instance" {
 		// Instance keys may themselves contain colons.
 		parts = strings.SplitN(refID, ":", count)
-	}
-	if refType == "metric" && len(parts) == 4 {
-		if len(parts[3]) < 2 || parts[3][0] != 'v' {
-			return false
-		}
-		version, err := strconv.Atoi(parts[3][1:])
-		if err != nil || version <= 0 {
-			return false
-		}
-		parts = parts[:3]
 	}
 	if len(parts) != count || parts[0] != prefix {
 		return false
@@ -1176,12 +1110,16 @@ func trace30RefType(value string) string {
 		return "object_type"
 	case "relation":
 		return "relation_type"
-	case "action":
-		return "action_type"
 	case "knowledge_network", "object_type", "object_instance", "property", "relation_type",
-		"data_resource", "metric", "logic", "function", "action_type", "action_instance":
+		"data_resource", "logic":
 		return value
 	default:
+		if class, ok := extensionRefClass(value); ok {
+			return class.Type
+		}
+		if class, ok := extensionRefClassByConceptKind(value); ok {
+			return class.Type
+		}
 		return ""
 	}
 }
@@ -1221,7 +1159,7 @@ func intValue(value any, fallback int) int {
 		return int(typed)
 	case json.Number:
 		// Downstream bodies are decoded with UseNumber so that wide integers keep
-		// their digits; see drivenadapters.precisionJSON.
+		// their digits; see comm-go/jsoncodec.
 		if parsed, err := typed.Int64(); err == nil {
 			return int(parsed)
 		}
@@ -1421,7 +1359,7 @@ func schemaEvidenceRefs(knID string, resp *interfaces.SearchSchemaResp) []map[st
 	if resp == nil || strings.TrimSpace(knID) == "" {
 		return nil
 	}
-	refs := make([]map[string]any, 0, 1+len(resp.ObjectTypes)+len(resp.RelationTypes)+len(resp.ActionTypes)+len(resp.MetricTypes))
+	refs := make([]map[string]any, 0, 1+len(resp.ObjectTypes)+len(resp.RelationTypes))
 	refs = append(refs, map[string]any{
 		"ref_id":         "kn:" + knID,
 		"ref_type":       "knowledge_network",
@@ -1432,8 +1370,8 @@ func schemaEvidenceRefs(knID string, resp *interfaces.SearchSchemaResp) []map[st
 	})
 	refs = append(refs, conceptRefs("object", "object", knID, resp.ObjectTypes)...)
 	refs = append(refs, conceptRefs("relation", "relation", knID, resp.RelationTypes)...)
-	refs = append(refs, conceptRefs("action_type", "action", knID, resp.ActionTypes)...)
-	refs = append(refs, metricConceptRefs(knID, resp.MetricTypes)...)
+	extraRefs, _ := extensionConceptEvidenceFor(knID, resp.Extra)
+	refs = append(refs, extraRefs...)
 	return refs
 }
 
@@ -1461,32 +1399,6 @@ func conceptRefs(kind, refType, knID string, items []any) []map[string]any {
 	return refs
 }
 
-func metricConceptRefs(knID string, items []any) []map[string]any {
-	refs := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		itemMap, ok := asMap(item)
-		if !ok {
-			continue
-		}
-		id := firstString(itemMap, "concept_id", "id")
-		version := intValue(itemMap["version"], 0)
-		if id == "" || version < 1 {
-			continue
-		}
-		versionStatus := fmt.Sprintf("v%d", version)
-		refs = append(refs, map[string]any{
-			"ref_id":         "metric:" + knID + ":" + id + ":" + versionStatus,
-			"ref_type":       "metric",
-			"source_system":  ModuleName,
-			"summary_hash":   HashValue(safeConceptSummary("metric", itemMap)),
-			"validity":       "observed",
-			"version_status": versionStatus,
-			"visibility":     "visible",
-		})
-	}
-	return refs
-}
-
 func safeConceptSummary(kind string, item map[string]any) map[string]any {
 	return map[string]any{
 		"kind":                  kind,
@@ -1506,12 +1418,12 @@ func asMap(value any) (map[string]any, bool) {
 	if itemMap, ok := value.(map[string]any); ok {
 		return itemMap, true
 	}
-	raw, err := sonic.ConfigStd.Marshal(value)
+	raw, err := jsoncodec.Marshal(value)
 	if err != nil {
 		return nil, false
 	}
 	var itemMap map[string]any
-	if err := common.UnmarshalPreciseJSON(raw, &itemMap); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &itemMap); err != nil {
 		return nil, false
 	}
 	return itemMap, true
@@ -1608,8 +1520,7 @@ func queryObjectTruncated(req *interfaces.QueryObjectInstancesReq, resp *interfa
 	if resp.Cursor != "" {
 		return true
 	}
-	// Missing TotalCount means that the downstream has not calculated the total (this is true from the second page of the cursor), and it is not a zero hit;
-	// This path has been picked up upstream by the Cursor branch, so just don't treat nil as 0.
+	// Without a reported total, the page size does not establish whether more rows exist.
 	if req == nil || resp.TotalCount == nil || *resp.TotalCount <= 0 {
 		return false
 	}

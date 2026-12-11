@@ -26,6 +26,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common/visitor"
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
@@ -40,41 +41,32 @@ import (
 //	POST   → batch create documents (dataset category only)
 //	DELETE → delete documents by filter (dataset category only)
 func (r *restHandler) PostResourceDataByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		_ = r.postResourceData(c, caller)
 	}
-	r.postResourceData(c, visitor, false)
 }
 
 // PostResourceDataByIn handles POST /api/vega-backend/in/v1/resources/:id/data (Internal).
 func (r *restHandler) PostResourceDataByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
-	r.postResourceData(c, visitor, true)
+	caller := visitor.GenerateVisitor(c)
+	_ = r.postResourceData(c, caller)
 }
 
-// postResourceData dispatches POST /resources/:id/data to the right branch based on
-// When X-HTTP-Method-Override header.s2sInternal is true (only for /in/ internal network endpoints),
-// Skip the per-account view_detail check for internal directory resources.
-func (r *restHandler) postResourceData(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+// postResourceData 按方法覆盖头分发资源数据请求。
+func (r *restHandler) postResourceData(c *gin.Context, caller hydra.Visitor) error {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	if s2sInternal {
-		ctx = interfaces.WithS2SInternalAccess(ctx)
-		if callerID := strings.TrimSpace(c.GetHeader(interfaces.HTTPHeaderBKNCallerID)); callerID != "" {
-			ctx = interfaces.WithCursorQuotaOwner(ctx, callerID)
-		}
-	}
+	c.Request = c.Request.WithContext(ctx)
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	override := strings.ToUpper(c.GetHeader(interfaces.HTTP_HEADER_METHOD_OVERRIDE))
 	switch override {
 	case http.MethodGet:
-		r.queryResourceData(c, ctx, span)
+		return r.queryResourceData(c, ctx, span)
 	case http.MethodPost:
 		r.createResourceData(c, ctx, span)
 	case http.MethodDelete:
@@ -84,112 +76,49 @@ func (r *restHandler) postResourceData(c *gin.Context, visitor hydra.Visitor, s2
 		otellog.LogError(ctx, fmt.Sprintf("%s. %v", httpErr.ErrorCode, httpErr.ErrorDetails), httpErr)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
+		return httpErr
 	}
+	return nil
 }
 
 // queryResourceData handles POST /resources/:id/data + Override: GET.
 // Generic resource-data query, supports any category.
-func (r *restHandler) queryResourceData(c *gin.Context, ctx context.Context, span trace.Span) {
+func (r *restHandler) queryResourceData(c *gin.Context, ctx context.Context, span trace.Span) error {
 	start := time.Now()
 	resourceID := c.Param("id")
-	params, ok := bindResourceDataQuery(c, ctx, span)
-	if !ok {
-		return
-	}
-
-	resource, err := r.resourceForDataOperation(ctx, resourceID, interfaces.OPERATION_TYPE_QUERY_DATA)
-	if err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
-		otellog.LogError(ctx, "Get resource failed", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if resource == nil {
-		httpErr := httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
-		otellog.LogError(ctx, "Resource not found", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	r.executeResourceDataQuery(c, ctx, span, resource, params, start)
-}
-
-// queryProxyResourceData reads a resource after the final PEP without falling back to caller authorization.
-func (r *restHandler) queryProxyResourceData(c *gin.Context, ctx context.Context, span trace.Span,
-	resource *interfaces.Resource) {
-	start := time.Now()
-	params, ok := bindResourceDataQuery(c, ctx, span)
-	if !ok {
-		return
-	}
-	r.executeResourceDataQuery(c, ctx, span, resource, params, start)
-}
-
-func bindResourceDataQuery(c *gin.Context, ctx context.Context, span trace.Span) (*interfaces.ResourceDataQueryParams, bool) {
 	var params interfaces.ResourceDataQueryParams
-	if err := common.BindPreciseJSON(c.Request.Body, &params); err != nil {
+	if err := common.BindJSON(c.Request.Body, &params); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
-			WithErrorDetails(err.Error())
+			WithErrorDetails("invalid resource data query request body")
 		otellog.LogError(ctx, "Bind resource data query request failed", httpErr)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
-		return nil, false
+		return httpErr
 	}
-	if err := ValidateResourceDataQueryParams(ctx, &params); err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
-		otellog.LogError(ctx, "Validate resource data query params failed", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return nil, false
-	}
-	return &params, true
-}
-
-func (r *restHandler) executeResourceDataQuery(c *gin.Context, ctx context.Context, span trace.Span,
-	resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams, start time.Time) {
-	warning, err := resourcelogic.EnsureResourceQueryable(ctx, resource)
+	result, category, err := r.rds.QueryByID(ctx, resourceID, &params)
 	if err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
-		otellog.LogError(ctx, "Resource is not queryable", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		httpErr := proxyResourceHTTPError(ctx, err, verrors.VegaBackend_Resource_InternalError)
+		telemetryErr := resourceErrorForTelemetry(category, httpErr)
+		otellog.LogError(ctx, "Query resource data failed", telemetryErr)
+		oteltrace.AddHttpAttrs4HttpError(span, telemetryErr)
 		rest.ReplyError(c, httpErr)
-		return
-	}
-	if warning != "" {
-		otellog.LogWarn(ctx, "Query hit deprecated resource: "+warning)
-	}
-	if err := validateResourceDataQueryGroupByFields(ctx, params, resource.SchemaDefinition); err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
-		otellog.LogError(ctx, "Validate resource data group by fields failed", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-
-	result, err := r.rds.QueryWithPaging(ctx, resource, params)
-	if err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
-		otellog.LogError(ctx, "Query resource data failed", httpErr)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
+		return err
 	}
 
 	resultData := map[string]any{
 		"query_source":   result.QuerySource,
 		"entries":        result.Entries,
 		"is_approximate": result.IsApproximate,
+		"is_sorted":      result.IsSorted,
 	}
-	if params.NeedTotal || result.NeedTotal {
-		resultData["total_count"] = result.TotalCount
+	if result.TotalCount != nil {
+		resultData["total_count"] = *result.TotalCount
 	}
 	if result.Paging != nil {
 		resultData["paging"] = result.Paging
 	}
-	if warning != "" {
-		resultData["warnings"] = []string{warning}
+	if len(result.Warnings) > 0 {
+		resultData["warnings"] = result.Warnings
 	}
 
 	logger.Debug("Handler queryResourceData Success")
@@ -197,6 +126,7 @@ func (r *restHandler) executeResourceDataQuery(c *gin.Context, ctx context.Conte
 	rest.ReplyOkWithHeaders(c, http.StatusOK, resultData, map[string]string{
 		interfaces.X_REQUEST_TOOK: time.Since(start).String(),
 	})
+	return nil
 }
 
 // createResourceData handles POST /resources/:id/data + Override: POST.
@@ -208,7 +138,7 @@ func (r *restHandler) createResourceData(c *gin.Context, ctx context.Context, sp
 	}
 
 	var document map[string]any
-	if err := common.BindPreciseJSON(c.Request.Body, &document); err != nil {
+	if err := common.BindJSON(c.Request.Body, &document); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
 			WithErrorDetails(err.Error())
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -240,7 +170,7 @@ func (r *restHandler) deleteResourceDataByQuery(c *gin.Context, ctx context.Cont
 	}
 
 	var params interfaces.ResourceDataQueryParams
-	if err := common.BindPreciseJSON(c.Request.Body, &params); err != nil {
+	if err := common.BindJSON(c.Request.Body, &params); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
 			WithErrorDetails(err.Error())
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -298,26 +228,23 @@ func (r *restHandler) deleteResourceDataByQuery(c *gin.Context, ctx context.Cont
 
 // PutResourceDataByEx 批量完整替换 Dataset 文档。
 func (r *restHandler) PutResourceDataByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.putResourceData(c, caller)
 	}
-	r.putResourceData(c, visitor, false)
 }
 
 func (r *restHandler) PutResourceDataByIn(c *gin.Context) {
-	r.putResourceData(c, visitor.GenerateVisitor(c), true)
+	caller := visitor.GenerateVisitor(c)
+	r.putResourceData(c, caller)
 }
 
-func (r *restHandler) putResourceData(c *gin.Context, visitor hydra.Visitor, internal bool) {
+func (r *restHandler) putResourceData(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	if internal {
-		ctx = interfaces.WithS2SInternalAccess(ctx)
-	}
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	resource, ok := r.requireDatasetResource(c, ctx, span, c.Param("id"), interfaces.OPERATION_TYPE_DATA_WRITE)
@@ -331,7 +258,7 @@ func (r *restHandler) putResourceData(c *gin.Context, visitor hydra.Visitor, int
 	}
 	data, err := io.ReadAll(c.Request.Body)
 	if err == nil {
-		err = common.UnmarshalPreciseJSON(data, &request)
+		err = jsoncodec.Unmarshal(data, &request)
 	}
 	if err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
@@ -365,31 +292,26 @@ func (r *restHandler) putResourceData(c *gin.Context, visitor hydra.Visitor, int
 
 // GetResourceDataDocByEx handles GET /api/vega-backend/v1/resources/:id/data/:docid (External).
 func (r *restHandler) GetResourceDataDocByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.getResourceDataDoc(c, caller)
 	}
-	r.getResourceDataDoc(c, visitor, false)
 }
 
 // GetResourceDataDocByIn handles GET /api/vega-backend/in/v1/resources/:id/data/:docid (Internal).
 func (r *restHandler) GetResourceDataDocByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
-	r.getResourceDataDoc(c, visitor, true)
+	caller := visitor.GenerateVisitor(c)
+	r.getResourceDataDoc(c, caller)
 }
 
-// getResourceDataDoc reads one or more documents. When s2sInternal is true (only for /in/ internal network endpoints),
-// Skip the per-account view_detail check for internal directory resources.
-func (r *restHandler) getResourceDataDoc(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+// getResourceDataDoc reads one or more documents.
+func (r *restHandler) getResourceDataDoc(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	if s2sInternal {
-		ctx = interfaces.WithS2SInternalAccess(ctx)
-	}
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	resource, ok := r.requireDatasetResource(c, ctx, span, c.Param("id"), interfaces.OPERATION_TYPE_QUERY_DATA)
@@ -442,31 +364,25 @@ func (r *restHandler) getResourceDataDoc(c *gin.Context, visitor hydra.Visitor, 
 // PutResourceDataDocByEx handles PUT /api/vega-backend/v1/resources/:id/data/:docid (External).
 // Single-document update; docid from path takes precedence over any `_id` field in body.
 func (r *restHandler) PutResourceDataDocByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.putResourceDataDoc(c, caller)
 	}
-	r.putResourceDataDoc(c, visitor, false)
 }
 
 // PutResourceDataDocByIn handles PUT /api/vega-backend/in/v1/resources/:id/data/:docid (Internal).
 func (r *restHandler) PutResourceDataDocByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
-	r.putResourceDataDoc(c, visitor, true)
+	caller := visitor.GenerateVisitor(c)
+	r.putResourceDataDoc(c, caller)
 }
 
-// putResourceDataDoc updates a single document. When s2sInternal is true (only for /in/ internal network endpoints),
-// Skip the per-account view_detail check for internal directory resources.
-func (r *restHandler) putResourceDataDoc(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+// putResourceDataDoc updates a single document.
+func (r *restHandler) putResourceDataDoc(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	if s2sInternal {
-		ctx = interfaces.WithS2SInternalAccess(ctx)
-	}
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	resource, ok := r.requireDatasetResource(c, ctx, span, c.Param("id"), interfaces.OPERATION_TYPE_DATA_WRITE)
@@ -484,7 +400,7 @@ func (r *restHandler) putResourceDataDoc(c *gin.Context, visitor hydra.Visitor, 
 	}
 
 	var doc map[string]any
-	if err := common.BindPreciseJSON(c.Request.Body, &doc); err != nil {
+	if err := common.BindJSON(c.Request.Body, &doc); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
 			WithErrorDetails(err.Error())
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
@@ -519,31 +435,25 @@ func (r *restHandler) putResourceDataDoc(c *gin.Context, visitor hydra.Visitor, 
 // Deletes one or more documents by IDs. Missing IDs reject the whole request by default;
 // callers can opt into skipping them with ?ignore_missing=true.
 func (r *restHandler) DeleteResourceDataByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.deleteResourceData(c, caller)
 	}
-	r.deleteResourceData(c, visitor, false)
 }
 
 // DeleteResourceDataByIn handles DELETE /api/vega-backend/in/v1/resources/:id/data/:docid (Internal).
 func (r *restHandler) DeleteResourceDataByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	// The internal network /in/ is the S2S boundary within the cluster: mark S2S to allow per-account authentication for internal infrastructure resources by default.
-	r.deleteResourceData(c, visitor, true)
+	caller := visitor.GenerateVisitor(c)
+	r.deleteResourceData(c, caller)
 }
 
-// deleteResourceData deletes documents in batches by ID. When s2sInternal is true (only for /in/ internal network endpoints),
-// Skip the per-account view_detail check for internal directory resources.
-func (r *restHandler) deleteResourceData(c *gin.Context, visitor hydra.Visitor, s2sInternal bool) {
+// deleteResourceData deletes documents in batches by ID.
+func (r *restHandler) deleteResourceData(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
-	if s2sInternal {
-		ctx = interfaces.WithS2SInternalAccess(ctx)
-	}
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	resource, ok := r.requireDatasetResource(c, ctx, span, c.Param("id"), interfaces.OPERATION_TYPE_DATA_WRITE)
@@ -582,7 +492,7 @@ func (r *restHandler) requireDatasetResource(c *gin.Context, ctx context.Context
 	id, operation string) (*interfaces.Resource, bool) {
 	resource, err := r.resourceForDataOperation(ctx, id, operation)
 	if err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Resource_InternalError)
+		httpErr := proxyResourceHTTPError(ctx, err, verrors.VegaBackend_Resource_InternalError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return nil, false
@@ -606,7 +516,7 @@ func (r *restHandler) requireDatasetResource(c *gin.Context, ctx context.Context
 // resourceForDataOperation authorizes the data operation independently from
 // resource:view_detail, then loads the resource needed to execute it.
 func (r *restHandler) resourceForDataOperation(ctx context.Context, id, operation string) (*interfaces.Resource, error) {
-	if err := r.rs.CheckResourcePermission(ctx, id, operation); err != nil {
+	if err := r.checkResourcePermission(ctx, id, operation); err != nil {
 		return nil, err
 	}
 	return r.rs.InternalGetByID(ctx, nil, id)

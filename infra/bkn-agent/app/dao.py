@@ -1,10 +1,11 @@
 import hashlib
 import json
+import logging
 import time
 import uuid
 from typing import Optional
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.commons.i18n import localized_message
@@ -26,6 +27,9 @@ from app.models import (
     ThreadRow,
     UserSettingRow,
 )
+
+logger = logging.getLogger(__name__)
+TASK_FAILURE_DETAIL_MAX_BYTES = 65_535  # MariaDB TEXT capacity in bytes.
 
 
 def _now_ms() -> int:
@@ -80,13 +84,24 @@ async def get_agent(session: AsyncSession, agent_id: str) -> Optional[AgentOut]:
     return _to_out(row) if row else None
 
 
-async def list_agents(session: AsyncSession, page: int, size: int) -> tuple[list[AgentOut], int]:
+async def list_agents(
+    session: AsyncSession, page: int, size: int, exclude: frozenset[str] = frozenset()
+) -> tuple[list[AgentOut], int]:
+    """One page of Agents, newest first. ``exclude`` leaves Agents out of both
+    the page and the total."""
+    kept = AgentRow.f_agent_id.not_in(exclude) if exclude else true()
     rows = (
         await session.execute(
-            select(AgentRow).order_by(AgentRow.f_update_time.desc()).offset((page - 1) * size).limit(size)
+            select(AgentRow)
+            .where(kept)
+            .order_by(AgentRow.f_update_time.desc())
+            .offset((page - 1) * size)
+            .limit(size)
         )
     ).scalars().all()
-    total = (await session.execute(select(func.count()).select_from(AgentRow))).scalar_one()
+    total = (
+        await session.execute(select(func.count()).select_from(AgentRow).where(kept))
+    ).scalar_one()
     return [_to_out(r) for r in rows], total
 
 
@@ -551,6 +566,15 @@ async def set_task_status(
     if output is not None:
         row.f_output = output
     if failure_detail is not None:
+        encoded = failure_detail.encode("utf-8", errors="replace")
+        if len(encoded) > TASK_FAILURE_DETAIL_MAX_BYTES:
+            suffix = "… [truncated]"
+            room = TASK_FAILURE_DETAIL_MAX_BYTES - len(suffix.encode("utf-8"))
+            failure_detail = encoded[:room].decode("utf-8", errors="ignore") + suffix
+            logger.error("Truncated task failure detail: task_id=%s original_bytes=%d",
+                         task_id, len(encoded))
+        else:
+            failure_detail = encoded.decode("utf-8")
         row.f_failure_detail = failure_detail
     row.f_update_time = _now_ms()
     await session.commit()

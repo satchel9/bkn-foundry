@@ -7,15 +7,14 @@
 package rest
 
 import (
-	"crypto/tls"
+	"context"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
-	"github.com/opensearch-project/opensearch-go/v2"
+	"github.com/opensearch-project/opensearch-go/v5"
+	"github.com/opensearch-project/opensearch-go/v5/opensearchapi"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 )
@@ -29,8 +28,17 @@ type OpenSearchClientConfig struct {
 	Password string `json:"-"`
 }
 
-// NewOpenSearchClient initializes an OpenSearch client.
-func NewOpenSearchClient(cfg OpenSearchClientConfig) *opensearch.Client {
+// NewOpenSearchClient creates a client and probes the configured endpoint.
+// A construction error returns nil. A failed probe leaves the client available
+// for later requests. The caller should close the client when it is retired.
+func NewOpenSearchClient(cfg OpenSearchClientConfig) *opensearchapi.Client {
+	return NewOpenSearchClientWithTimeout(cfg, 0)
+}
+
+// NewOpenSearchClientWithTimeout bounds each request attempt, including startup probe attempts.
+// A valid OPENSEARCH_GO_REQUEST_TIMEOUT value takes precedence over timeout.
+// Zero uses the SDK default. The caller should close the client when it is retired.
+func NewOpenSearchClientWithTimeout(cfg OpenSearchClientConfig, timeout time.Duration) *opensearchapi.Client {
 	// Initialize the HTTP client.
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
@@ -42,56 +50,42 @@ func NewOpenSearchClient(cfg OpenSearchClientConfig) *opensearch.Client {
 		ExpectContinueTimeout: 30 * time.Second, // Wait time for the first response.
 		MaxIdleConnsPerHost:   500,              // Maximum idle connections per host.
 		TLSHandshakeTimeout:   30 * time.Second,
-		//nolint:gosec // Existing deployments may use self-signed certificates.
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-		},
+		TLSClientConfig:       OutboundTLSConfig(),
 	}
 
 	// Endpoint address.
 	address := fmt.Sprintf("%s://%s:%d", cfg.Protocol, cfg.Host, cfg.Port)
 
-	// Retry policy.
-	retryBackoff := backoff.NewExponentialBackOff()
-
-	// Initialize the OpenSearch client.
-	osc, _ := opensearch.NewClient(opensearch.Config{
-		Addresses: []string{
-			address,
-		},
-		Username:      cfg.Username,
-		Password:      cfg.Password,
-		Transport:     transport,
-		RetryOnStatus: []int{502, 503, 504, 429},
-		RetryBackoff: func(attempt int) time.Duration {
-			if attempt == 1 {
-				retryBackoff.Reset()
-			}
-			return retryBackoff.NextBackOff()
-		},
-		MaxRetries: 1,
-	})
-
-	CheckConnection(osc)
+	clientConfig := opensearch.Config{
+		Addresses:      []string{address},
+		Username:       cfg.Username,
+		Password:       cfg.Password,
+		Transport:      transport,
+		RequestTimeout: timeout,
+		RetryOnStatus:  []int{502, 503, 504, 429},
+		MaxRetries:     1,
+		// The configured endpoint may be a gateway; discovered node addresses
+		// need not be reachable and may require additional cluster permissions.
+		DiscoverNodesOnStart:  new(false),
+		DiscoverNodesInterval: -1,
+		NodeStatsInterval:     -1,
+	}
+	osc, err := opensearchapi.NewClient(opensearchapi.Config{Client: clientConfig})
+	if err != nil {
+		logger.Errorf("failed to initialize OpenSearch client: %v", err)
+		return nil
+	}
+	CheckConnection(context.Background(), osc)
 	return osc
 }
 
-// CheckConnection verifies the OpenSearch connection.
-func CheckConnection(osc *opensearch.Client) bool {
-	res, err := osc.Info()
+// CheckConnection verifies that the client can retrieve cluster information.
+func CheckConnection(ctx context.Context, osc *opensearchapi.Client) bool {
+	info, err := osc.Info(ctx, nil)
 	if err != nil {
-		logger.Errorf("new opensearch client failed: %v", err.Error())
+		logger.Errorf("failed to get OpenSearch cluster info: %v", err)
 		return false
 	}
-
-	if res.IsError() {
-		resBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			logger.Errorf("new opensearch client failed: %v", err.Error())
-			return false
-		}
-		logger.Errorf("new opensearch client failed: %s", string(resBytes))
-		return false
-	}
+	logger.Debugf("connected to OpenSearch: cluster_name=%s version=%s", info.ClusterName, info.Version.Number)
 	return true
 }

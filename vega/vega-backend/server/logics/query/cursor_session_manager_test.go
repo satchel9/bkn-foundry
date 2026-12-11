@@ -7,6 +7,7 @@ package query
 
 import (
 	"context"
+	"database/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
 	"go.uber.org/mock/gomock"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
@@ -22,12 +24,24 @@ import (
 
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
+	sb "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/sqlbuilder"
 )
 
 func TestCursorSessionManagerAcquire(t *testing.T) {
+	t.Run("returns not found for an expired cursor owned by another account", func(t *testing.T) {
+		manager := newCursorSessionManager(2, 1)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
+		require.NoError(t, err)
+		atomic.StoreInt64(&session.ExpiresAtSec, 0)
+
+		got, err := manager.acquireForOwner(session.ID, cursorTestAccount("account-2"))
+		require.ErrorIs(t, err, errCursorSessionNotFound)
+		assert.Nil(t, got)
+	})
+
 	t.Run("rejects expired session", func(t *testing.T) {
 		manager := newCursorSessionManager(10, 9)
-		session, err := manager.create("account-1", "catalog-1", []string{"resource-1"}, 100, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", []string{"resource-1"}, 100, 60, 30)
 		require.NoError(t, err)
 		t.Cleanup(func() { manager.remove(session.ID) })
 
@@ -45,25 +59,23 @@ func TestCursorSessionManagerAcquire(t *testing.T) {
 
 	t.Run("retains active expired session", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		session, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 		t.Cleanup(func() { manager.remove(session.ID) })
 		atomic.StoreInt64(&session.ExpiresAtSec, time.Now().Add(-time.Second).Unix())
 
 		session.Lock()
-		_, ok := manager.acquire(session.ID)
-
-		assert.False(t, ok)
-		manager.mu.Lock()
-		_, retained := manager.sessions[session.ID]
-		manager.mu.Unlock()
-		assert.True(t, retained)
-		session.Unlock()
+		defer session.Unlock()
+		got, err := manager.acquireForOwner(session.ID, session.Owner)
+		assert.ErrorIs(t, err, errCursorSessionNotFound)
+		assert.Nil(t, got)
+		assert.ErrorIs(t, manager.closeForAccount(session.Owner, session.ID), errCursorSessionNotFound)
+		assert.Contains(t, manager.sessions, session.ID)
 	})
 
 	t.Run("is exclusive", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		session, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 		t.Cleanup(func() { manager.remove(session.ID) })
 
@@ -85,15 +97,15 @@ func TestCursorSessionManagerAcquire(t *testing.T) {
 func TestCursorSessionManagerCreate(t *testing.T) {
 	t.Run("rejects new session at capacity", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		first, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		first, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		second, err := manager.create("account-2", "catalog-1", nil, 1, 60, 30)
+		second, err := manager.create(cursorTestAccount("account-2"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 
 		got, ok := manager.acquire(first.ID)
 		require.True(t, ok)
 		manager.release(got)
-		third, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		third, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.ErrorIs(t, err, errCursorSessionLimitReached)
 		assert.Nil(t, third)
 
@@ -105,46 +117,72 @@ func TestCursorSessionManagerCreate(t *testing.T) {
 		assert.Equal(t, first, got)
 		manager.release(got)
 	})
+	t.Run("expired session counts toward capacity until reclaimed", func(t *testing.T) {
+		manager := newCursorSessionManager(1, 1)
+		session, err := manager.create(cursorTestAccount("account"), "catalog", nil, 1, 60, 30)
+		require.NoError(t, err)
+		atomic.StoreInt64(&session.ExpiresAtSec, 0)
+
+		_, err = manager.create(cursorTestAccount("account"), "catalog", nil, 1, 60, 30)
+		require.ErrorIs(t, err, errCursorSessionLimitReached)
+		assert.Contains(t, manager.sessions, session.ID)
+	})
 	t.Run("one account cannot exhaust another account's share", func(t *testing.T) {
 		manager := newCursorSessionManager(3, 2)
-		first, err := manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+		first, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		_, err = manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		_, err = manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 		require.ErrorIs(t, err, errCursorAccountLimitReached)
-		_, err = manager.create("account-b", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-b"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		_, err = manager.create("account-b", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-b"), "catalog-1", nil, 1, 60, 30)
 		require.ErrorIs(t, err, errCursorSessionLimitReached)
 		manager.remove(first.ID)
-		_, err = manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 	})
 	t.Run("raw query and resource data share the account quota", func(t *testing.T) {
 		manager := newCursorSessionManager(4, 1)
-		_, err := manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+		_, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 		resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1"}
 		params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 1}}
-		_, err = manager.createResourceData("account-a", "account-a", resource, params)
+		_, err = manager.createResourceData(cursorTestAccount("account-a"), resource, params)
 		require.ErrorIs(t, err, errCursorAccountLimitReached)
-		_, err = manager.createResourceData("account-b", "account-b", resource, params)
+		_, err = manager.createResourceData(cursorTestAccount("account-b"), resource, params)
 		assert.NoError(t, err)
 	})
-	t.Run("resource data uses the caller quota while retaining the access account", func(t *testing.T) {
+	t.Run("account quota uses ID and type", func(t *testing.T) {
+		manager := newCursorSessionManager(4, 1)
+		owner := cursorTestAccount("account-a")
+		owner.Name = "original display name"
+		session, err := manager.create(owner, "catalog-1", nil, 1, 60, 30)
+		require.NoError(t, err)
+		assert.Equal(t, cursorTestAccount("account-a"), session.Owner)
+
+		owner.Name = "new display name"
+		_, err = manager.create(owner, "catalog-1", nil, 1, 60, 30)
+		require.ErrorIs(t, err, errCursorAccountLimitReached)
+
+		owner.Type = interfaces.ProxyAccountTypeApp
+		_, err = manager.create(owner, "catalog-1", nil, 1, 60, 30)
+		require.NoError(t, err)
+	})
+	t.Run("resource data assigns quota and ownership to the caller", func(t *testing.T) {
 		manager := newCursorSessionManager(4, 1)
 		resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1"}
 		params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 1}}
-		first, err := manager.createResourceData("admin", "caller-a", resource, params)
+		first, err := manager.createResourceData(cursorTestAccount("caller-a"), resource, params)
 		require.NoError(t, err)
-		assert.Equal(t, "admin", first.AccountID)
-		_, err = manager.createResourceData("admin", "caller-a", resource, params)
+		assert.Equal(t, cursorTestAccount("caller-a"), first.Owner)
+		_, err = manager.createResourceData(cursorTestAccount("caller-a"), resource, params)
 		require.ErrorIs(t, err, errCursorAccountLimitReached)
-		second, err := manager.createResourceData("admin", "caller-b", resource, params)
+		second, err := manager.createResourceData(cursorTestAccount("caller-b"), resource, params)
 		require.NoError(t, err)
-		assert.Equal(t, "admin", second.AccountID)
-		assert.ErrorIs(t, manager.closeForAccount("caller-b", first.ID), errCursorSessionForbidden)
+		assert.Equal(t, cursorTestAccount("caller-b"), second.Owner)
+		assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("caller-b"), first.ID), errCursorSessionForbidden)
 	})
 	t.Run("concurrent requests cannot exceed the account quota", func(t *testing.T) {
 		manager := newCursorSessionManager(20, 2)
@@ -154,7 +192,7 @@ func TestCursorSessionManagerCreate(t *testing.T) {
 			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				_, err := manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+				_, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 				results <- err
 			}()
 		}
@@ -169,7 +207,7 @@ func TestCursorSessionManagerCreate(t *testing.T) {
 			}
 		}
 		assert.Equal(t, 2, created)
-		_, err := manager.create("account-b", "catalog-1", nil, 1, 60, 30)
+		_, err := manager.create(cursorTestAccount("account-b"), "catalog-1", nil, 1, 60, 30)
 		assert.NoError(t, err)
 	})
 }
@@ -177,26 +215,26 @@ func TestCursorSessionManagerCreate(t *testing.T) {
 func TestCursorSessionManagerConfigure(t *testing.T) {
 	t.Run("clamps account limit below global limit", func(t *testing.T) {
 		manager := newCursorSessionManager(3, 5)
-		_, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		_, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		_, err = manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		_, err = manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.ErrorIs(t, err, errCursorAccountLimitReached)
-		_, err = manager.create("account-2", "catalog-1", nil, 1, 60, 30)
+		_, err = manager.create(cursorTestAccount("account-2"), "catalog-1", nil, 1, 60, 30)
 		assert.NoError(t, err)
 	})
 	t.Run("reduced capacity applies to new sessions", func(t *testing.T) {
 		manager := newCursorSessionManager(3, 2)
-		first, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		first, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		second, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		second, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
-		third, err := manager.create("account-2", "catalog-1", nil, 1, 60, 30)
+		third, err := manager.create(cursorTestAccount("account-2"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 
 		manager.configure(1, 1)
-		fourth, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		fourth, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.ErrorIs(t, err, errCursorSessionLimitReached)
 		assert.Nil(t, fourth)
 
@@ -215,10 +253,139 @@ func TestCursorSessionManagerConfigure(t *testing.T) {
 	})
 }
 
+func TestCursorCreationDoesNotWaitForExpiredSessionClose(t *testing.T) {
+	manager := newCursorSessionManager(1, 1)
+	session, err := manager.create(cursorTestAccount("account"), "catalog", nil, 1, 60, 30)
+	require.NoError(t, err)
+	stream := vmock.NewMockQueryPageSession(gomock.NewController(t))
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	closed := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(releaseClose) })
+	stream.EXPECT().Close().DoAndReturn(func() error {
+		close(closeStarted)
+		<-releaseClose
+		close(closed)
+		return nil
+	})
+	session.ReadSession = stream
+	atomic.StoreInt64(&session.ExpiresAtSec, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	reclaimerDone := make(chan struct{})
+	go func() {
+		defer close(reclaimerDone)
+		manager.reclaimExpired(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		resume()
+		<-reclaimerDone
+	})
+
+	select {
+	case <-closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("quota pressure did not wake up the reclaimer")
+	}
+	created := make(chan error, 1)
+	go func() {
+		_, err := manager.create(cursorTestAccount("account"), "catalog", nil, 1, 60, 30)
+		created <- err
+	}()
+	select {
+	case err := <-created:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cursor creation waited for an expired snapshot to close")
+	}
+	resume()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expired snapshot was never closed")
+	}
+}
+
+func TestCursorSessionManagerReclaimThresholds(t *testing.T) {
+	t.Run("global threshold rounds up and repeated requests coalesce", func(t *testing.T) {
+		manager := newCursorSessionManager(6, 5)
+		for i := range 4 {
+			account := "a"
+			if i%2 != 0 {
+				account = "b"
+			}
+			_, err := manager.create(cursorTestAccount(account), "catalog", nil, 1, 60, 30)
+			require.NoError(t, err)
+		}
+		require.Empty(t, manager.reclaimRequested)
+
+		_, err := manager.create(cursorTestAccount("a"), "catalog", nil, 1, 60, 30)
+		require.NoError(t, err)
+		require.Len(t, manager.reclaimRequested, 1)
+		_, err = manager.create(cursorTestAccount("b"), "catalog", nil, 1, 60, 30)
+		require.NoError(t, err)
+		require.Len(t, manager.reclaimRequested, 1)
+
+		<-manager.reclaimRequested
+		_, err = manager.create(cursorTestAccount("b"), "catalog", nil, 1, 60, 30)
+		require.ErrorIs(t, err, errCursorSessionLimitReached)
+		assert.Len(t, manager.reclaimRequested, 1)
+	})
+
+	t.Run("account threshold combines raw query and resource-data cursors", func(t *testing.T) {
+		manager := newCursorSessionManager(20, 5)
+		for range 3 {
+			_, err := manager.create(cursorTestAccount("caller"), "catalog", nil, 1, 60, 30)
+			require.NoError(t, err)
+		}
+		require.Empty(t, manager.reclaimRequested)
+
+		resource := &interfaces.Resource{ID: "resource", CatalogID: "catalog"}
+		params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 1}}
+		_, err := manager.createResourceData(cursorTestAccount("caller"), resource, params)
+		require.NoError(t, err)
+		require.Len(t, manager.reclaimRequested, 1)
+
+		_, err = manager.createResourceData(cursorTestAccount("caller"), resource, params)
+		require.NoError(t, err)
+		require.Len(t, manager.reclaimRequested, 1)
+		<-manager.reclaimRequested
+		_, err = manager.createResourceData(cursorTestAccount("caller"), resource, params)
+		require.ErrorIs(t, err, errCursorAccountLimitReached)
+		assert.Len(t, manager.reclaimRequested, 1)
+	})
+}
+
+func TestCursorSessionManagerReclaimsOnPeriodicTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := newCursorSessionManager(10, 9)
+		session, err := manager.create(cursorTestAccount("account"), "catalog", nil, 1, 60, 30)
+		require.NoError(t, err)
+		atomic.StoreInt64(&session.ExpiresAtSec, 0)
+		require.Empty(t, manager.reclaimRequested)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go manager.reclaimExpired(ctx)
+		synctest.Wait()
+		manager.mu.Lock()
+		_, registered := manager.sessions[session.ID]
+		manager.mu.Unlock()
+		assert.True(t, registered)
+
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		manager.mu.Lock()
+		_, registered = manager.sessions[session.ID]
+		manager.mu.Unlock()
+		assert.False(t, registered)
+	})
+}
+
 func TestCursorSessionManagerMarkPageSuccess(t *testing.T) {
 	t.Run("refreshes successful page and expiry timestamps", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		session, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 
 		before := time.Now().Unix()
@@ -228,10 +395,33 @@ func TestCursorSessionManagerMarkPageSuccess(t *testing.T) {
 	})
 }
 
+func TestCursorSessionManagerRenewResourceDataCursor(t *testing.T) {
+	manager := newCursorSessionManager(4, 1)
+	owner := cursorTestAccount("account-a")
+	resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1"}
+	params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 1}}
+	session, err := manager.createResourceData(owner, resource, params)
+	require.NoError(t, err)
+
+	oldCursor := session.ID
+	session.Lock()
+	manager.renewResourceDataCursor(session)
+	session.Unlock()
+
+	assert.NotEqual(t, oldCursor, session.ID)
+	manager.remove(oldCursor)
+	_, err = manager.createResourceData(owner, resource, params)
+	require.ErrorIs(t, err, errCursorAccountLimitReached)
+	require.NoError(t, manager.closeForAccount(owner, session.ID))
+
+	_, err = manager.createResourceData(owner, resource, params)
+	require.NoError(t, err)
+}
+
 func TestCursorSessionManagerCloseSession(t *testing.T) {
 	t.Run("removes the session", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		session, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 
 		manager.closeSession(session.ID)
@@ -242,72 +432,78 @@ func TestCursorSessionManagerCloseSession(t *testing.T) {
 
 func TestCursorSessionManagerCloseForAccount(t *testing.T) {
 	manager := newCursorSessionManager(2, 1)
-	session, err := manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+	session, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 	require.NoError(t, err)
-	assert.ErrorIs(t, manager.closeForAccount("account-b", session.ID), errCursorSessionForbidden)
-	assert.ErrorIs(t, manager.closeForAccount("account-a", "missing"), errCursorSessionNotFound)
+	assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("account-b"), session.ID), errCursorSessionForbidden)
+	assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("account-a"), "missing"), errCursorSessionNotFound)
 	session.Lock()
-	assert.ErrorIs(t, manager.closeForAccount("account-a", session.ID), errCursorSessionBusy)
+	assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("account-a"), session.ID), errCursorSessionBusy)
 	session.Unlock()
-	assert.NoError(t, manager.closeForAccount("account-a", session.ID))
-	assert.ErrorIs(t, manager.closeForAccount("account-a", session.ID), errCursorSessionNotFound)
-	_, err = manager.create("account-b", "catalog-1", nil, 1, 60, 30)
+	assert.NoError(t, manager.closeForAccount(cursorTestAccount("account-a"), session.ID))
+	assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("account-a"), session.ID), errCursorSessionNotFound)
+	_, err = manager.create(cursorTestAccount("account-b"), "catalog-1", nil, 1, 60, 30)
 	assert.NoError(t, err)
 }
 
 func TestCloseCursorSession(t *testing.T) {
 	previousManager := rawQueryCursorSessions
-	manager := newCursorSessionManager(2, 1)
+	manager := newCursorSessionManager(10, 9)
 	rawQueryCursorSessions = manager
 	t.Cleanup(func() { rawQueryCursorSessions = previousManager })
-	session, err := manager.create("account-a", "catalog-1", nil, 1, 60, 30)
+	session, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
 	require.NoError(t, err)
 
-	err = CloseCursorSession(context.Background(), "account-b", session.ID)
+	err = CloseCursorSession(cursorTestContext(context.Background(), "account-b"), session.ID)
 	var httpErr *httperrors.HTTPError
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusForbidden, httpErr.HTTPCode)
 
 	session.Lock()
-	err = CloseCursorSession(context.Background(), "account-a", session.ID)
+	err = CloseCursorSession(cursorTestContext(context.Background(), "account-a"), session.ID)
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusConflict, httpErr.HTTPCode)
 	assert.Equal(t, verrors.VegaBackend_Query_CursorInUse, httpErr.ErrorCode)
 	session.Unlock()
 
-	require.NoError(t, CloseCursorSession(context.Background(), "account-a", session.ID))
-	err = CloseCursorSession(context.Background(), "account-a", session.ID)
+	require.NoError(t, CloseCursorSession(cursorTestContext(context.Background(), "account-a"), session.ID))
+	err = CloseCursorSession(cursorTestContext(context.Background(), "account-a"), session.ID)
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+
+	expired, err := manager.create(cursorTestAccount("account-a"), "catalog-1", nil, 1, 60, 30)
+	require.NoError(t, err)
+	atomic.StoreInt64(&expired.ExpiresAtSec, 0)
+	err = CloseCursorSession(cursorTestContext(t.Context(), "account-b"), expired.ID)
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+	assert.Contains(t, manager.sessions, expired.ID)
+	assert.Len(t, manager.reclaimRequested, 1)
 }
 
-func TestCursorSessionManagerRemoveExpiredLocked(t *testing.T) {
+func TestCursorSessionManagerCloseExpiredSessions(t *testing.T) {
 	t.Run("skips active session", func(t *testing.T) {
 		manager := newCursorSessionManager(2, 1)
-		session, err := manager.create("account-1", "catalog-1", nil, 1, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
 		require.NoError(t, err)
 		session.ExpiresAtSec = time.Now().Add(-time.Second).Unix()
 
 		session.Lock()
-		manager.mu.Lock()
-		manager.removeExpiredLocked(time.Now().Unix())
-		manager.mu.Unlock()
+		manager.closeExpiredSessions(time.Now().Unix())
 		_, ok := manager.sessions[session.ID]
 		assert.True(t, ok)
 		session.Unlock()
 
-		manager.mu.Lock()
-		manager.removeExpiredLocked(time.Now().Unix())
-		manager.mu.Unlock()
-		_, ok = manager.acquire(session.ID)
-		assert.False(t, ok)
+		manager.closeExpiredSessions(time.Now().Unix())
+		assert.NotContains(t, manager.sessions, session.ID)
+		_, err = manager.create(cursorTestAccount("account-1"), "catalog-1", nil, 1, 60, 30)
+		require.NoError(t, err)
 	})
 }
 
 func TestCursorPagingResponse(t *testing.T) {
 	t.Run("returns cursor and expiry", func(t *testing.T) {
 		manager := newCursorSessionManager(10, 9)
-		session, err := manager.create("account-1", "catalog-1", []string{"resource-1"}, 100, 60, 30)
+		session, err := manager.create(cursorTestAccount("account-1"), "catalog-1", []string{"resource-1"}, 100, 60, 30)
 		require.NoError(t, err)
 		t.Cleanup(func() { manager.remove(session.ID) })
 
@@ -321,25 +517,24 @@ func TestCursorPagingResponse(t *testing.T) {
 }
 
 func TestCursorSessionManagerSQLRowsLifecycle(t *testing.T) {
-	for _, reason := range []string{"remove", "final page", "explicit close", "expired acquire", "expired close", "periodic expiry", "create reclaims expired", "resource data create reclaims expired"} {
+	for _, reason := range []string{"remove", "final page", "explicit close", "expired acquire", "expired close", "periodic expiry"} {
 		t.Run(reason, func(t *testing.T) {
-			manager := newCursorSessionManager(2, 1)
-			session, err := manager.create("owner", "catalog", nil, 2, 60, 30)
+			manager := newCursorSessionManager(10, 9)
+			session, err := manager.create(cursorTestAccount("owner"), "catalog", nil, 1, 60, 30)
 			require.NoError(t, err)
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1).AddRow(2)).RowsWillBeClosed()
-			ctx, cancel := context.WithCancel(context.Background())
-			session.SQLCancel = cancel
-			rows, err := db.QueryContext(ctx, "SELECT id")
+			rows, err := db.QueryContext(t.Context(), "SELECT id")
 			require.NoError(t, err)
 			defer func() { assert.NoError(t, rows.Close()) }()
 			require.NoError(t, rows.Err())
-			session.SQLRows = rows
 			mock.ExpectClose()
 			base := vmock.NewMockTableConnector(gomock.NewController(t))
+			query := sb.Select(&sb.Column{Name: "id"})
+			connectorClosed := false
 			base.EXPECT().Close(gomock.Any()).DoAndReturn(func(context.Context) error {
-				assert.ErrorIs(t, ctx.Err(), context.Canceled)
+				connectorClosed = true
 				// 关闭连接不能持有全局锁，否则一个慢连接将阻塞所有 cursor。
 				unlocked := manager.mu.TryLock()
 				assert.True(t, unlocked)
@@ -348,16 +543,24 @@ func TestCursorSessionManagerSQLRowsLifecycle(t *testing.T) {
 				}
 				return db.Close()
 			})
-			session.SQLConnector = base
-			assert.ErrorIs(t, manager.closeForAccount("foreign", session.ID), errCursorSessionForbidden)
-			assert.NoError(t, ctx.Err())
+			connector := &sqlCursorConnector{
+				TableConnector: base,
+				open:           func(context.Context, *sb.SelectBuilder) (*sql.Rows, error) { return rows, nil },
+			}
+			stream, err := connector.OpenSQLRead(t.Context(), query, nil, 0)
+			require.NoError(t, err)
+			session.ReadConnector = connector
+			session.ReadSession = stream
+			page, err := session.ReadSession.ReadPage(t.Context(), session.PageLimit)
+			require.NoError(t, err)
+			require.True(t, page.HasMore)
+			assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("foreign"), session.ID), errCursorSessionForbidden)
+			assert.False(t, connectorClosed)
 			session.Lock()
 			atomic.StoreInt64(&session.ExpiresAtSec, 0)
-			manager.mu.Lock()
-			removed := manager.removeExpiredLocked(time.Now().Unix())
-			manager.mu.Unlock()
-			assert.Empty(t, removed)
-			assert.NoError(t, ctx.Err())
+			manager.closeExpiredSessions(time.Now().Unix())
+			assert.Contains(t, manager.sessions, session.ID)
+			assert.False(t, connectorClosed)
 			session.Unlock()
 			switch reason {
 			case "remove":
@@ -366,29 +569,48 @@ func TestCursorSessionManagerSQLRowsLifecycle(t *testing.T) {
 				manager.closeSession(session.ID)
 			case "explicit close":
 				atomic.StoreInt64(&session.ExpiresAtSec, time.Now().Unix()+60)
-				require.NoError(t, manager.closeForAccount("owner", session.ID))
+				require.NoError(t, manager.closeForAccount(cursorTestAccount("owner"), session.ID))
 			case "expired acquire":
 				_, ok := manager.acquire(session.ID)
 				assert.False(t, ok)
 			case "expired close":
-				assert.ErrorIs(t, manager.closeForAccount("owner", session.ID), errCursorSessionNotFound)
+				assert.ErrorIs(t, manager.closeForAccount(cursorTestAccount("owner"), session.ID), errCursorSessionNotFound)
 			case "periodic expiry":
-				manager.mu.Lock()
-				removed = manager.removeExpiredLocked(time.Now().Unix())
-				manager.mu.Unlock()
-				closeSQLCursorResources(removed...)
-			case "create reclaims expired":
-				_, err = manager.create("owner", "catalog", nil, 1, 60, 30)
-				require.NoError(t, err)
-			case "resource data create reclaims expired":
-				_, err = manager.createResourceData("owner", "owner", &interfaces.Resource{ID: "r"}, &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 1}})
-				require.NoError(t, err)
+				manager.closeExpiredSessions(time.Now().Unix())
 			}
-			assert.ErrorIs(t, ctx.Err(), context.Canceled)
-			assert.Error(t, session.SQLRows.Scan(new(any)))
+			if reason == "expired acquire" || reason == "expired close" {
+				assert.False(t, connectorClosed, "rejecting an expired cursor must not close the connection")
+				assert.Contains(t, manager.sessions, session.ID)
+				assert.Len(t, manager.reclaimRequested, 1)
+				manager.closeExpiredSessions(time.Now().Unix())
+			}
+			assert.True(t, connectorClosed)
+			assert.Error(t, rows.Scan(new(any)))
 			assert.NotContains(t, manager.sessions, session.ID)
 			manager.remove(session.ID) // 重复释放不能再次关闭连接。
+			assert.Empty(t, manager.accountSessionCounts)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+// acquire returns a session only when this request obtains exclusive ownership
+// immediately. The session remains registered so it still counts toward the
+// global limit and remains visible to the expiry reclaimer while in use.
+func (m *cursorSessionManager) acquire(cursor string) (*interfaces.CursorSession, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	session := m.sessions[cursor]
+	if err := m.lockActiveSession(session); err != nil {
+		return nil, false
+	}
+	return session, true
+}
+
+func cursorTestAccount(id string) interfaces.AccountInfo {
+	return interfaces.AccountInfo{ID: id, Type: "user"}
+}
+
+func cursorTestContext(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, cursorTestAccount(id))
 }

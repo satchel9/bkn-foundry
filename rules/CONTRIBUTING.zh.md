@@ -14,9 +14,9 @@ BKN Foundry 是一个 **monorepo**（[`openbkn-ai/bkn-foundry`](https://github.c
 
 | 模块 | 路径 | 描述 |
 | --- | --- | --- |
-| **AI Data Platform（ADP）** | [`adp/`](../adp) | 本体引擎（`adp/bkn`）、Context Loader（`adp/context-loader`）、Execution Factory（`adp/execution-factory`）、VEGA 数据虚拟化（`vega`） |
+| **AI Data Platform（ADP）** | [`adp/`](../adp) | 本体引擎（`adp/bkn`）、Context Loader（`adp/context-loader`）、VEGA 数据虚拟化（`vega`） |
 | **BKN Trace** | [`bkn-trace/`](../bkn-trace) | Agent 可观测与 OpenTelemetry Collector Chart |
-| **Infra** | [`infra/`](../infra) | `mf-model-manager`（模型注册）、`oss-gateway-backend`、`sandbox` 运行时 |
+| **Infra** | [`infra/`](../infra) | `mf-model-manager`（模型注册）、`oss-gateway-backend` |
 | **BKN 示例** | [`bkn/`](../bkn) | 业务知识网络示例（如 `smart_home_supply_chain`） |
 | **文档** | [`help/`](../help) | 中英双语产品文档 |
 | **部署** | [openbkn-deploy](https://github.com/openbkn-ai/openbkn-deploy) | Kubernetes 一键 `deploy.sh`（独立仓库） |
@@ -68,7 +68,7 @@ BKN Foundry 是一个 **monorepo**（[`openbkn-ai/bkn-foundry`](https://github.c
 
 - **版本号 / 环境**：
   - BKN Foundry 版本（`git describe --tags` 或 `VERSION` 文件，如 `v0.6.0`）
-  - 受影响的模块（如 `adp/bkn`、`vega/vega-backend`、`infra/sandbox`）
+  - 受影响的模块（如 `adp/bkn`、`vega/vega-backend`、`infra/mf-model-manager`）
   - 运行时（Java / Go / Python / Node 及版本，如 JDK 17、Go 1.25、Python 3.11）
   - 操作系统（Linux 发行版与内核 / macOS / Windows）
   - 集群形态（单机 K3s / kubeadm / 托管 K8s）以及安装方式（`deploy.sh openbkn install`）
@@ -519,7 +519,7 @@ BKN Foundry 是多语言项目，**只需安装你要修改的模块所需的工
 
 - **Git**（必备）
 - **Java**（JDK 17+）+ Maven —— ADP 大多数后端模块
-- **Go**（1.23+）—— `infra/oss-gateway-backend`、若干 CLI 与小型服务
+- **Go**（1.27.4+）—— `infra/oss-gateway-backend`、若干 CLI 与小型服务
 - **Python**（3.11+）—— `infra/mf-model-manager` 等模型/数据组件
 - **Node.js** —— openbkn 相关 CLI 需 **22+**（以 [npm 上 `bkn-sdk`](https://www.npmjs.com/package/@openbkn/bkn-sdk) 的 `engines` 为准）
 - **Docker** + 一套 Kubernetes（单机 K3s / kubeadm / Docker Desktop）—— 端到端验证

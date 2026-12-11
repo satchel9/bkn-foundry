@@ -17,11 +17,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/bytedance/sonic"
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -48,7 +48,6 @@ var (
 type objectTypeService struct {
 	appSetting *common.AppSetting
 	db         *sql.DB
-	aoa        interfaces.AgentOperatorAccess
 	cga        interfaces.ConceptGroupAccess
 	mfs        interfaces.ModelFactoryService
 	nr         *logics.NetworkRelations
@@ -59,6 +58,8 @@ type objectTypeService struct {
 	vbs        interfaces.VegaBackendService
 	// kpr overrides the registered knowledge-network proxy resolver; tests set it directly.
 	kpr interfaces.KNProxyBindingResolver
+	// cqs overrides the registered Cypher query service; tests set it directly.
+	cqs interfaces.CypherQueryService
 }
 
 // registeredKNProxyResolver holds the knowledge-network service, which owns the proxy mapping.
@@ -91,7 +92,6 @@ func NewObjectTypeService(appSetting *common.AppSetting) interfaces.ObjectTypeSe
 		otService = &objectTypeService{
 			appSetting: appSetting,
 			db:         logics.DB,
-			aoa:        logics.AOA,
 			cga:        logics.CGA,
 			mfs:        model_factory.NewModelFactoryService(appSetting, logics.MFA),
 			nr:         logics.NewNetworkRelations(),
@@ -107,14 +107,27 @@ func NewObjectTypeService(appSetting *common.AppSetting) interfaces.ObjectTypeSe
 
 // validateObjectTypeStrictExternalDeps checks backing Vega resources and logic property references.
 func (ots *objectTypeService) validateObjectTypeStrictExternalDeps(ctx context.Context, objectType *interfaces.ObjectType) error {
-	if objectType.DataSource != nil && objectType.DataSource.ID != "" {
+	// A resource a kind keeps is made by the platform, which the kind checks: the caller has no
+	// permission of their own on it to look it up with.
+	if objectType.DataSource != nil && objectType.DataSource.ID != "" && !logics.KeepsResource(objectType) {
 		switch objectType.DataSource.Type {
 		case interfaces.DATA_SOURCE_TYPE_RESOURCE:
 			lookupCtx := interfaces.WithDependencyBindingScope(ctx, objectType.KNID,
 				interfaces.MODULE_TYPE_OBJECT_TYPE, objectType.OTID)
-			_, controlledLookup := interfaces.VerifiedDependencyAccount(lookupCtx, "resource", objectType.DataSource.ID,
-				interfaces.OPERATION_TYPE_VIEW_DETAIL)
-			res, err := ots.vbs.GetResourceSchema(lookupCtx, objectType.DataSource.ID, interfaces.OPERATION_TYPE_VIEW_DETAIL)
+			res, controlledLookup, err := logics.ReadDependencyResourceSchema(lookupCtx, ots.vbs,
+				objectType.DataSource.ID, interfaces.OPERATION_TYPE_VIEW_DETAIL)
+			if kind, _ := logics.DependencyErrorKind(err); kind == interfaces.DependencyForbidden &&
+				!controlledLookup && objectType.OTID != "" &&
+				ots.canReadMappingSchemaByProxy(ctx, objectType.KNID, objectType.Branch) {
+				// A mapping edit can validate its saved binding through the same schema read as
+				// the editor. A proposed replacement still needs the caller's own resource access.
+				if stored, bindingErr := ots.mappingObjectType(ctx, objectType.KNID, objectType.Branch, objectType.OTID); bindingErr == nil &&
+					stored.DataSource.ID == objectType.DataSource.ID {
+					if schema, proxyErr := ots.readMappingSchemaByProxy(ctx, stored); proxyErr == nil {
+						res, err = schema, nil
+					}
+				}
+			}
 			if err != nil {
 				detailKey := "ResourceLookupFailed"
 				if kind, ok := logics.DependencyErrorKind(err); ok && kind == interfaces.DependencyNotFound {
@@ -137,33 +150,28 @@ func (ots *objectTypeService) validateObjectTypeStrictExternalDeps(ctx context.C
 				}
 				return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).WithErrorDetails(localizedText)
 			}
+			if err := missingMappedFieldsError(ctx, objectType, res, objectType.DataProperties); err != nil {
+				return err
+			}
 		default:
 			return logics.UnsupportedObjectTypeDataSourceError(ctx, objectType.OTID, objectType.DataSource.Type)
 		}
 	}
-	// Schema for logic properties (type, data_source) is validated in driveradapters.ValidateObjectType.
+	// The shape of a logic property (type, data_source, parameters) is validated in
+	// driveradapters.ValidateObjectType; its statement is run with explain here.
 	for _, lp := range objectType.LogicProperties {
-		switch lp.Type {
-		case interfaces.LOGIC_PROPERTY_TYPE_TOOL:
-			if lp.DataSource == nil {
-				localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ObjectType.InvalidParameter.Detail.LogicPropertyDataSourceRequired", map[string]any{"objectType": objectType.OTName, "property": lp.Name})
-				if renderErr != nil {
-					logger.Errorf("localized message rendering failed: %v", renderErr)
-				}
-				return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).WithErrorDetails(localizedText)
+		if lp.Type != interfaces.LOGIC_PROPERTY_TYPE_CYPHER {
+			continue
+		}
+		if lp.DataSource == nil {
+			localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ObjectType.InvalidParameter.Detail.LogicPropertyDataSourceRequired", map[string]any{"objectType": objectType.OTName, "property": lp.Name})
+			if renderErr != nil {
+				logger.Errorf("localized message rendering failed: %v", renderErr)
 			}
-			if err := ots.aoa.GetToolByID(ctx, lp.DataSource.BoxID, lp.DataSource.ToolID); err != nil {
-				localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ObjectType.InvalidParameter.Detail.ToolLookupFailed", map[string]any{"objectType": objectType.OTName, "property": lp.Name, "box": lp.DataSource.BoxID, "tool": lp.DataSource.ToolID})
-				if renderErr != nil {
-					logger.Errorf("localized message rendering failed: %v", renderErr)
-				}
-				invalidErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).WithErrorDetails(localizedText)
-				// The execution-factory internal metadata endpoint does not perform
-				// caller resource authorization. A 403 therefore indicates an
-				// internal identity/configuration failure, not a user-scoped denial.
-				return logics.MapDependencyError(ctx, err, false, invalidErr,
-					berrors.BknBackend_ObjectType_InternalError)
-			}
+			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).WithErrorDetails(localizedText)
+		}
+		if err := ots.validateLogicPropertyStatement(ctx, objectType, lp); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -205,6 +213,31 @@ func (ots *objectTypeService) CheckObjectTypeExistByName(ctx context.Context,
 	return otID, exist, nil
 }
 
+// missingMappedFieldsError refuses properties mapped to a field the resource does not have,
+// listing each as property (field): a misspelt name or one whose case differs saves, then
+// every read of the property fails at the data source (#3516). A resource whose fields
+// cannot tell (logics.MappingFields) refuses nothing.
+func missingMappedFieldsError(ctx context.Context, objectType *interfaces.ObjectType,
+	resource *interfaces.VegaResource, properties []*interfaces.DataProperty) error {
+	missing := logics.MissingMappedFields(properties, logics.MappingFields(resource))
+	if len(missing) == 0 {
+		return nil
+	}
+	names := make([]string, len(missing))
+	for i, property := range missing {
+		names[i] = fmt.Sprintf("%s (%s)", property.Name, property.MappedField.Name)
+	}
+	localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx),
+		"BknBackend.ObjectType.InvalidParameter.Detail.MappedFieldsMissing", map[string]any{
+			"objectType": objectType.OTName, "resource": resource.Name, "properties": strings.Join(names, ", "),
+		})
+	if renderErr != nil {
+		logger.Errorf("localized message rendering failed: %v", renderErr)
+	}
+	return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
+		WithErrorDetails(localizedText)
+}
+
 func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 	objectTypes []*interfaces.ObjectType, mode string, needCreateConceptGroupRelation bool, strictMode bool) (ids []string, err error) {
 
@@ -218,6 +251,10 @@ func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 	}()
 
 	currentTime := time.Now().UnixMilli()
+	storedKinds, err := ots.prepareSavedKinds(ctx, objectTypes, mode)
+	if err != nil {
+		return nil, err
+	}
 	for _, objectType := range objectTypes {
 		objectType.OTID, err = permission.PrepareKNChildResourceID(ctx, objectType.OTID)
 		if err != nil {
@@ -225,6 +262,12 @@ func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 		}
 		if err = permission.ValidateKNChildAuthorizationIDs(ctx, objectType.KNID, []string{objectType.OTID}); err != nil {
 			return nil, err
+		}
+		// An ignore import leaves an existing object type as it is.
+		if stored := storedKinds[objectType.OTID]; stored == nil || mode != interfaces.ImportMode_Ignore {
+			if err = prepareKinds(ctx, objectType, stored); err != nil {
+				return nil, err
+			}
 		}
 
 		accountInfo := interfaces.AccountInfo{}
@@ -427,6 +470,9 @@ func (ots *objectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 
 	insetObjectTypes := createObjectTypes
 	insetObjectTypes = append(insetObjectTypes, updateObjectTypes...)
+	if err = savedKinds(ctx, tx, insetObjectTypes, storedKinds); err != nil {
+		return []string{}, err
+	}
 	err = ots.InsertDatasetData(ctx, insetObjectTypes)
 	if err != nil {
 		logger.Errorf("InsertDatasetData error: %s", err.Error())
@@ -505,9 +551,18 @@ func (ots *objectTypeService) ValidateObjectTypes(ctx context.Context, knID stri
 		return err
 	}
 
+	storedKinds, err := ots.prepareSavedKinds(ctx, objectTypes, mode)
+	if err != nil {
+		return err
+	}
 	for _, objectType := range objectTypes {
 		objectType.KNID = knID
 		objectType.Branch = branch
+		if stored := storedKinds[objectType.OTID]; stored == nil || mode != interfaces.ImportMode_Ignore {
+			if err := prepareKinds(ctx, objectType, stored); err != nil {
+				return err
+			}
+		}
 		if err := validateDeclarations(ctx, objectType); err != nil {
 			return err
 		}
@@ -842,6 +897,106 @@ func (ots *objectTypeService) loadObjectTypeSummaryAccounts(ctx context.Context,
 	return nil
 }
 
+// GetObjectTypeMappingSchema reads only the saved resource binding and projects its fields for mapping.
+func (ots *objectTypeService) GetObjectTypeMappingSchema(ctx context.Context, knID, branch, otID string) (*interfaces.ObjectTypeMappingSchema, error) {
+	bound, err := ots.mappingObjectType(ctx, knID, branch, otID)
+	if err != nil {
+		return nil, err
+	}
+	resource, err := ots.vbs.GetResourceSchema(ctx, bound.DataSource.ID, interfaces.OPERATION_TYPE_VIEW_DETAIL, false)
+	userScoped := true
+	if kind, _ := logics.DependencyErrorKind(err); kind == interfaces.DependencyForbidden {
+		resource, err = ots.readMappingSchemaByProxy(ctx, bound)
+		userScoped = false
+	}
+	notFound := httperrors.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound).
+		WithErrorDetails("bound resource schema not found")
+	if err != nil {
+		return nil, logics.MapDependencyError(ctx, err, userScoped, notFound, berrors.BknBackend_ObjectType_InternalError)
+	}
+	if resource == nil {
+		return nil, notFound
+	}
+	fields := make([]interfaces.ObjectTypeMappingField, 0, len(resource.SchemaDefinition))
+	for _, field := range resource.SchemaDefinition {
+		if field != nil {
+			fields = append(fields, interfaces.ObjectTypeMappingField{
+				Name: field.Name, Type: field.Type, DisplayName: field.DisplayName, Description: field.Description,
+			})
+		}
+	}
+	return &interfaces.ObjectTypeMappingSchema{ResourceID: bound.DataSource.ID, Fields: fields}, nil
+}
+
+func (ots *objectTypeService) mappingObjectType(ctx context.Context, knID, branch, otID string) (*interfaces.ObjectType, error) {
+	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, []string{otID}); err != nil {
+		return nil, err
+	}
+	resource := interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otID)
+	if err := ots.ps.CheckPermission(ctx, resource, []string{interfaces.OPERATION_TYPE_VIEW_DETAIL, interfaces.OPERATION_TYPE_MODIFY}); err != nil {
+		return nil, err
+	}
+	bound, err := ots.ota.GetObjectTypeByID(ctx, nil, knID, branch, otID)
+	if err != nil {
+		var httpErr *httperrors.HTTPError
+		if errors.As(err, &httpErr) {
+			return nil, httpErr
+		}
+		common.LogSafeError(ctx, "Load object type mapping binding failed", err)
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError)
+	}
+	if bound == nil || bound.DataSource == nil || bound.DataSource.Type != interfaces.DATA_SOURCE_TYPE_RESOURCE || bound.DataSource.ID == "" {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_ObjectType_ObjectTypeNotFound).
+			WithErrorDetails("object type has no bound resource")
+	}
+	return bound, nil
+}
+
+func (ots *objectTypeService) canReadMappingSchemaByProxy(ctx context.Context, knID, branch string) bool {
+	caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+	return caller.ID != "" && caller.Type != "" && ots.knProxyResolver() != nil &&
+		(branch == interfaces.DRAFT_BRANCH || logics.ProxyCoversBranch(ctx, knID, branch))
+}
+
+func (ots *objectTypeService) readMappingSchemaByProxy(ctx context.Context, bound *interfaces.ObjectType) (*interfaces.VegaResource, error) {
+	denied := httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden).
+		WithErrorDetails("no published proxy grant for this object type and resource")
+	if !ots.canReadMappingSchemaByProxy(ctx, bound.KNID, bound.Branch) {
+		return nil, denied
+	}
+	// Drafts can reuse only the exact binding already in the synchronized published snapshot.
+	binding := interfaces.KNProxyBinding{
+		ChildType:  interfaces.MODULE_TYPE_OBJECT_TYPE,
+		ChildID:    bound.OTID,
+		TargetType: proxyTargetTypeResource,
+		TargetID:   bound.DataSource.ID,
+		Operation:  interfaces.OPERATION_TYPE_VIEW_DETAIL,
+	}
+	mapping, resolved, err := ots.knProxyResolver().ResolveKNProxyBindings(ctx, bound.KNID, []interfaces.KNProxyBinding{binding})
+	if err != nil {
+		var httpErr *httperrors.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.ErrorCode == berrors.BknBackend_KnowledgeNetwork_ProxyMappingNotFound ||
+			httpErr.ErrorCode == berrors.BknBackend_KnowledgeNetwork_ProxyDisabled) {
+			return nil, denied
+		}
+		return nil, err
+	}
+	if mapping == nil || mapping.KNID != bound.KNID || strings.TrimSpace(mapping.ProxyAccountID) == "" ||
+		mapping.ProxyAccountType != interfaces.KNProxyAccountTypeApp ||
+		!slices.ContainsFunc(resolved, func(candidate interfaces.KNProxyBinding) bool {
+			return proxyBindingKey(candidate) == proxyBindingKey(binding)
+		}) {
+		return nil, denied
+	}
+	proxy := interfaces.AccountInfo{ID: mapping.ProxyAccountID, Type: mapping.ProxyAccountType}
+	proxyCtx := interfaces.WithProxyAccount(ctx, proxy)
+	resource, err := ots.vbs.GetResourceSchema(proxyCtx, binding.TargetID, binding.Operation, true)
+	caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+	logger.Infof("KN proxy mapping schema read: caller_id=%s kn_id=%s object_type_id=%s proxy_account_id=%s resource_id=%s error=%s",
+		caller.ID, bound.KNID, bound.OTID, proxy.ID, binding.TargetID, common.SafeErrorSummary(err))
+	return resource, err
+}
+
 func (ots *objectTypeService) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx,
 	knID string, branch string, otIDs []string) ([]*interfaces.ObjectType, error) {
 	// Get object types.
@@ -851,6 +1006,13 @@ func (ots *objectTypeService) GetObjectTypesByIDs(ctx context.Context, tx *sql.T
 	otIDs = common.DuplicateSlice(otIDs)
 	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, otIDs); err != nil {
 		return nil, err
+	}
+	metricExecution := permission.IsMetricExecutionModelRead(ctx)
+	if metricExecution {
+		if err := permission.CheckKNChildBatchPermission(ctx, ots.ps, interfaces.RESOURCE_TYPE_OBJECT_TYPE,
+			knID, otIDs, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+			return nil, err
+		}
 	}
 	var err error
 
@@ -904,16 +1066,21 @@ func (ots *objectTypeService) GetObjectTypesByIDs(ctx context.Context, tx *sql.T
 		return []*interfaces.ObjectType{}, httperrors.NewHTTPError(ctx, http.StatusNotFound,
 			berrors.BknBackend_ObjectType_ObjectTypeNotFound).WithErrorDetails(errStr)
 	}
-	if len(otIDs) == 1 {
+	switch {
+	case metricExecution:
+		// The query_data check above authorizes the internal model read.
+	case len(otIDs) == 1:
 		operations, err := permission.GetKNChildOperations(ctx, ots.ps,
 			interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otIDs[0])
 		if err != nil {
 			return nil, err
 		}
 		objectTypes[0].Operations = operations
-	} else if err = permission.CheckKNChildBatchPermission(ctx, ots.ps,
-		interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otIDs, interfaces.OPERATION_TYPE_VIEW_DETAIL); err != nil {
-		return nil, err
+	default:
+		if err = permission.CheckKNChildBatchPermission(ctx, ots.ps,
+			interfaces.RESOURCE_TYPE_OBJECT_TYPE, knID, otIDs, interfaces.OPERATION_TYPE_VIEW_DETAIL); err != nil {
+			return nil, err
+		}
 	}
 
 	// Get object type groups.
@@ -1156,10 +1323,15 @@ func (ots *objectTypeService) GetObjectTypeSampleData(ctx context.Context,
 		return nil, logics.UnsupportedObjectTypeDataSourceError(ctx, objectType.OTID, dsType)
 	}
 	if err != nil {
-		logger.Errorf("Query object type sample data error: %s", err.Error())
+		common.LogSafeError(ctx, "Query object type sample data failed", err)
 		span.SetStatus(codes.Error, "query object type sample data failed")
+		var parameterErr *interfaces.VegaResourceQueryParameterError
+		if errors.As(err, &parameterErr) {
+			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest,
+				berrors.BknBackend_ObjectType_InvalidParameter).WithErrorDetails(parameterErr.PublicDetails)
+		}
 		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
-			berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
+			berrors.BknBackend_ObjectType_InternalError).WithErrorDetails("object type sample data query failed")
 	}
 	if datasetResp == nil {
 		return result, nil
@@ -1209,13 +1381,19 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 	if err != nil {
 		return err
 	}
+	var storedForKinds *interfaces.ObjectType
 	if keepStoredDeclarations {
 		stored, err := ots.ota.GetObjectTypeByID(ctx, tx, objectType.KNID, objectType.Branch, objectType.OTID)
 		if err != nil {
 			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError_GetObjectTypeByIDFailed).
 				WithErrorDetails(err.Error())
 		}
+		storedForKinds = stored
 		keepUndeclared(objectType, stored)
+		// An overwrite import prepares the kinds in CreateObjectTypes.
+		if err := prepareKinds(ctx, objectType, stored); err != nil {
+			return err
+		}
 	}
 
 	if err := validateDeclarations(ctx, objectType); err != nil {
@@ -1305,6 +1483,13 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 			return err
 		}
 	}
+	// An overwrite import keeps what the kinds make in CreateObjectTypes, with the rest of its save.
+	if keepStoredDeclarations {
+		if err = savedKinds(ctx, tx, []*interfaces.ObjectType{objectType},
+			map[string]*interfaces.ObjectType{objectType.OTID: storedForKinds}); err != nil {
+			return err
+		}
+	}
 
 	err = ots.InsertDatasetData(ctx, []*interfaces.ObjectType{objectType})
 	if err != nil {
@@ -1322,7 +1507,7 @@ func (ots *objectTypeService) updateObjectType(ctx context.Context, tx *sql.Tx,
 
 // Update object type data properties.
 func (ots *objectTypeService) UpdateDataProperties(ctx context.Context,
-	objectType *interfaces.ObjectType, dataProperties []*interfaces.DataProperty) error {
+	objectType *interfaces.ObjectType, dataProperties []*interfaces.DataProperty, strictMode bool) error {
 
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Update object type")
 	defer span.End()
@@ -1335,6 +1520,11 @@ func (ots *objectTypeService) UpdateDataProperties(ctx context.Context,
 	err := ots.ps.CheckPermission(ctx, resource, []string{interfaces.OPERATION_TYPE_MODIFY})
 	if err != nil {
 		return err
+	}
+	// The only kind there is, event, keeps the properties of its object types.
+	if len(objectType.Kinds) > 0 {
+		return invalidKinds(ctx, "the platform keeps the data properties of object type %s, which is of kinds %v",
+			objectType.OTID, objectType.Kinds)
 	}
 
 	accountInfo := interfaces.AccountInfo{}
@@ -1363,6 +1553,11 @@ func (ots *objectTypeService) UpdateDataProperties(ctx context.Context,
 	}
 	if err := ots.checkNetworkDeclarations(ctx, objectType); err != nil {
 		return err
+	}
+	if strictMode {
+		if err := ots.checkUpdatedMappedFields(ctx, objectType, dataProperties); err != nil {
+			return err
+		}
 	}
 
 	bknObj := logics.ToBKNObjectType(objectType)
@@ -1427,6 +1622,29 @@ func (ots *objectTypeService) UpdateDataProperties(ctx context.Context,
 	return nil
 }
 
+// checkUpdatedMappedFields refuses the updated properties mapped to a field the bound
+// resource does not have. Only those are checked: another property whose mapping went
+// stale is the detail's to show, and must not block this update. The resource is read as
+// strict validation reads it; a failed read leaves the check out, as the update does not
+// depend on it otherwise.
+func (ots *objectTypeService) checkUpdatedMappedFields(ctx context.Context, objectType *interfaces.ObjectType,
+	updated []*interfaces.DataProperty) error {
+	if objectType.DataSource == nil || objectType.DataSource.ID == "" ||
+		objectType.DataSource.Type != interfaces.DATA_SOURCE_TYPE_RESOURCE || logics.KeepsResource(objectType) {
+		return nil
+	}
+	lookupCtx := interfaces.WithDependencyBindingScope(ctx, objectType.KNID,
+		interfaces.MODULE_TYPE_OBJECT_TYPE, objectType.OTID)
+	resource, _, err := logics.ReadDependencyResourceSchema(lookupCtx, ots.vbs,
+		objectType.DataSource.ID, interfaces.OPERATION_TYPE_VIEW_DETAIL)
+	if err != nil || resource == nil {
+		otellog.LogWarn(ctx, fmt.Sprintf("Object type [%s]'s mapped fields were not checked: its resource %s could not be read",
+			objectType.OTID, objectType.DataSource.ID))
+		return nil
+	}
+	return missingMappedFieldsError(ctx, objectType, resource, updated)
+}
+
 func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sql.Tx, knID string, branch string, otIDs []string) (err error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Delete object types")
 	defer span.End()
@@ -1476,6 +1694,15 @@ func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sq
 		berrors.BknBackend_ObjectType_StillReferenced, berrors.BknBackend_ObjectType_InternalError); err != nil {
 		return err
 	}
+	// The object types of a kind are handed to it before they go.
+	var deleting []*interfaces.ObjectType
+	if logics.AnyObjectTypeKind() {
+		deleting, err = ots.ota.GetObjectTypesByIDs(ctx, tx, knID, branch, otIDs)
+		if err != nil {
+			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_ObjectType_InternalError_GetObjectTypesByIDsFailed).WithErrorDetails(err.Error())
+		}
+	}
 	if tx == nil {
 		// 0. Begin the transaction.
 		tx, err = ots.db.Begin()
@@ -1511,6 +1738,9 @@ func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sq
 	if err = logics.CheckDefinitionRevision(ctx, tx, interfaces.RevisionKindObjectType, knID, branch, otIDs...); err != nil {
 		return err
 	}
+	if err = deletingKinds(ctx, tx, deleting); err != nil {
+		return err
+	}
 
 	// Delete object types.
 	rowsAffect, err := ots.ota.DeleteObjectTypesByIDs(ctx, tx, knID, branch, otIDs)
@@ -1541,20 +1771,17 @@ func (ots *objectTypeService) DeleteObjectTypesByIDs(ctx context.Context, tx *sq
 
 	for _, otID := range otIDs {
 		docid := interfaces.GenerateConceptDocuemtnID(knID, interfaces.MODULE_TYPE_OBJECT_TYPE, otID, branch)
-		err = ots.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docid)
+		err = ots.vbs.DeleteConceptDatasetDocumentByID(ctx, docid)
 		if err != nil {
 			logger.Errorf("DeleteDatasetDocumentByID error: %s", err.Error())
 			span.SetStatus(codes.Error, "删除对象类概念索引失败")
-
-			// Vega returns ordinary errors. Normalize them to HTTPError before propagating.
-			// Otherwise handler type assertions panic before headers are written and the gateway reports 502.
-			var httpErr *httperrors.HTTPError
-			if errors.As(err, &httpErr) {
-				return httpErr
-			}
-			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
-				berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
+			return conceptIndexDeleteError(ctx, err)
 		}
+	}
+	if err = DeletePropertyIndex(ctx, ots.vbs, knID, branch, otIDs); err != nil {
+		logger.Errorf("DeletePropertyIndex error: %s", err.Error())
+		span.SetStatus(codes.Error, "Delete property index failed")
+		return conceptIndexDeleteError(ctx, err)
 	}
 
 	// Delete this object relations from the concept-to-group relation table.
@@ -1840,7 +2067,7 @@ func (ots *objectTypeService) InsertDatasetData(ctx context.Context, objectTypes
 		}
 	}
 
-	documents := make([]vega_backend.DatasetDocument, 0, len(objectTypes))
+	documents := make([]interfaces.DatasetDocument, 0, len(objectTypes))
 	for _, objectType := range objectTypes {
 		docid := interfaces.GenerateConceptDocuemtnID(objectType.KNID, interfaces.MODULE_TYPE_OBJECT_TYPE,
 			objectType.OTID, objectType.Branch)
@@ -1861,7 +2088,7 @@ func (ots *objectTypeService) InsertDatasetData(ctx context.Context, objectTypes
 			for _, property := range properties {
 				if value, ok := property.(map[string]any); ok {
 					if parameters, exists := value["parameters"]; exists {
-						encoded, err := sonic.Marshal(parameters)
+						encoded, err := jsoncodec.Marshal(parameters)
 						if err != nil {
 							return err
 						}
@@ -1872,13 +2099,34 @@ func (ots *objectTypeService) InsertDatasetData(ctx context.Context, objectTypes
 		}
 		documents = append(documents, document)
 	}
-	if err := vega_backend.WriteDatasetDocuments(ctx, ots.vbs, interfaces.BKN_DATASET_ID, documents); err != nil {
+	if err := ots.vbs.WriteConceptDatasetDocuments(ctx, documents); err != nil {
 		logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 		span.SetStatus(codes.Error, "对象类概念索引写入失败")
 		return err
 	}
+	// Property documents only narrow what search_schema gives in full, and the concept syncer
+	// rewrites the ones that are missing or stale, so failing to write them does not fail the
+	// object type write.
+	if err := WritePropertyIndex(ctx, ots.vbs, ots.propertyEmbedder(), objectTypes); err != nil {
+		logger.Warnf("WritePropertyIndex error, left to the concept syncer: %s", err.Error())
+	}
 
 	return nil
+}
+
+// propertyEmbedder embeds property documents with the default small model, or is nil when it is
+// not enabled.
+func (ots *objectTypeService) propertyEmbedder() EmbedFunc {
+	if !ots.appSetting.ServerSetting.DefaultSmallModelEnabled {
+		return nil
+	}
+	return func(ctx context.Context, texts []string) ([]*cond.VectorResp, error) {
+		model, err := ots.mfs.GetDefaultModel(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return ots.mfs.GetVector(ctx, model, texts)
+	}
 }
 
 // type vectorFunc func(ctx context.Context, words []string) ([]cond.VectorResp, error)
@@ -2003,6 +2251,8 @@ func (ots *objectTypeService) SearchObjectTypes(ctx context.Context,
 				otIDs = append(otIDs, otID)
 			}
 		}
+		// The groups' members are a scope as well: a knn picks its neighbours among them.
+		filterCondition = permission.ScopeKnnToIDs(filterCondition, otIDs)
 	}
 
 	// Decide whether to query the total based on NeedTotal.
@@ -2017,7 +2267,7 @@ func (ots *objectTypeService) SearchObjectTypes(ctx context.Context,
 				},
 				NeedTotal: true,
 			}
-			datasetResp, err := ots.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+			datasetResp, err := ots.vbs.QueryConceptDatasetData(ctx, params)
 			if err != nil {
 				logger.Errorf("QueryDatasetData error: %s", err.Error())
 				span.SetStatus(codes.Error, "业务知识网络对象类检索查询总数失败")
@@ -2062,7 +2312,7 @@ func (ots *objectTypeService) SearchObjectTypes(ctx context.Context,
 			NeedTotal:       false,
 			Sort:            sort,
 		}
-		datasetResp, err := ots.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+		datasetResp, err := ots.vbs.QueryConceptDatasetData(ctx, params)
 		if err != nil {
 			logger.Errorf("QueryResourceData error: %s", err.Error())
 			span.SetStatus(codes.Error, "业务知识网络对象类检索查询失败")
@@ -2090,7 +2340,7 @@ func (ots *objectTypeService) SearchObjectTypes(ctx context.Context,
 							if paramsStr, exists := lpMap["parameters"]; exists {
 								if paramsStrStr, ok := paramsStr.(string); ok && paramsStrStr != "" {
 									var params []interfaces.Parameter
-									if err := sonic.Unmarshal([]byte(paramsStrStr), &params); err != nil {
+									if err := jsoncodec.Unmarshal([]byte(paramsStrStr), &params); err != nil {
 										logger.Errorf("Failed to unmarshal object_type logic_properties parameters: %s", err.Error())
 										return response, httperrors.NewHTTPError(ctx, http.StatusBadRequest,
 											berrors.BknBackend_InternalError_UnMarshalDataFailed).
@@ -2233,7 +2483,7 @@ func (ots *objectTypeService) fetchObjectTypeResources(ctx context.Context,
 	refused := map[string]struct{}{}
 	for start := 0; start < len(ids); start += vegaResourceBatchSize {
 		batch := ids[start:min(start+vegaResourceBatchSize, len(ids))]
-		found, err := ots.vbs.GetResourcesByIDs(ctx, batch)
+		found, err := ots.vbs.GetResourcesByIDs(ctx, batch, false)
 		if err != nil {
 			otellog.LogWarn(ctx, fmt.Sprintf("Batch read of %d vega resources failed, reading them one by one, error: %v",
 				len(batch), err))
@@ -2336,6 +2586,7 @@ func (ots *objectTypeService) readRefusedResourcesByProxy(ctx context.Context, o
 			continue
 		}
 		proxy := interfaces.AccountInfo{ID: mapping.ProxyAccountID, Type: mapping.ProxyAccountType}
+		proxyCtx := interfaces.WithProxyAccount(ctx, proxy)
 
 		// Only a binding this request asked about may be read, whatever the resolver answered.
 		var resourceIDs []string
@@ -2358,8 +2609,7 @@ func (ots *objectTypeService) readRefusedResourcesByProxy(ctx context.Context, o
 
 		for start := 0; start < len(resourceIDs); start += vegaResourceBatchSize {
 			batch := resourceIDs[start:min(start+vegaResourceBatchSize, len(resourceIDs))]
-			found, err := ots.vbs.GetResourcesByIDsAs(ctx, proxy, batch)
-			// Vega's own audit names only the proxy account; this line keeps who the read was for.
+			found, err := ots.vbs.GetResourcesByIDs(proxyCtx, batch, true)
 			if err != nil {
 				logger.Infof("KN proxy resource read: caller_id=%s kn_id=%s proxy_account_id=%s resource_ids=%v result=failed error=%s",
 					caller.ID, knID, proxy.ID, batch, common.SafeErrorSummary(err))
@@ -2519,6 +2769,8 @@ func (ots *objectTypeService) processObjectTypeDetails(ctx context.Context, obje
 		if prop != nil {
 			// The persisted definition has no response-time index feature projection.
 			prop.IndexFeatures = nil
+			prop.Filterable = nil
+			prop.MappedFieldMissing = false
 		}
 	}
 	resource, metadataUnavailable := ots.projectObjectTypeIndexStatus(ctx, objectType, resources)
@@ -2528,6 +2780,11 @@ func (ots *objectTypeService) processObjectTypeDetails(ctx context.Context, obje
 	if objectType.DataSource != nil && objectType.DataSource.ID != "" {
 		if resource != nil {
 			objectType.DataSource.Name = resource.Name
+			// A mapping saved before it was checked, or one the resource's fields changed
+			// under since, is marked so the editor and agents can say to map it again.
+			for _, prop := range logics.MissingMappedFields(objectType.DataProperties, logics.MappingFields(resource)) {
+				prop.MappedFieldMissing = true
+			}
 			propertiesMap := logics.VegaResourceSchemaToPropertiesMap(resource)
 			indexCaps := logics.VegaResourceIndexCaps(resource)
 			featuresByField := configuredIndexFeatures(resource, objectType.IndexStatus.State)
@@ -2536,14 +2793,27 @@ func (ots *objectTypeService) processObjectTypeDetails(ctx context.Context, obje
 				if prop == nil {
 					continue
 				}
+				fieldRefused := false
 				if prop.MappedField != nil {
 					if property, exists := propertiesMap[prop.MappedField.Name]; exists {
 						objectType.DataProperties[j].MappedField.DisplayName = property.DisplayName
 						objectType.DataProperties[j].MappedField.Type = property.Type
+						if property.Filterable != nil {
+							// The same judgement Cypher refuses a condition by, so the two agree.
+							filterable := !logics.VegaPropertyRefusesConditions(resource, property)
+							objectType.DataProperties[j].Filterable = &filterable
+							fieldRefused = !*property.Filterable
+						}
 					}
 					objectType.DataProperties[j].IndexFeatures = featuresByField[prop.MappedField.Name]
 				}
 				ops := ots.processConditionOperations(objectType, prop, dslView)
+				if fieldRefused {
+					// The type baseline is what the field itself is compared by, which the resource
+					// refuses. Index operators read the index's own fields and stay, a text field's
+					// keyword comparisons among them.
+					ops = nil
+				}
 				if prop.MappedField != nil {
 					ops = applyIndexCapOps(ops, indexCaps[prop.MappedField.Name])
 				}
@@ -2562,18 +2832,16 @@ func setObjectTypeIndexStatus(objectType *interfaces.ObjectType, state, sourceSt
 
 func indexStateForVegaResource(resource *interfaces.VegaResource) string {
 	switch resource.LocalIndexStatus {
-	case interfaces.ResourceLocalIndexStatusAvailable:
+	case interfaces.ResourceLocalIndexStatusAvailable, interfaces.ResourceLocalIndexStatusReadOnly:
 		return interfaces.ObjectTypeIndexStateAvailable
-	case interfaces.ResourceLocalIndexStatusUnavailable, "stale":
+	case interfaces.ResourceLocalIndexStatusUnavailable, interfaces.ResourceLocalIndexStatusStale:
 		return interfaces.ObjectTypeIndexStateUnavailable
 	default:
 		return interfaces.ObjectTypeIndexStateUnknown
 	}
 }
 
-// configuredIndexFeatures reads configuration rather than capabilities: VegaResourceIndexCaps
-// intentionally hides declared features until an index is available, while this projection needs
-// to show users what they configured even while a build is pending or stale.
+// configuredIndexFeatures also displays configured features while the local index is unavailable.
 func configuredIndexFeatures(resource *interfaces.VegaResource, indexState string) map[string][]interfaces.ObjectTypeIndexFeature {
 	featuresByField := make(map[string][]interfaces.ObjectTypeIndexFeature)
 	if resource == nil {
@@ -2623,7 +2891,7 @@ func configuredIndexFeatures(resource *interfaces.VegaResource, indexState strin
 	return featuresByField
 }
 
-func (ots *objectTypeService) GetTotal(ctx context.Context, filterCondition map[string]any) (total int64, err error) {
+func (ots *objectTypeService) GetTotal(ctx context.Context, filterCondition map[string]any) (*int64, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "logic layer: search object type total ")
 	defer span.End()
 
@@ -2635,16 +2903,16 @@ func (ots *objectTypeService) GetTotal(ctx context.Context, filterCondition map[
 		},
 		NeedTotal: true,
 	}
-	datasetResp, err := ots.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+	datasetResp, err := ots.vbs.QueryConceptDatasetData(ctx, params)
 	if err != nil {
 		span.SetStatus(codes.Error, "Search total documents count failed")
-		return total, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError).
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ObjectType_InternalError).
 			WithErrorDetails(err.Error())
 	}
 
 	span.SetStatus(codes.Ok, "")
 	if datasetResp == nil {
-		return 0, nil
+		return nil, nil
 	}
 	return datasetResp.TotalCount, nil
 }
@@ -2803,6 +3071,11 @@ func (ots *objectTypeService) processConditionOperations(_ *interfaces.ObjectTyp
 	dataView *interfaces.DataView) []string {
 	var ops []string
 	switch prop.Type {
+	case "integer", "unsigned integer", "float", "decimal":
+		// A numeric Dataset column executes comparisons such as >= even without a
+		// keyword or vector index; leaving the baseline empty hid that capability
+		// from BKN's object detail and blocked numeric Eval filters (#3286).
+		ops = interfaces.NUMERIC_COMPARE_OPS
 	case "keyword":
 		ops = interfaces.DSL_KEYWORD_OPS
 	case "varchar", "string":
@@ -2863,11 +3136,7 @@ func (ots *objectTypeService) handleGroupRelations(ctx context.Context, tx *sql.
 
 	// Create.
 	for _, cg := range objectType.ConceptGroups {
-		generatedID, generateErr := uuid.NewV7()
-		if generateErr != nil {
-			return fmt.Errorf("generate concept group relation UUIDv7: %w", generateErr)
-		}
-		cgRelationID := generatedID.String()
+		cgRelationID := uuid.NewV7().String()
 		err = ots.cga.CreateConceptGroupRelation(ctx, tx, &interfaces.ConceptGroupRelation{
 			ID:          cgRelationID,
 			KNID:        objectType.KNID,
@@ -2970,11 +3239,7 @@ func (ots *objectTypeService) syncObjectGroups(ctx context.Context, tx *sql.Tx,
 	if len(groupsToAdd) > 0 {
 		// Build records for new relationships.
 		for _, cgID := range groupsToAdd {
-			generatedID, generateErr := uuid.NewV7()
-			if generateErr != nil {
-				return fmt.Errorf("generate concept group relation UUIDv7: %w", generateErr)
-			}
-			cgRelationID := generatedID.String()
+			cgRelationID := uuid.NewV7().String()
 			err = ots.cga.CreateConceptGroupRelation(ctx, tx, &interfaces.ConceptGroupRelation{
 				ID:          cgRelationID,
 				KNID:        objectType.KNID,
@@ -3026,7 +3291,7 @@ func (ots *objectTypeService) syncObjectGroups(ctx context.Context, tx *sql.Tx,
 // Query in batches.
 func (ots *objectTypeService) GetTotalWithLargeOTIDs(ctx context.Context,
 	filterCondition map[string]any,
-	otIDs []string) (int64, error) {
+	otIDs []string) (*int64, error) {
 
 	total := int64(0)
 	for i := 0; i < len(otIDs); i += interfaces.GET_TOTAL_CONCEPTID_BATCH_SIZE {
@@ -3037,20 +3302,20 @@ func (ots *objectTypeService) GetTotalWithLargeOTIDs(ctx context.Context,
 
 		batchIDs := otIDs[i:end]
 		batchTotal, err := ots.GetTotalWithOTIDs(ctx, filterCondition, batchIDs)
-		if err != nil {
-			return 0, err
+		if err != nil || batchTotal == nil {
+			return nil, err
 		}
 
-		total += batchTotal
+		total += *batchTotal
 	}
 
-	return total, nil
+	return &total, nil
 }
 
 // Query the total count for specified object type IDs.
 func (ots *objectTypeService) GetTotalWithOTIDs(ctx context.Context,
 	filterCondition map[string]any,
-	otIDs []string) (int64, error) {
+	otIDs []string) (*int64, error) {
 
 	// Build a filter condition containing the object type ID filter.
 	otIDCondition := map[string]any{
@@ -3073,13 +3338,7 @@ func (ots *objectTypeService) GetTotalWithOTIDs(ctx context.Context,
 		}
 	}
 
-	// Execute the count query.
-	total, err := ots.GetTotal(ctx, combinedCondition)
-	if err != nil {
-		return total, err
-	}
-
-	return total, nil
+	return ots.GetTotal(ctx, combinedCondition)
 }
 
 // objectTypeUpdateError maps a failed object type UPDATE to its HTTP error: a row missing
@@ -3088,6 +3347,18 @@ func objectTypeUpdateError(ctx context.Context, err error) error {
 	if errors.Is(err, common.ErrRowNotFound) {
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound,
 			berrors.BknBackend_ObjectType_ObjectTypeNotFound).WithErrorDetails(err.Error())
+	}
+	return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+		berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
+}
+
+// conceptIndexDeleteError normalizes a concept index delete failure to an HTTPError. Vega returns
+// ordinary errors, and a handler's type assertion would otherwise panic before headers are written,
+// which the gateway reports as 502.
+func conceptIndexDeleteError(ctx context.Context, err error) error {
+	var httpErr *httperrors.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr
 	}
 	return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
 		berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())

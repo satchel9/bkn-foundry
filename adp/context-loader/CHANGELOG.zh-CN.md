@@ -4,6 +4,19 @@
 
 ## Unreleased
 
+- `search_schema` 新增 `field_scope`（`relevant` 或 `all`）。取 `relevant`（MCP 默认）时，数据属性超过 20 个的对象类只保留与问题语义最相关的属性（至多 12 个）和主键；省略的属性名列在 `omitted_data_properties`，原有数量在 `data_properties_total`，`sample_data` 与 `effective_permissions` 也只保留留下的属性。REST 默认 `all`，行为不变。启用默认小模型时总是取最接近的属性，问题与对象类关系不大时也一样；字段记录缺失、检索出错或超时、或者一个属性都没检索到时，照常返回全部属性。没有默认小模型时只能按字面匹配，只收窄数据属性超过 100 个的对象类。`get_object_types` 新增 `fields`，与 `ids` 一起传时只返回指定的数据属性与逻辑属性，对象类没有或当前账号看不到的属性名列在 `missing_fields`。这些上限是部署配置 `concept_search_config.wide_object_type_properties`（默认 20）、`relevant_properties_per_object_type`（默认 12）与 `wide_object_type_properties_without_vectors`（默认 100），Helm values 里同名。需要 bkn-backend 已支持数据属性概念索引与属性检索。(#147)
+  - 发布注意：沙箱镜像需要重新构建，并与 Context Loader 配套升级（工具 schema 变化会改变 SDK 工具包指纹）。升级前已建索引的网络由概念同步任务补写字段记录；版本化网络需要重建索引。
+- `/mcp-compact` 上七个直接查询工具的结果在数据前多一段固定的结果说明：工具、知识网络、条数、`output_coverage` 与 `data_coverage`；服务端能确定还有下一页时（`query_object_instance` 有 cursor 或已知总数、`list_knowledge_networks` 已知总数）再给一行可照抄的下一次调用参数。同样的内容放在 `_meta["openbkn.ai/result_control"]`。`/mcp` 不变。(#1780)
+- `run_cypher` 的说明补充：不写关系类的关系可用来数一个节点在所有关系类上的邻居（度数），如 `OPTIONAL MATCH (t)-[]-(y) RETURN t.id AS id, count(y) AS degree`；需要 bkn-backend 已支持该写法。(#1793)
+- 出向 HTTPS 是否校验证书改为可配置：`OUTBOUND_TLS_INSECURE_SKIP_VERIFY`（Helm `outboundTLS.insecureSkipVerify`，默认 `true`，行为不变），以及可选 CA 证书 `OUTBOUND_TLS_CA_FILE`（Helm `outboundTLS.caSecretName` / `caSecretKey`）。(#1936)
+- 社区版 Context Loader 不再提供执行工厂与动力模型相关的工具和路由（行动、指标、函数、Skill 与 PTC 工具及其 `/kn/*` REST 路由）；自 0.2.2 起这些能力归专业版。受限的 `sandbox_port` 监听端口（默认 30780）与 Chart 的 `service.sandboxPort` 配置项一并移除，社区版只监听公共端口。查询类工具、`run_cypher` 与 `get_logic_properties_values` 不变。
+- Context Loader 新增可选的额外监听扩展点（`extension/listener`）与 Chart 配置项 `service.extraPorts`（默认为空）。二进制注册了监听器、部署又为其配置端口（`extra_listeners.<name>.port`）时，才会开启一个隔离的第二端口，且只提供该监听器注册的路由；社区版不注册监听器，也不开第二端口。
+
+- Context Loader 迁移到 JSON v2 后，PTC 工具包指纹发生变化。发布时需用重新生成的 SDK 构建沙箱镜像，并与 Context Loader 配套升级，确保 `run_code` 能启动。
+
+- `execute_skill` 改为传 `entry_point`（技能包内的 `.py` 文件，如 `scripts/main.py`）和 `arguments`（脚本的命令行参数，一个元素一个参数），由 execution-factory 用 Python 执行。`entry_shell` 已弃用：`python <脚本> [参数]` 的写法仍被接受并自动转换，其他写法（如 `bash run.sh`）原样转发，由 execution-factory 拒绝并说明原因；`entry_shell` 自带参数，不能与 `entry_point` 或 `arguments` 同传。`get_skill_content` 透传 execution-factory 返回的 `runtime`（`runtime`、`executable`、`entry_points`、`reason`）；Skill 不可执行（如包内只有 Shell/Bash 脚本）时，`message` 写明原因，agent 只阅读它，不再尝试执行。需要 execution-factory 已升级到 Python-only 的 Skill 契约（#3209）。(#3213)
+  - 发布注意：沙箱镜像需要重新构建，并与 Context Loader 配套升级（工具元数据变化会改变 SDK 工具包指纹）。
+
 - 统一 MCP 工具分类的中英文名称；HTTP 扩展透传可选的工具标题、分组名称及排序，完整与精简 MCP 接口均可正确展示。工具调用名称、参数及执行行为保持不变。
   - 发布注意：沙箱镜像需要重新构建，并与 Context Loader 配套升级。工具分类元数据参与 SDK 工具包指纹计算；`run_code` 会拒绝旧沙箱镜像并返回 `sandbox toolkit version mismatch`。
 

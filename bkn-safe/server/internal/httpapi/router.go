@@ -27,6 +27,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/buildgrant"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/decisionlog"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/directory"
+	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/executiongrant"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/license"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/managedproxy"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/oauthorigin"
@@ -46,6 +47,7 @@ type Deps struct {
 	// SessionRevoker terminates all OAuth sessions on account disable/enable.
 	// Production defaults to Hydra; tests can inject a recorder.
 	SessionRevoker UserSessionRevoker
+	StudioLogout   StudioSessionLogout
 	// HydraBrowserPublicURL is the canonical external Hydra origin. Redirects
 	// back to it are emitted as relative URLs so alternate ingress hosts work.
 	HydraBrowserPublicURL string
@@ -98,6 +100,7 @@ func New(deps Deps) *gin.Engine {
 	locale.Register()
 
 	r := gin.New()
+	r.Use(requestLogMiddleware())
 	r.Use(gin.CustomRecovery(func(c *gin.Context, _ any) {
 		if strings.HasPrefix(c.Request.URL.Path, "/health/") {
 			c.AbortWithStatus(http.StatusInternalServerError)
@@ -139,6 +142,7 @@ func New(deps Deps) *gin.Engine {
 		if deps.Enforcer != nil {
 			registerProxyGrantSources(r, proxygrant.New(deps.DB, deps.Enforcer))
 			registerBuildGrants(r, buildgrant.New(deps.DB, deps.Enforcer))
+			registerExecutionGrants(r, executiongrant.New(deps.DB, deps.Enforcer))
 			permissionRequests = permissionrequest.New(deps.DB, deps.Enforcer, deps.PermissionRequestResources)
 		}
 	}
@@ -165,6 +169,10 @@ func New(deps Deps) *gin.Engine {
 	if deps.Users != nil {
 		registerSelfServiceAuth(r, deps.Users)
 	}
+	// The revoker authenticates live access/refresh credentials itself, allowing
+	// retries after the first attempt already invalidated the bearer token.
+	registerLogout(r.Group("/api/safe/v1/me", rest.PrivateNoCacheMiddleware()),
+		deps.StudioLogout, deps.AccessLog, deps.Directory, deps.Users)
 
 	// Admin API under /api/safe/v1/admin — token-gated (RequireAdmin: verify
 	// bearer token + casbin super-admin check) and the ONLY mutating surface
@@ -217,6 +225,7 @@ func New(deps Deps) *gin.Engine {
 		registerRoleBindings(admin, deps.Enforcer, deps.DB)
 		registerRoles(admin, deps.Enforcer, deps.DB)
 		registerObjectGrants(admin, deps.Enforcer, deps.DB, deps.Directory, deps.AuthorizationResources, permissionRequests)
+		registerEffectiveFieldPermissions(admin, deps.Enforcer, deps.DB, deps.RowFilterPublishedObjectTypes)
 		if permissionRequests != nil {
 			registerAdminPermissionRequests(admin, permissionRequests, deps.Enforcer)
 		}
@@ -342,21 +351,13 @@ func New(deps Deps) *gin.Engine {
 		meReads := r.Group("/api/safe/v1/me", rest.PrivateNoCacheMiddleware(), RequireUser(meVerifier), requireActiveSession(deps.DB))
 		registerMeReads(meReads, deps.Enforcer, deps.DB, deps.Directory)
 		registerMeAuthorizationRegistry(meReads, deps.Enforcer.Registry())
+		mountIdentityMe(meReads, deps.IdentityProvider)
 
 		// What this deployment can do, for the frontend's menu. Authn only:
 		// it describes the cluster, not the caller. Enforcement stays at each
 		// gated call site (open-core-gating §2.5).
 		caps := r.Group("/api/safe/v1", rest.PrivateNoCacheMiddleware(), RequireUser(meVerifier), requireActiveSession(deps.DB))
 		registerCapabilities(caps, deps.License)
-
-		// Voluntary logout only records an access fact before the browser clears
-		// its session. Keep it on the raw verifier so a locally disabled account
-		// can still record that explicit action; it does not mutate authorization
-		// state and must not be blocked by the active-account write gate below.
-		if deps.AccessLog != nil {
-			meLogout := r.Group("/api/safe/v1/me", rest.PrivateNoCacheMiddleware(), RequireUser(verifier))
-			registerLogout(meLogout, deps.AccessLog, deps.Directory, deps.Users)
-		}
 
 		// Mutating /me (profile PUT, AppKey issue/revoke, object-grant delegation)
 		// uses the RAW verifier so a revoked/logged-out token cannot write within

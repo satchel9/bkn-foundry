@@ -12,7 +12,7 @@ info:
       [discover-schedule.yaml](discover-schedule.yaml).
     - Resource refresh: `POST /resources/{id}/discover`; see [resource.yaml](resource.yaml).
 
-    Single-resource `count_only` supports table, index, and logical_view categories.
+    Single-resource `count_only` supports table and index categories.
     Dataset counts are computed during reads; unsupported single-resource categories
     return 400 before task creation. Catalog-level count tasks skip Dataset resources
     and include them in `skipped_count`.
@@ -216,7 +216,7 @@ paths:
         catalog rather than creation of a top-level task.
 
         Metadata discovery requires `type=physical`. Logical catalogs accept only `count_only`,
-        which counts their logic views with the registered view service and skips unsupported categories.
+        which skips unsupported categories.
       requestBody:
         required: false
         content:
@@ -331,7 +331,7 @@ components:
           type: integer
         skipped_count:
           type: integer
-          description: count_only 中不支持计数而跳过的资源数；旧结果可省略
+          description: count_only 中不支持计数而跳过的资源数。没有跳过时返回 0，历史记录缺少该字段时按 0 读取。
         failed_count:
           description: Number of resources that failed during discovery
           type: integer
@@ -461,7 +461,7 @@ components:
         updated_count: { type: integer }
         restored_count: { type: integer }
         failed_count: { type: integer }
-        skipped_count: { type: integer, description: count_only 中不支持计数而跳过的资源数 }
+        skipped_count: { type: integer, description: count_only 中不支持计数而跳过的资源数。没有跳过时返回 0。 }
     DiscoverTaskSummary:
       description: Discovery-task list summary. Use the single-task detail endpoint for the complete result and its message.
       type: object

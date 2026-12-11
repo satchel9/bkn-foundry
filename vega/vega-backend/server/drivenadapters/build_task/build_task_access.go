@@ -16,12 +16,12 @@ import (
 	"sync"
 
 	sq "github.com/Masterminds/squirrel"
-	"github.com/bytedance/sonic"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/db"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
@@ -46,6 +46,7 @@ func buildTaskColumns() []string {
 		"f_execute_type",
 		"f_index_name",
 		"f_index_config",
+		"f_keys",
 
 		"f_status",
 		"f_total_count",
@@ -95,6 +96,7 @@ func scanBuildTask(scanner buildTaskScanner) (*interfaces.BuildTask, error) {
 	buildTask := &interfaces.BuildTask{}
 	var creatorID, creatorType string
 	var indexConfigJSON string
+	var keysJSON sql.NullString
 
 	err := scanner.Scan(
 		&buildTask.ID,
@@ -106,6 +108,7 @@ func scanBuildTask(scanner buildTaskScanner) (*interfaces.BuildTask, error) {
 		&buildTask.ExecuteType,
 		&buildTask.IndexName,
 		&indexConfigJSON,
+		&keysJSON,
 		&buildTask.Status,
 		&buildTask.TotalCount,
 		&buildTask.SyncedCount,
@@ -123,11 +126,16 @@ func scanBuildTask(scanner buildTaskScanner) (*interfaces.BuildTask, error) {
 		return nil, err
 	}
 	if indexConfigJSON != "" {
-		if err := sonic.UnmarshalString(indexConfigJSON, &buildTask.IndexConfig); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(indexConfigJSON), &buildTask.IndexConfig); err != nil {
 			return nil, err
 		}
 	}
 
+	if keysJSON.Valid {
+		if err := jsoncodec.Unmarshal([]byte(keysJSON.String), &buildTask.Keys); err != nil {
+			return nil, errors.New("decode persisted build task keys failed")
+		}
+	}
 	buildTask.Creator = interfaces.AccountInfo{ID: creatorID, Type: creatorType}
 	return buildTask, nil
 }
@@ -184,10 +192,19 @@ func (bta *buildTaskAccess) Create(ctx context.Context, buildTask *interfaces.Bu
 	ctx, span := oteltrace.StartNamedClientSpan(ctx, "Create build task")
 	defer span.End()
 
-	indexConfigJSON, err := sonic.MarshalString(buildTask.IndexConfig)
+	indexConfigJSON, err := jsoncodec.MarshalString(buildTask.IndexConfig)
 	if err != nil {
 		span.SetStatus(codes.Error, "Marshal index config failed")
 		return err
+	}
+
+	var keysJSON any
+	if len(buildTask.Keys) > 0 {
+		encoded, err := jsoncodec.MarshalString(buildTask.Keys)
+		if err != nil {
+			return fmt.Errorf("encode build task keys: %w", err)
+		}
+		keysJSON = encoded
 	}
 
 	sqlStr, vals, err := sq.Insert(BUILD_TASK_TABLE_NAME).
@@ -202,6 +219,7 @@ func (bta *buildTaskAccess) Create(ctx context.Context, buildTask *interfaces.Bu
 			buildTask.ExecuteType,
 			buildTask.IndexName,
 			indexConfigJSON,
+			keysJSON,
 			buildTask.Status,
 			buildTask.TotalCount,
 			buildTask.SyncedCount,
@@ -346,7 +364,7 @@ func (bta *buildTaskAccess) GetByCatalogID(ctx context.Context, catalogID string
 }
 
 func (bta *buildTaskAccess) SetProgress(ctx context.Context, tx *sql.Tx, id string,
-	progress interfaces.BuildTaskProgress, lastProgressTime int64) (bool, error) {
+	progress interfaces.BuildTaskProgress, allowedStatuses []string, lastProgressTime int64) (bool, error) {
 	updateColumns := map[string]any{"f_last_progress_time": lastProgressTime}
 	if progress.TotalCount != nil {
 		updateColumns["f_total_count"] = *progress.TotalCount
@@ -361,11 +379,8 @@ func (bta *buildTaskAccess) SetProgress(ctx context.Context, tx *sql.Tx, id stri
 		updateColumns["f_failure_detail"] = *progress.FailureDetail
 	}
 	return bta.update(ctx, tx, updateColumns, map[string]any{
-		"f_id": id,
-		"f_status": []string{
-			interfaces.BuildTaskStatusRunning,
-			interfaces.BuildTaskStatusStopping,
-		},
+		"f_id":     id,
+		"f_status": allowedStatuses,
 	})
 }
 
@@ -392,12 +407,19 @@ func (bta *buildTaskAccess) MarkPending(ctx context.Context, tx *sql.Tx, id stri
 	})
 }
 
-func (bta *buildTaskAccess) MarkRunning(ctx context.Context, tx *sql.Tx, id string, startTime int64) (bool, error) {
-	return bta.update(ctx, tx, map[string]any{
+func (bta *buildTaskAccess) MarkRunning(ctx context.Context, tx *sql.Tx, id string, indexName *string, startTime int64) (bool, error) {
+	updateColumns := map[string]any{
 		"f_status":     interfaces.BuildTaskStatusRunning,
 		"f_error_msg":  "",
 		"f_start_time": startTime,
-	}, map[string]any{"f_id": id, "f_status": interfaces.BuildTaskStatusPending})
+	}
+	if indexName != nil {
+		updateColumns["f_index_name"] = *indexName
+	}
+	return bta.update(ctx, tx, updateColumns, map[string]any{
+		"f_id":     id,
+		"f_status": interfaces.BuildTaskStatusPending,
+	})
 }
 
 func (bta *buildTaskAccess) MarkStopping(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
@@ -406,16 +428,13 @@ func (bta *buildTaskAccess) MarkStopping(ctx context.Context, tx *sql.Tx, id str
 	}, map[string]any{"f_id": id, "f_status": interfaces.BuildTaskStatusRunning})
 }
 
-func (bta *buildTaskAccess) MarkStopped(ctx context.Context, tx *sql.Tx, id string, finishTime int64) (bool, error) {
+func (bta *buildTaskAccess) MarkStopped(ctx context.Context, tx *sql.Tx, id string, allowedStatuses []string, finishTime int64) (bool, error) {
 	return bta.update(ctx, tx, map[string]any{
 		"f_status":      interfaces.BuildTaskStatusStopped,
 		"f_finish_time": finishTime,
 	}, map[string]any{
-		"f_id": id,
-		"f_status": []string{
-			interfaces.BuildTaskStatusPending,
-			interfaces.BuildTaskStatusStopping,
-		},
+		"f_id":     id,
+		"f_status": allowedStatuses,
 	})
 }
 
@@ -426,18 +445,14 @@ func (bta *buildTaskAccess) MarkCompleted(ctx context.Context, tx *sql.Tx, id st
 	}, map[string]any{"f_id": id, "f_status": interfaces.BuildTaskStatusRunning})
 }
 
-func (bta *buildTaskAccess) MarkFailed(ctx context.Context, tx *sql.Tx, id string, detail string, finishTime int64) (bool, error) {
+func (bta *buildTaskAccess) MarkFailed(ctx context.Context, tx *sql.Tx, id string, detail string, allowedStatuses []string, finishTime int64) (bool, error) {
 	return bta.update(ctx, tx, map[string]any{
 		"f_status":      interfaces.BuildTaskStatusFailed,
 		"f_error_msg":   detail,
 		"f_finish_time": finishTime,
 	}, map[string]any{
-		"f_id": id,
-		"f_status": []string{
-			interfaces.BuildTaskStatusPending,
-			interfaces.BuildTaskStatusRunning,
-			interfaces.BuildTaskStatusStopping,
-		},
+		"f_id":     id,
+		"f_status": allowedStatuses,
 	})
 }
 
@@ -597,6 +612,12 @@ func applyBuildTaskFilters(builder sq.SelectBuilder,
 	}
 	if params.ExecuteType != "" {
 		builder = builder.Where(sq.Eq{"f_execute_type": params.ExecuteType})
+	}
+	if params.ExcludeExecuteType != "" {
+		builder = builder.Where(sq.NotEq{"f_execute_type": params.ExcludeExecuteType})
+	}
+	if len(params.ExcludeResourceIDs) > 0 {
+		builder = builder.Where(sq.NotEq{"f_resource_id": params.ExcludeResourceIDs})
 	}
 	if params.ResourceID != "" {
 		builder = builder.Where(sq.Eq{"f_resource_id": params.ResourceID})

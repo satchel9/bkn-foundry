@@ -8,24 +8,27 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/bytedance/sonic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
 func TestBuildTaskAccessGetByID(t *testing.T) {
-	t.Run("returns build task", func(t *testing.T) {
+	t.Run("returns build task with exact persisted keys", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
 		defer func() { _ = db.Close() }()
 		task := sampleBuildTask()
+		task.ExecuteType = interfaces.BuildTaskExecuteTypeKeys
+		task.Keys = []map[string]any{{"id": json.Number("18446744073709551615")}}
 
 		rows := sqlmock.NewRows(buildTaskColumns()).AddRow(buildTaskRowValues(task)...)
 		mock.ExpectQuery(regexp.QuoteMeta("SELECT " + joinBuildTaskColumns() + " FROM t_build_task WHERE f_id = ?")).
@@ -44,6 +47,10 @@ func TestBuildTaskAccessGetByID(t *testing.T) {
 		assert.Equal(t, task.TriggerType, got.TriggerType)
 		assert.Equal(t, task.Creator, got.Creator)
 		assert.Equal(t, task.IndexConfig, got.IndexConfig)
+		assert.Equal(t, task.Keys, got.Keys)
+		encoded, err := json.Marshal(got)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"keys":[{"id":18446744073709551615}]`)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -156,6 +163,64 @@ func TestBuildTaskAccessGetByIDs(t *testing.T) {
 }
 
 func TestBuildTaskAccessCreate(t *testing.T) {
+	t.Run("writes empty arrays for nil index config slices", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+		task := sampleBuildTask()
+		task.IndexConfig = &interfaces.BuildTaskIndexConfig{}
+		args := buildTaskInsertArgs(task)
+		args[8] = `{"primary_key_fields":[],"incremental_fields":[],"fields":[]}`
+		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO t_build_task")).
+			WithArgs(args...).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		require.NoError(t, access.Create(t.Context(), task))
+	})
+
+	t.Run("preserves empty fulltext config across Create and GetByID", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+		task := sampleBuildTask()
+		task.IndexConfig = &interfaces.BuildTaskIndexConfig{
+			IndexConfigContract: interfaces.IndexConfigContract{
+				PrimaryKeyFields:  []string{"id"},
+				IncrementalFields: []string{"id"},
+				Fields:            []interfaces.IndexConfigFieldContract{},
+			},
+			Features: map[string]interfaces.BuildTaskFieldIndexFeature{
+				"material_name": {
+					Fulltext: &interfaces.BuildTaskFulltextConfig{},
+				},
+			},
+		}
+
+		var persistedIndexConfig string
+		args := make([]driver.Value, len(buildTaskColumns()))
+		copy(args, buildTaskInsertArgs(task))
+		args[8] = captureStringArg{target: &persistedIndexConfig}
+
+		mock.ExpectExec(regexp.QuoteMeta("INSERT INTO t_build_task")).
+			WithArgs(args...).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		require.NoError(t, access.Create(t.Context(), task))
+		assert.Contains(t, persistedIndexConfig, `"material_name":{"fulltext":{}}`)
+
+		rowValues := buildTaskRowValues(task)
+		rowValues[8] = persistedIndexConfig
+		rows := sqlmock.NewRows(buildTaskColumns()).AddRow(rowValues...)
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT " + joinBuildTaskColumns() + " FROM t_build_task WHERE f_id = ?")).
+			WithArgs(task.ID).
+			WillReturnRows(rows)
+
+		got, err := access.GetByID(t.Context(), task.ID)
+		require.NoError(t, err)
+		require.NotNil(t, got.IndexConfig)
+		require.Contains(t, got.IndexConfig.Features, "material_name")
+		assert.Equal(t, &interfaces.BuildTaskFulltextConfig{}, got.IndexConfig.Features["material_name"].Fulltext)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("creates build task", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
 		defer func() { _ = db.Close() }()
@@ -230,6 +295,8 @@ func TestBuildTaskAccessGetByCatalogID(t *testing.T) {
 }
 
 func TestBuildTaskAccessSetProgress(t *testing.T) {
+	runningOrStopping := []string{interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping}
+
 	t.Run("updates progress for running task", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
 		defer func() { _ = db.Close() }()
@@ -240,10 +307,26 @@ func TestBuildTaskAccessSetProgress(t *testing.T) {
 
 		syncedCount := int64(10)
 		progress := interfaces.BuildTaskProgress{SyncedCount: &syncedCount}
-		updated, err := access.SetProgress(context.Background(), nil, "task-1", progress, 123)
+		updated, err := access.SetProgress(context.Background(), nil, "task-1", progress, runningOrStopping, 123)
 
 		require.NoError(t, err)
 		assert.True(t, updated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("recovered checkpoint does not update a stopping task", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		t.Cleanup(func() { _ = db.Close() })
+		checkpoint := `{"mode":"batch","cursor":[]}`
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_last_progress_time = ?, f_synced_mark = ? WHERE f_id = ? AND f_status IN (?)")).
+			WithArgs(int64(123), checkpoint, "task-1", interfaces.BuildTaskStatusRunning).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		updated, err := access.SetProgress(t.Context(), nil, "task-1",
+			interfaces.BuildTaskProgress{SyncedMark: &checkpoint}, []string{interfaces.BuildTaskStatusRunning}, 123)
+
+		require.NoError(t, err)
+		assert.False(t, updated)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -257,7 +340,7 @@ func TestBuildTaskAccessSetProgress(t *testing.T) {
 
 		syncedCount := int64(10)
 		updated, err := access.SetProgress(context.Background(), nil, "task-1",
-			interfaces.BuildTaskProgress{SyncedCount: &syncedCount}, 123)
+			interfaces.BuildTaskProgress{SyncedCount: &syncedCount}, runningOrStopping, 123)
 
 		require.NoError(t, err)
 		assert.False(t, updated)
@@ -271,7 +354,7 @@ func TestBuildTaskAccessSetProgress(t *testing.T) {
 			WithArgs(int64(123), "task-1", interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping).
 			WillReturnError(errors.New("update failed"))
 
-		updated, err := access.SetProgress(context.Background(), nil, "task-1", interfaces.BuildTaskProgress{}, 123)
+		updated, err := access.SetProgress(context.Background(), nil, "task-1", interfaces.BuildTaskProgress{}, runningOrStopping, 123)
 
 		require.ErrorContains(t, err, "update failed")
 		assert.False(t, updated)
@@ -287,7 +370,7 @@ func TestBuildTaskAccessSetProgress(t *testing.T) {
 			WithArgs(int64(123), "task-1", interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		updated, err := access.SetProgress(context.Background(), tx, "task-1", interfaces.BuildTaskProgress{}, 123)
+		updated, err := access.SetProgress(context.Background(), tx, "task-1", interfaces.BuildTaskProgress{}, runningOrStopping, 123)
 
 		require.NoError(t, err)
 		assert.True(t, updated)
@@ -306,22 +389,39 @@ func TestBuildTaskAccessMarkRunning(t *testing.T) {
 			WithArgs("", int64(123), interfaces.BuildTaskStatusRunning, "task-1", interfaces.BuildTaskStatusPending).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		claimed, err := access.MarkRunning(context.Background(), nil, "task-1", 123)
+		claimed, err := access.MarkRunning(context.Background(), nil, "task-1", nil, 123)
 
 		require.NoError(t, err)
 		assert.True(t, claimed)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("returns false when status does not match", func(t *testing.T) {
+	t.Run("assigns the target in the same pending to running update", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
 		defer func() { _ = db.Close() }()
 
-		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_error_msg = ?, f_start_time = ?, f_status = ? WHERE f_id = ? AND f_status = ?")).
-			WithArgs("", int64(123), interfaces.BuildTaskStatusRunning, "task-1", interfaces.BuildTaskStatusPending).
+		indexName := "current-published-index"
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_error_msg = ?, f_index_name = ?, f_start_time = ?, f_status = ? WHERE f_id = ? AND f_status = ?")).
+			WithArgs("", indexName, int64(123), interfaces.BuildTaskStatusRunning, "task-1", interfaces.BuildTaskStatusPending).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		claimed, err := access.MarkRunning(context.Background(), nil, "task-1", &indexName, 123)
+
+		require.NoError(t, err)
+		assert.True(t, claimed)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("does not assign an index when status does not match", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+
+		indexName := "current-published-index"
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_error_msg = ?, f_index_name = ?, f_start_time = ?, f_status = ? WHERE f_id = ? AND f_status = ?")).
+			WithArgs("", indexName, int64(123), interfaces.BuildTaskStatusRunning, "task-1", interfaces.BuildTaskStatusPending).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 
-		claimed, err := access.MarkRunning(context.Background(), nil, "task-1", 123)
+		claimed, err := access.MarkRunning(context.Background(), nil, "task-1", &indexName, 123)
 
 		require.NoError(t, err)
 		assert.False(t, claimed)
@@ -338,7 +438,7 @@ func TestBuildTaskAccessMarkRunning(t *testing.T) {
 			WithArgs("", int64(123), interfaces.BuildTaskStatusRunning, "task-1", interfaces.BuildTaskStatusPending).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		claimed, err := access.MarkRunning(context.Background(), tx, "task-1", 123)
+		claimed, err := access.MarkRunning(context.Background(), tx, "task-1", nil, 123)
 
 		require.NoError(t, err)
 		assert.True(t, claimed)
@@ -387,6 +487,7 @@ func TestBuildTaskAccessMarkPending(t *testing.T) {
 }
 
 func TestBuildTaskAccessMarkFailed(t *testing.T) {
+	activeStatuses := []string{interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping}
 	t.Run("accepts stopping task", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
 		defer func() { _ = db.Close() }()
@@ -394,7 +495,7 @@ func TestBuildTaskAccessMarkFailed(t *testing.T) {
 			WithArgs("execution failed", int64(123), interfaces.BuildTaskStatusFailed, "task-1", interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		updated, err := access.MarkFailed(context.Background(), nil, "task-1", "execution failed", 123)
+		updated, err := access.MarkFailed(context.Background(), nil, "task-1", "execution failed", activeStatuses, 123)
 
 		require.NoError(t, err)
 		assert.True(t, updated)
@@ -411,12 +512,26 @@ func TestBuildTaskAccessMarkFailed(t *testing.T) {
 				interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusRunning, interfaces.BuildTaskStatusStopping).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		updated, err := access.MarkFailed(context.Background(), tx, "task-1", "execution failed", 123)
+		updated, err := access.MarkFailed(context.Background(), tx, "task-1", "execution failed", activeStatuses, 123)
 
 		require.NoError(t, err)
 		assert.True(t, updated)
 		mock.ExpectCommit()
 		require.NoError(t, tx.Commit())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+	t.Run("returns false when the task no longer matches the allowed status", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_error_msg = ?, f_finish_time = ?, f_status = ? WHERE f_id = ? AND f_status IN (?)")).
+			WithArgs("execution failed", int64(123), interfaces.BuildTaskStatusFailed, "task-1", interfaces.BuildTaskStatusRunning).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+
+		updated, err := access.MarkFailed(context.Background(), nil, "task-1", "execution failed",
+			[]string{interfaces.BuildTaskStatusRunning}, 123)
+
+		require.NoError(t, err)
+		assert.False(t, updated)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
@@ -489,12 +604,26 @@ func TestBuildTaskAccessMarkStopped(t *testing.T) {
 			WithArgs(int64(123), interfaces.BuildTaskStatusStopped, "task-1", interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusStopping).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 
-		updated, err := access.MarkStopped(context.Background(), tx, "task-1", 123)
+		updated, err := access.MarkStopped(context.Background(), tx, "task-1",
+			[]string{interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusStopping}, 123)
 
 		require.NoError(t, err)
 		assert.True(t, updated)
 		mock.ExpectCommit()
 		require.NoError(t, tx.Commit())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+	t.Run("restricts the transition to stopping", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectExec(regexp.QuoteMeta("UPDATE t_build_task SET f_finish_time = ?, f_status = ? WHERE f_id = ? AND f_status IN (?)")).
+			WithArgs(int64(123), interfaces.BuildTaskStatusStopped, "task-1", interfaces.BuildTaskStatusStopping).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+
+		updated, err := access.MarkStopped(context.Background(), nil, "task-1", []string{interfaces.BuildTaskStatusStopping}, 123)
+
+		require.NoError(t, err)
+		assert.True(t, updated)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
@@ -640,7 +769,7 @@ func TestBuildTaskAccessList(t *testing.T) {
 		assert.Equal(t, int64(2), total)
 		require.Len(t, got, 1)
 		assert.Equal(t, task.ID, got[0].ID)
-		payload, err := sonic.MarshalString(got[0])
+		payload, err := jsoncodec.MarshalString(got[0])
 		require.NoError(t, err)
 		assert.NotContains(t, payload, "failure_detail")
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -693,6 +822,25 @@ func TestBuildTaskAccessInternalList(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Equal(t, task.ID, got[0].ID)
+	})
+	t.Run("excludes active keys before the query limit", func(t *testing.T) {
+		db, mock, access := newBuildTaskAccessMock(t)
+		defer func() { _ = db.Close() }()
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT "+strings.Join(buildTaskSummaryColumns(), ", ")+
+			" FROM t_build_task WHERE f_status IN (?,?) AND f_execute_type <> ? AND f_resource_id = ? ORDER BY f_create_time DESC, f_id DESC LIMIT 2 OFFSET 0")).
+			WithArgs(interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusRunning, interfaces.BuildTaskExecuteTypeKeys, "resource-1").
+			WillReturnRows(sqlmock.NewRows(buildTaskSummaryColumns()))
+
+		got, err := access.InternalList(t.Context(), interfaces.BuildTasksQueryParams{
+			PaginationQueryParams: interfaces.PaginationQueryParams{Limit: 2},
+			Statuses:              []string{interfaces.BuildTaskStatusPending, interfaces.BuildTaskStatusRunning},
+			ExcludeExecuteType:    interfaces.BuildTaskExecuteTypeKeys,
+			ResourceID:            "resource-1",
+		})
+
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 	t.Run("returns query error", func(t *testing.T) {
 		db, mock, access := newBuildTaskAccessMock(t)
@@ -868,6 +1016,10 @@ func withBuildTaskID(task *interfaces.BuildTask, id string) *interfaces.BuildTas
 }
 
 func buildTaskRowValues(task *interfaces.BuildTask) []driver.Value {
+	var keys driver.Value
+	if len(task.Keys) > 0 {
+		keys = mustMarshalJSON(task.Keys)
+	}
 	return []driver.Value{
 		task.ID,
 		task.ResourceID,
@@ -878,6 +1030,7 @@ func buildTaskRowValues(task *interfaces.BuildTask) []driver.Value {
 		task.ExecuteType,
 		task.IndexName,
 		mustMarshalJSON(task.IndexConfig),
+		keys,
 		task.Status,
 		task.TotalCount,
 		task.SyncedCount,
@@ -900,11 +1053,28 @@ func buildTaskInsertArgs(task *interfaces.BuildTask) []driver.Value {
 }
 
 func mustMarshalJSON(v any) string {
-	bs, err := sonic.Marshal(v)
+	bs, err := json.Marshal(v)
 	if err != nil {
 		panic(err)
 	}
 	return string(bs)
+}
+
+type captureStringArg struct {
+	target *string
+}
+
+func (c captureStringArg) Match(v driver.Value) bool {
+	switch s := v.(type) {
+	case string:
+		*c.target = s
+		return true
+	case []byte:
+		*c.target = string(s)
+		return true
+	default:
+		return false
+	}
 }
 
 func joinBuildTaskColumns() string {
@@ -928,6 +1098,6 @@ func joinBuildTaskSummaryColumns() string {
 func buildTaskSummaryRowValues(task *interfaces.BuildTask) []driver.Value {
 	values := buildTaskRowValues(task)
 	result := append([]driver.Value{}, values[:8]...)
-	result = append(result, values[9:14]...)
-	return append(result, values[15:]...)
+	result = append(result, values[10:15]...)
+	return append(result, values[16:]...)
 }

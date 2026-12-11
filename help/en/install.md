@@ -263,7 +263,7 @@ Typical flags:
 2. **`openbkn` on `PATH`** (`onboard_ensure_bkn_cli`) — runs `npm i -g @openbkn/bkn-sdk` if missing (interactive prompt, or auto under `-y`). Admin is built in via the `openbkn admin` subcommand — no separate package.
 3. **Admin auth** (`onboard_ensure_bkn_auth` (shared by admin and business use)) — admin operations reuse the **same `openbkn` login / token store** as step 1 (`admin` + recorded initial-password defaults). Uses `-u` / `-p` / `-k` (HTTP `/oauth2/signin` is selected automatically). On a TTY a browser flow is also offered.
 4. **User `test`** (`onboard_provision_bkn_safe_test_user`) — created with password `111111` (override with `ONBOARD_TEST_USER_PASSWORD`), every role from `openbkn admin role list` assigned, then **`openbkn auth login` as `test`** so the SDK session matches the business user for the next steps. If `test` already exists, only role-sync runs.
-5. **Model registration** (interactive or YAML) — uses **`~/.bkn` as `test`**. Context Loader's built-in tools are served over MCP only and are no longer registered into the execution factory's toolboxes; see [Quick Start](quick-start.md) for how to list them.
+5. **Model registration** (interactive or YAML) — uses **`~/.bkn` as `test`**. Context Loader's built-in tools are served over MCP only; see [Quick Start](quick-start.md) for how to list them.
 
 If any step fails, the script exits non-zero with a clear message; re-run `sudo bash ./onboard.sh` (Linux) / `bash ./onboard.sh` (macOS dev) after fixing the cause — earlier successful steps are detected and skipped (idempotent re-runs).
 
@@ -289,8 +289,8 @@ flowchart TB
   - **Embedding / small model** — same pattern. If you do register a new embedding, the script then asks whether to make it the **BKN default**:
     - if a default already exists, the prompt is `Set [<new>] as the new BKN default…? [y/N]` (default **No**, since one is set).
     - if no default is set yet, the prompt is `Set [<new>] as the BKN default…? [Y/n]` (default **Yes**).
-  - The **BKN ConfigMap patch + `bkn-backend` / `ontology-query` rollout restart** runs **only when you actually change the default**. If you keep the existing default, the ConfigMap is left alone and nothing is restarted.
-  - YAML mode (`--config=models.yaml`) follows the same idea: per-model registration is skipped when the model already exists, and the BKN patch+restart is skipped when both ConfigMaps already declare the same `defaultSmallModelEnabled=true` / `defaultSmallModelName`.
+  - The **BKN ConfigMap patch + `bkn-backend` rollout restart** runs **only when you actually change the default**. If you keep the existing default, the ConfigMap is left alone and nothing is restarted.
+  - YAML mode (`--config=models.yaml`) follows the same idea: per-model registration is skipped when the model already exists, and the BKN patch+restart is skipped when `bkn-backend-cm` already declares the same `defaultSmallModelEnabled=true` / `defaultSmallModelName`.
 
 **2) What `onboard_probe` does (linear order)**
 

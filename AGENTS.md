@@ -24,6 +24,7 @@ Read this first, then load the rules under [`rules/`](rules/). Before working in
 - **Language**: Communicate with users in Chinese by default. Use another language only when the requester explicitly asks for it or the artifact itself requires it.
 - **Clarify material ambiguity**: Before editing, ask for direction when an ambiguity would materially change scope, behavior, risk, or the intended solution; otherwise proceed with a stated, reasonable assumption.
 - **Bug regression coverage**: For bug fixes, add or update a focused regression test that demonstrates the reported failure whenever it is practical.
+- **Database locks**: Use non-locking reads by default. Before adding `FOR UPDATE` or another locking read, check whether a conditional update, unique constraint, or existing concurrency control suffices. When a lock is necessary, limit it to the transaction that needs it, explain the race, lock scope, acquisition order, and release point, and verify the concurrent behavior.
 - **Verification handoff**: After implementing a change, report relevant edge cases and any remaining test-coverage gaps along with the commands run.
 - **Issue / PR templates**: Before creating an Issue, select the matching template under [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) and preserve its structure when filling in all applicable sections. Before creating or updating a PR, read and fully complete [`.github/pull_request_template.md`](.github/pull_request_template.md). Do not delete required sections; mark non-applicable items explicitly with a brief reason.
 - **Only pick up Issues labeled `agent-ready`** (acceptance criteria complete + independently doable) that are unassigned. Self-assign to lock.
@@ -38,3 +39,11 @@ Read this first, then load the rules under [`rules/`](rules/). Before working in
 - Conventional Commits: `type(scope): subject` (`feat` / `fix` / `chore` / `refactor` / `docs` / `test`; scope = service name).
 - Branch from the Issue's "Create a branch"; one PR per Issue, kept small.
 - Branch names must use a valid type prefix and at most two path segments after it: `<type>/<description>`, `<type>/<issue-number>-<description>`, or `<type>/<module>/<description>`; segments start with lowercase letters or digits and may contain `-`, `.`, or `_`.
+
+## Database migration versions
+
+- The repository-root `VERSION` identifies the next version to be released. Use its value for database initialization and upgrade scripts unless the requester explicitly specifies another migration version upfront. Changing `VERSION` requires explicit authorization.
+- Update that version's complete `init.sql` and append the next available numbered upgrade script.
+- Review compatibility for clean installs and upgrades from earlier supported releases. Include environments deployed ahead of the next release only when the requester explicitly asks for that compatibility.
+- Check the existing migrator's checkpoint selection for the upgrade paths in scope and report unsupported checkpoints on those paths. Changing the migration executor requires separate authorization.
+- Do not add or run tests for SQL migration files unless the user explicitly requests them; review the SQL directly and report any unverified execution behavior.

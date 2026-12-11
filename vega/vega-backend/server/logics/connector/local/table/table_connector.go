@@ -11,8 +11,7 @@ import (
 	"database/sql"
 	"fmt"
 
-	"github.com/bytedance/sonic"
-
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
@@ -33,8 +32,12 @@ func ScanRows(rows *sql.Rows) (*interfaces.ResourceDataQueryResult, error) {
 	}
 
 	result := &interfaces.ResourceDataQueryResult{
-		Columns: columns,
+		Columns: make([]interfaces.ColumnInfo, len(columns)),
 		Entries: make([]map[string]any, 0),
+	}
+
+	for i, name := range columns {
+		result.Columns[i].Name = name
 	}
 
 	for rows.Next() {
@@ -58,25 +61,27 @@ func ScanRows(rows *sql.Rows) (*interfaces.ResourceDataQueryResult, error) {
 		return nil, err
 	}
 
-	result.TotalCount = int64(len(result.Entries))
+	result.TotalCount = new(int64(len(result.Entries)))
 	return result, nil
 }
 
-// NormalizeQueryResult 归一化 JSON 空值，并标记内部查询未请求读取的 Binary。
+// NormalizeQueryResult 补充 JSON 列类型，处理明细 JSON 空值和未请求读取的 Binary。
 func NormalizeQueryResult(result *interfaces.ResourceDataQueryResult,
 	resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) {
-	if result == nil || resource == nil || params == nil || params.Aggregation != nil || len(params.GroupBy) > 0 || params.Having != nil {
+	if result == nil || resource == nil || params == nil {
 		return
 	}
-	selected := make(map[string]bool, len(params.OutputFields))
-	for _, name := range params.OutputFields {
-		selected[name] = true
-	}
-	for _, field := range resource.SchemaDefinition {
-		if field == nil ||
-			(len(selected) > 0 && !selected[field.Name]) {
-			continue
+	fields := StructuredResultFields(resource, params)
+	// 一些驱动通过文本类型传输 JSON，直接投影和分组列沿用资源的 JSON 类型。
+	for i, column := range result.Columns {
+		if field := fields[column.Name]; field != nil && field.Type == interfaces.DataType_Json {
+			result.Columns[i].Type = field.Type
 		}
+	}
+	if !isDetailQuery(params) {
+		return
+	}
+	for _, field := range fields {
 		if field.Type == interfaces.DataType_Json {
 			for _, entry := range result.Entries {
 				if value, exists := entry[field.Name]; exists {
@@ -166,6 +171,18 @@ func QueryBinaryContentColumns(resource *interfaces.Resource, params *interfaces
 // ScanSQLRow reads one SQL result row using standard database/sql driver values.
 // Binary bytes stay intact; other byte values retain their exact text representation.
 func ScanSQLRow(rows *sql.Rows, columns []interfaces.ColumnInfo) (map[string]any, error) {
+	return scanSQLRow(rows, columns, nil)
+}
+
+// ScanTableReadRow 按结构化查询的投影保留请求的二进制列。
+func ScanTableReadRow(rows *sql.Rows, columns []interfaces.ColumnInfo, binaryContentColumns map[string]bool) (map[string]any, error) {
+	if binaryContentColumns == nil {
+		binaryContentColumns = map[string]bool{}
+	}
+	return scanSQLRow(rows, columns, binaryContentColumns)
+}
+
+func scanSQLRow(rows *sql.Rows, columns []interfaces.ColumnInfo, binaryContentColumns map[string]bool) (map[string]any, error) {
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
@@ -180,8 +197,14 @@ func ScanSQLRow(rows *sql.Rows, columns []interfaces.ColumnInfo) (map[string]any
 	row := make(map[string]any, len(values))
 	for i, column := range columns {
 		value := values[i]
-		if data, ok := value.([]byte); ok && column.Type != interfaces.DataType_Binary {
-			value = string(data)
+		if data, ok := value.([]byte); ok {
+			preserveBinary := column.Type == interfaces.DataType_Binary
+			if binaryContentColumns != nil {
+				preserveBinary = binaryContentColumns[column.Name]
+			}
+			if !preserveBinary {
+				value = string(data)
+			}
 		}
 		row[column.Name] = value
 	}
@@ -223,8 +246,8 @@ func ColumnMetadata(r *interfaces.Resource) (map[string]interfaces.TableColumnMe
 	}
 	columns, ok := raw.([]interfaces.TableColumnMeta)
 	if !ok {
-		encoded, err := sonic.Marshal(raw)
-		if err != nil || sonic.Unmarshal(encoded, &columns) != nil {
+		encoded, err := jsoncodec.Marshal(raw)
+		if err != nil || jsoncodec.Unmarshal(encoded, &columns) != nil {
 			return nil, fmt.Errorf("invalid stored source column metadata")
 		}
 	}

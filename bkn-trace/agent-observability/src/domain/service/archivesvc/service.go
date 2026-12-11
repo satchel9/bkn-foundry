@@ -11,10 +11,10 @@ package archivesvc
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -49,6 +49,7 @@ type Candidate struct {
 // blocked selection) and is not a live collection count.
 // Cleaned counts include only batches whose frozen IDs were confirmed absent.
 type BatchProgress struct {
+	ChunkedSHA256        string              `json:"chunked_sha256,omitempty"`
 	Stage                string              `json:"stage,omitempty"`
 	CheckpointPrepared   bool                `json:"checkpoint_prepared,omitempty"`
 	LogLimits            *LogLimits          `json:"log_limits,omitempty"`
@@ -116,6 +117,7 @@ type ReadStore interface {
 type Download struct {
 	Content io.ReadCloser
 	Kind    observabilityvo.ArchiveKind
+	Size    int64
 }
 
 type Store interface {
@@ -127,19 +129,26 @@ type Store interface {
 }
 
 type Options struct {
-	LogLimits func(context.Context) (LogLimits, error)
-	Now       func() time.Time
-	Location  *time.Location
+	ChunkedTraceWrites bool
+	LogLimits          func(context.Context) (LogLimits, error)
+	Now                func() time.Time
+	Location           *time.Location
 }
 
 type Service struct {
-	logLimits   func(context.Context) (LogLimits, error)
-	mu          sync.Mutex
-	store       Store
-	source      Source
-	objectStore ObjectStore
-	now         func() time.Time
-	location    *time.Location
+	chunkedTraceWrites bool
+	logLimits          func(context.Context) (LogLimits, error)
+	mu                 sync.Mutex
+	store              Store
+	source             Source
+	objectStore        ObjectStore
+	now                func() time.Time
+	location           *time.Location
+	wake               map[observabilityvo.ArchiveKind]chan struct{}
+	// batchTimeout bounds each background batch; tests shorten it.
+	batchTimeout time.Duration
+	// stopGrace bounds the current batch after a stop request; tests shorten it.
+	stopGrace time.Duration
 }
 
 func New(store Store, source Source, objectStore ObjectStore, options Options) *Service {
@@ -149,7 +158,11 @@ func New(store Store, source Source, objectStore ObjectStore, options Options) *
 	if options.Location == nil {
 		options.Location = time.Local
 	}
-	return &Service{logLimits: options.LogLimits, store: store, source: source, objectStore: objectStore, now: options.Now, location: options.Location}
+	wake := map[observabilityvo.ArchiveKind]chan struct{}{
+		observabilityvo.ArchiveKindLog:   make(chan struct{}, 1),
+		observabilityvo.ArchiveKindTrace: make(chan struct{}, 1),
+	}
+	return &Service{chunkedTraceWrites: options.ChunkedTraceWrites, logLimits: options.LogLimits, store: store, source: source, objectStore: objectStore, now: options.Now, location: options.Location, wake: wake, batchTimeout: runBatchTimeout, stopGrace: runStopGrace}
 }
 
 func (service *Service) Create(ctx context.Context, kind observabilityvo.ArchiveKind) (job Job, err error) {
@@ -189,9 +202,15 @@ func (service *Service) withKindLock(ctx context.Context, kind observabilityvo.A
 }
 
 func (service *Service) createBatches(ctx context.Context, kind observabilityvo.ArchiveKind, window observabilityvo.ArchiveRange, runID string, number, cleaned int) (last Job, err error) {
+	cancelBatch := context.CancelFunc(func() {})
+	defer func() { cancelBatch() }()
 	for {
+		cancelBatch()
 		if err := ctx.Err(); err != nil {
 			return last, err
+		}
+		if stopRequested(ctx) {
+			return last, errRunStopped
 		}
 		if kind == observabilityvo.ArchiveKindLog {
 			limits := DefaultLogLimits()
@@ -206,16 +225,47 @@ func (service *Service) createBatches(ctx context.Context, kind observabilityvo.
 			}
 			ctx = WithLogLimits(ctx, limits)
 		}
+		// Background runs bound each batch; a timed-out batch stays recoverable.
+		var batchCtx context.Context
+		batchCtx, cancelBatch = withBatchDeadline(ctx)
 		var batch Batch
 		if source, ok := service.source.(BatchSource); ok {
-			batch, err = source.FreezeBatch(ctx, kind, window)
+			batch, err = source.FreezeBatch(batchCtx, kind, window)
 		} else {
-			batch.Candidates, err = service.source.Freeze(ctx, kind, window)
+			batch.Candidates, err = service.source.Freeze(batchCtx, kind, window)
 			batch.EligibleCount = len(batch.Candidates)
 		}
 		if err != nil {
 			var blocked *PayloadBudgetError
 			if kind == observabilityvo.ArchiveKindTrace && errors.As(err, &blocked) {
+				if service.chunkedTraceWrites && runID != "" && blocked.Unit == "bytes" {
+					job, streamErr := service.startChunkedTrace(batchCtx, runID, window, blocked, batch.EligibleCount, number+1, cleaned)
+					if streamErr == nil {
+						if job.Status != observabilityvo.ArchiveStatusCompleted || job.BatchProgress.RunComplete {
+							return job, nil
+						}
+						last, number, cleaned = job, job.BatchProgress.BatchNumber, job.BatchProgress.CleanedInRun
+						continue
+					}
+					var streamBlocked *PayloadBudgetError
+					if !errors.As(streamErr, &streamBlocked) || job.BatchProgress == nil {
+						return job, streamErr
+					}
+					job, err = service.finishChunkedRetention(ctx, job, streamBlocked)
+					if err != nil {
+						return job, err
+					}
+					number = job.BatchProgress.BatchNumber
+					ctx = WithExcludedCandidates(ctx, append(ExcludedCandidates(ctx), blocked.InteractionID))
+					continue
+				}
+				// Background runs keep an oversized interaction online and move past it.
+				if retained, retainErr := service.retainOversized(ctx, blocked); retainErr != nil {
+					return last, fmt.Errorf("retain oversized interaction: %w", retainErr)
+				} else if retained {
+					ctx = WithExcludedCandidates(ctx, append(ExcludedCandidates(ctx), blocked.InteractionID))
+					continue
+				}
 				// A retry with no new completed prefix can reuse the exact
 				// blocked selection, preserving useful history in the bounded list.
 				if runID == "" {
@@ -262,7 +312,7 @@ func (service *Service) createBatches(ctx context.Context, kind observabilityvo.
 			job.ID = fmt.Sprintf("%s_%06d", runID, number)
 			job.BatchProgress = &BatchProgress{RunID: runID, BatchNumber: number, EligibleAtSelection: batch.EligibleCount, CleanedInRun: cleaned, RemainingAtSelection: batch.EligibleCount - len(batch.Candidates)}
 		}
-		last, err = service.writeAndCleanBatch(ctx, job, batch.Candidates)
+		last, err = service.writeAndCleanBatch(batchCtx, job, batch.Candidates)
 		if err != nil || last.Status != observabilityvo.ArchiveStatusCompleted {
 			return last, err
 		}
@@ -347,7 +397,18 @@ func (service *Service) writeAndCleanBatch(ctx context.Context, job Job, candida
 }
 
 func (service *Service) cleanBatch(ctx context.Context, job Job) (Job, error) {
-	if err := service.source.Purge(ctx, job.Kind, job.Candidates); err != nil {
+	var purgeErr error
+	if job.BatchProgress != nil && job.BatchProgress.ChunkedSHA256 != "" {
+		source, ok := service.source.(streamedTraceSource)
+		if !ok || len(job.Candidates) != 1 {
+			purgeErr = ErrIncompleteCandidates
+		} else {
+			purgeErr = source.PurgeStreamedTrace(ctx, job.Candidates[0])
+		}
+	} else {
+		purgeErr = service.source.Purge(ctx, job.Kind, job.Candidates)
+	}
+	if err := purgeErr; err != nil {
 		job.Status, job.ErrorMessage, job.UpdatedAt = observabilityvo.ArchiveStatusCleanupIncomplete, err.Error(), service.now().UTC()
 		if job.Kind == observabilityvo.ArchiveKindLog {
 			job.ErrorMessage = "archive cleanup incomplete; source versions may have changed; retry verified cleanup"
@@ -398,6 +459,10 @@ type Overview struct {
 	Range          observabilityvo.ArchiveRange
 	CandidateCount int
 	StorageReady   bool
+	// CurrentRun is the latest background run of this kind, active or finished.
+	CurrentRun      *RunView
+	RetainedCount   int
+	ReevaluateCount int
 }
 
 func (service *Service) Overview(ctx context.Context, kind observabilityvo.ArchiveKind) (Overview, error) {
@@ -405,15 +470,11 @@ func (service *Service) Overview(ctx context.Context, kind observabilityvo.Archi
 		return Overview{}, fmt.Errorf("invalid archive overview")
 	}
 	archiveRange := observabilityvo.NewArchiveRange(kind, service.now().UTC(), service.location)
-	var count int
-	var err error
-	if counter, ok := service.source.(CandidateCounter); ok {
-		count, err = counter.Count(ctx, kind, archiveRange)
-	} else {
-		var candidates []Candidate
-		candidates, err = service.source.Freeze(ctx, kind, archiveRange)
-		count = len(candidates)
+	countCtx, retained, err := service.withRetainedExcluded(ctx, kind)
+	if err != nil {
+		return Overview{}, err
 	}
+	count, err := service.count(countCtx, kind, archiveRange)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -425,7 +486,39 @@ func (service *Service) Overview(ctx context.Context, kind observabilityvo.Archi
 	} else if store, ok := service.objectStore.(interface{ Ready() bool }); ok {
 		ready = store.Ready()
 	}
-	return Overview{Kind: kind, RetentionDays: kind.RetentionDays(), Range: archiveRange, CandidateCount: count, StorageReady: ready}, nil
+	overview := Overview{Kind: kind, RetentionDays: kind.RetentionDays(), Range: archiveRange, CandidateCount: count, StorageReady: ready, RetainedCount: retained}
+	if kind == observabilityvo.ArchiveKindTrace {
+		if lookup, ok := service.store.(interface {
+			RetainedIDsExcept(context.Context, string) ([]string, error)
+		}); ok {
+			recheck, err := lookup.RetainedIDsExcept(ctx, service.traceArchivePolicyVersion())
+			if err != nil {
+				return Overview{}, err
+			}
+			if len(recheck) != 0 {
+				excluded := append(slices.Clone(ExcludedCandidates(countCtx)), recheck...)
+				ordinary, err := service.count(WithExcludedCandidates(ctx, excluded), kind, archiveRange)
+				if err != nil {
+					return Overview{}, err
+				}
+				overview.ReevaluateCount = max(0, min(len(recheck), count-ordinary))
+			}
+		}
+	}
+	if runs, ok := service.runStore(); ok {
+		run, found, err := runs.LatestRun(ctx, kind)
+		if err != nil {
+			return Overview{}, err
+		}
+		if found {
+			view, err := service.view(ctx, runs, run)
+			if err != nil {
+				return Overview{}, err
+			}
+			overview.CurrentRun = &view
+		}
+	}
+	return overview, nil
 }
 
 func (service *Service) RetryCleanup(ctx context.Context, jobID string) (job Job, err error) {
@@ -438,17 +531,11 @@ func (service *Service) RetryCleanup(ctx context.Context, jobID string) (job Job
 		if !ok || current.Status != observabilityvo.ArchiveStatusCleanupIncomplete {
 			return fmt.Errorf("archive cleanup cannot be retried")
 		}
-		reader, _ := service.objectStore.(ReadStore)
-		if err := verifyCleanupArchive(ctx, reader, current); err != nil {
-			verificationErr := fmt.Errorf("archive cleanup verification failed: %w", err)
-			// Read errors can contain signed object URLs; expose only a safe hint.
-			current.ErrorMessage = cleanupVerificationHint(err)
-			current.UpdatedAt = service.now().UTC()
-			job = current
-			return errors.Join(verificationErr, service.store.Update(current))
-		}
 		var e error
-		job, e = service.cleanBatch(ctx, current)
+		job, e = service.reverifyAndClean(ctx, current)
+		if errors.Is(e, ErrCleanupVerificationFailed) {
+			return e
+		}
 		if e != nil || job.Status != observabilityvo.ArchiveStatusCompleted || job.BatchProgress == nil || job.BatchProgress.RunComplete {
 			return e
 		}
@@ -489,22 +576,7 @@ func (service *Service) OpenDownload(ctx context.Context, jobID string) (Downloa
 	if !ok {
 		return Download{}, fmt.Errorf("archive download is unavailable")
 	}
-	manifest, err := store.Read(ctx, job.ManifestRef)
-	if err != nil {
-		return Download{}, fmt.Errorf("read archive manifest: %w", err)
-	}
-	defer func() { _ = manifest.Close() }()
-	var record struct {
-		DataKey string `json:"data_key"`
-	}
-	if err := json.NewDecoder(manifest).Decode(&record); err != nil || record.DataKey == "" {
-		return Download{}, fmt.Errorf("archive manifest is invalid")
-	}
-	content, err := store.Read(ctx, record.DataKey)
-	if err != nil {
-		return Download{}, fmt.Errorf("read archive data: %w", err)
-	}
-	return Download{Content: content, Kind: job.Kind}, nil
+	return openArchiveDownload(ctx, store, job)
 }
 
 // List returns the newest jobs for one archive kind.  The archive kinds stay
@@ -514,6 +586,21 @@ func (service *Service) List(kind observabilityvo.ArchiveKind, limit int) []Job 
 		return nil
 	}
 	return service.store.List(kind, limit)
+}
+
+// ListJobs preserves read failures and includes unfinished cleanup even when
+// newer history has pushed it beyond the recent-job limit. Custom stores keep
+// the original Store contract; production stores implement the contextual read.
+func (service *Service) ListJobs(ctx context.Context, kind observabilityvo.ArchiveKind, limit int) ([]Job, error) {
+	if !kind.Valid() || limit <= 0 {
+		return nil, fmt.Errorf("invalid archive history request")
+	}
+	if reader, ok := service.store.(interface {
+		ListJobs(context.Context, observabilityvo.ArchiveKind, int) ([]Job, error)
+	}); ok {
+		return reader.ListJobs(ctx, kind, limit)
+	}
+	return service.store.List(kind, limit), nil
 }
 
 func newJob(kind observabilityvo.ArchiveKind, archiveRange observabilityvo.ArchiveRange, candidates []Candidate, now time.Time) Job {
@@ -526,13 +613,16 @@ func newJob(kind observabilityvo.ArchiveKind, archiveRange observabilityvo.Archi
 }
 
 type memoryStore struct {
-	active map[observabilityvo.ArchiveKind]bool
-	mu     sync.Mutex
-	jobs   map[string]Job
+	active          map[observabilityvo.ArchiveKind]bool
+	mu              sync.Mutex
+	jobs            map[string]Job
+	runs            map[string]Run
+	retained        map[string]RetainedInteraction
+	retainedHistory map[string]map[string]RetainedInteraction
 }
 
 func NewMemoryStore() Store {
-	return &memoryStore{jobs: map[string]Job{}, active: map[observabilityvo.ArchiveKind]bool{}}
+	return &memoryStore{jobs: map[string]Job{}, active: map[observabilityvo.ArchiveKind]bool{}, runs: map[string]Run{}, retained: map[string]RetainedInteraction{}, retainedHistory: make(map[string]map[string]RetainedInteraction)}
 }
 func (store *memoryStore) Create(job Job) error {
 	store.mu.Lock()
@@ -599,6 +689,32 @@ func (store *memoryStore) List(kind observabilityvo.ArchiveKind, limit int) []Jo
 		jobs = jobs[:limit]
 	}
 	return jobs
+}
+
+func (store *memoryStore) ListJobs(ctx context.Context, kind observabilityvo.ArchiveKind, limit int) ([]Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Read and select under the same mutex so pending jobs cannot disappear
+	// between a recent-history read and a separate recovery read.
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	jobs := make([]Job, 0)
+	for _, job := range store.jobs {
+		if job.Kind == kind {
+			jobs = append(jobs, storedJob(job))
+		}
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		return jobs[i].CreatedAt.After(jobs[j].CreatedAt) || jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) && jobs[i].ID > jobs[j].ID
+	})
+	result := make([]Job, 0)
+	for i, job := range jobs {
+		if i < limit || job.Status == observabilityvo.ArchiveStatusCleanupIncomplete {
+			result = append(result, job)
+		}
+	}
+	return result, nil
 }
 
 func (store *memoryStore) WithKindLock(ctx context.Context, kind observabilityvo.ArchiveKind, fn func() error) error {

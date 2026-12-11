@@ -1,9 +1,4 @@
-{{- if or (lt (int .Values.service.sandboxPort) 1) (gt (int .Values.service.sandboxPort) 65535) }}
-{{- fail "service.sandboxPort must be between 1 and 65535" }}
-{{- end }}
-{{- if eq (int .Values.service.port) (int .Values.service.sandboxPort) }}
-{{- fail "service.sandboxPort must differ from service.port so sandbox traffic cannot reach /in routes" }}
-{{- end }}
+{{- include "agent-retrieval.validateExtraPorts" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,17 +11,26 @@ data:
       language: {{ .Values.service.language }}
       host: "0.0.0.0"
       port: {{ .Values.service.port }}
-      sandbox_port: {{ .Values.service.sandboxPort }}
       logger_level: {{ .Values.service.loggerLevel }}
       name: {{ .Values.service.name | quote }}
       pod_id : {{ .Values.service.podID | quote }}
       machine_id: {{ .Values.service.machineID | quote }}
       debug: {{ .Values.service.debug }}
+    {{- with .Values.service.extraPorts }}
+    extra_listeners:
+      {{- range . }}
+      {{ .name }}:
+        port: {{ int .port }}
+      {{- end }}
+    {{- end }}
     concept_search_config:
       concept_recall_size: {{ .Values.service.concept_search_config.concept_recall_size }}
       knn_k: {{ .Values.service.concept_search_config.knn_k }}
       schema_read_timeout_ms: {{ .Values.service.concept_search_config.schema_read_timeout_ms | default 5000 }}
       enum_expand_limit: {{ .Values.service.concept_search_config.enum_expand_limit | default 50 }}
+      wide_object_type_properties: {{ .Values.service.concept_search_config.wide_object_type_properties | default 20 }}
+      relevant_properties_per_object_type: {{ .Values.service.concept_search_config.relevant_properties_per_object_type | default 12 }}
+      wide_object_type_properties_without_vectors: {{ .Values.service.concept_search_config.wide_object_type_properties_without_vectors | default 100 }}
     instance_search_config:
       min_reranker_score: {{ .Values.service.instance_search_config.min_reranker_score }}
       min_object_type_score_ratio: {{ .Values.service.instance_search_config.min_object_type_score_ratio }}

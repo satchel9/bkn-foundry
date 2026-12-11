@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -27,7 +28,7 @@ import (
 // under /admin (admin-only). It manages the "grant a specific object to a
 // specific user or role" matrix that sits ON TOP of role-based RBAC: each grant
 // binds one accessor to concrete ops on one concrete resource instance
-// (catalog/tool_box/knowledge_network/…).
+// (catalog/knowledge_network/…).
 //
 // This is the gateway-exposed, audited management surface for object grants.
 // The internal /api/safe/v1/authz/policies endpoints stay for service-to-service
@@ -43,7 +44,7 @@ import (
 //
 // Rejecting only the literal "*" is not enough: the casbin matcher is keyMatch,
 // which treats a "*" ANYWHERE in the object as a wildcard. An id of "tb-*" is
-// stored verbatim by SetObjectPermissions and then matches every tool_box whose
+// stored verbatim by SetObjectPermissions and then matches every catalog whose
 // id starts with "tb-", including ones created later — a grant the console can
 // neither show nor revoke, because every screen there works from a concrete id.
 //
@@ -114,8 +115,8 @@ const (
 	// The three types that carry data no longer have one: sharing a knowledge
 	// network, a data connection or a table is its creator's call, so the grant
 	// sits on the object rather than the type (#513, #977, #1150). A role may
-	// still hold it type-wide — for example on connector_type or the
-	// execution-factory types (tool_box, function, mcp, skill) — and a custom
+	// still hold it type-wide — for example on connector_type or a type an
+	// edition build contributes — and a custom
 	// role may be given one anywhere; this branch is what makes such a grant
 	// decide something.
 	authorityTypeAuthorize grantAuthority = "type-authorize"
@@ -236,7 +237,7 @@ func grantAuthorizationRoot(ctx context.Context, db *gorm.DB, registry *authz.Re
 
 // resourceViewOperation resolves the view vocabulary from the registered
 // operation catalog. The authorization engine does not normalize these names:
-// BKN/Vega use view_detail, execution-factory uses view, and models use display.
+// BKN/Vega use view_detail, workshop and edition-contributed types use view, and models use display.
 func resourceViewOperation(ctx context.Context, registry *authz.Registry, resourceType string) (string, error) {
 	ops, err := registry.Operations(ctx, resourceType)
 	if err != nil {
@@ -301,6 +302,7 @@ func restrictDelegatedOps(c *gin.Context, e *authz.Enforcer, ref resourceRef, op
 }
 
 func registerObjectGrants(g *gin.RouterGroup, e *authz.Enforcer, db *gorm.DB, dir *directory.Service, catalog AuthorizationResourceCatalog, reviewerSync reviewerInboxSyncer) {
+	registerPermissionProjection(g, e, db)
 	// GET /policies?resource_type=&resource_id= — the p-lines written directly
 	// against this exact object key, grouped by subject. -> { entries:[
 	// { accessor_id, resource{type,id}, operations:[...] } ] }
@@ -1100,10 +1102,6 @@ func setObjectGrantHandler(e *authz.Enforcer, db *gorm.DB, dir *directory.Servic
 		if !ok {
 			return
 		}
-		if effect == authz.EffectDeny && authority != authorityAdminAuthz {
-			replyPublicError(c, http.StatusForbidden)
-			return
-		}
 		accessorType := req.AccessorType
 		if accessorType == "" {
 			accessorType = "user"
@@ -1186,6 +1184,11 @@ func setObjectGrantHandler(e *authz.Enforcer, db *gorm.DB, dir *directory.Servic
 			serverError(c, err)
 			return
 		}
+		if effect == authz.EffectDeny && authority != authorityAdminAuthz &&
+			req.Resource.Type != "knowledge_network" && !bknChild {
+			replyPublicError(c, http.StatusForbidden)
+			return
+		}
 		for _, op := range *req.Operations {
 			if !valid[op] {
 				replyPublicError(c, http.StatusBadRequest)
@@ -1209,6 +1212,29 @@ func setObjectGrantHandler(e *authz.Enforcer, db *gorm.DB, dir *directory.Servic
 		}
 		if authority != authorityAdminAuthz && !restrictDelegatedOps(c, e, req.Resource, ops) {
 			return
+		}
+		if effect == authz.EffectDeny && authority != authorityAdminAuthz {
+			viewOp, err := resourceViewOperation(c.Request.Context(), e.Registry(), req.Resource.Type)
+			if err != nil {
+				serverError(c, err)
+				return
+			}
+			if slices.Contains(ops, viewOp) {
+				operatorID := c.GetString(ctxAccessorID)
+				appliesToOperator := req.AccessorID == operatorID
+				if accessorType == "role" && !appliesToOperator {
+					roles, err := e.ImplicitRolesForAccessor(operatorID)
+					if err != nil {
+						serverError(c, err)
+						return
+					}
+					appliesToOperator = slices.Contains(roles, req.AccessorID)
+				}
+				if appliesToOperator {
+					replyPublicErrorDetails(c, http.StatusForbidden, gin.H{"reason": "delegated_self_view_deny"})
+					return
+				}
+			}
 		}
 		if required := addedOps(*req.Operations, ops); len(required) > 0 {
 			outcome["required_operations"] = required
@@ -1541,21 +1567,30 @@ func authorizeObjectGrantRevoke(c *gin.Context, e *authz.Enforcer, db *gorm.DB, 
 		return "", false
 	}
 	// Revoking on an object is the mirror of granting on it: whoever can open
-	// their own object up can close it again. No op restriction applies — taking
-	// access away can only narrow, never widen.
+	// their own object up can manage the policy records they created.
 	authority, ok := resolveGrantAuthority(c, e, db, "revoke", ref)
 	if !ok {
 		return "", false
 	}
-	// A delegated owner may revoke only an ordinary allow produced by that same
-	// delegated writer. Stable source identity prevents cross-grantor removal.
+	// Stable source identity prevents delegated writers from removing another writer's policy.
 	if authority != authorityAdminAuthz {
-		ownerManagedGrant := record.CreatedBy == c.GetString(ctxAccessorID) &&
-			record.Effect == authz.EffectAllow && record.Operation != opAuthorize &&
-			((record.PolicySource == authz.PolicySourceProfessionalRule && record.AuthoritySource == authz.AuthoritySourceOwnerDelegate) ||
-				(record.AuthoritySource == authz.AuthoritySourcePermissionRequest &&
-					(record.PolicySource == authz.PolicySourceProfessionalRule || record.PolicySource == authz.PolicySourceCommunityBundle)))
-		if !ownerManagedGrant {
+		ownerProfessionalRule := record.PolicySource == authz.PolicySourceProfessionalRule &&
+			record.AuthoritySource == authz.AuthoritySourceOwnerDelegate
+		approvedAllow := record.Effect == authz.EffectAllow &&
+			record.AuthoritySource == authz.AuthoritySourcePermissionRequest &&
+			(record.PolicySource == authz.PolicySourceProfessionalRule || record.PolicySource == authz.PolicySourceCommunityBundle)
+		allowedEffect := record.Effect == authz.EffectAllow
+		if record.Effect == authz.EffectDeny && ownerProfessionalRule {
+			bknChild, err := isBKNChildResourceType(c.Request.Context(), e.Registry(), ref.Type)
+			if err != nil {
+				serverError(c, err)
+				return "", false
+			}
+			allowedEffect = ref.Type == "knowledge_network" || bknChild
+		}
+		manageableSource := ownerProfessionalRule || approvedAllow
+		if record.CreatedBy != c.GetString(ctxAccessorID) || record.Operation == opAuthorize ||
+			!allowedEffect || !manageableSource {
 			replyPublicError(c, http.StatusForbidden)
 			return "", false
 		}

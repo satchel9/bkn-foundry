@@ -34,8 +34,9 @@ service:
 # Only the hydra provider pages (login/consent/device) and the self-service
 # change-password endpoint are browser/CLI-facing and go through the ingress.
 # The internal APIs (/api/safe/v1/authz, /api/safe/v1/directory,
-# /api/safe/v1/internal/license, /api/safe/in/v1/managed-proxy-accounts and
-# /api/safe/in/v1/proxy-grant-sources) stay
+# /api/safe/v1/internal/license, /api/safe/in/v1/managed-proxy-accounts,
+# /api/safe/in/v1/proxy-grant-sources, /api/safe/in/v1/build-grants,
+# /api/safe/in/v1/execution-grants and the /introspect endpoints) stay
 # ClusterIP, called service-to-service — do
 # NOT expose those at the gateway. The licence group is tokenless by design (its
 # boundary is the network, see networkPolicy below), so putting it behind the
@@ -55,6 +56,8 @@ ingress:
     # in bkn-safe's sso_providers table).
     - /sso/login
     - /sso/callback
+    # Signed OIDC logout notifications; no browser session is required.
+    - /sso/backchannel-logout
     - /consent
     - /device
     # Device-approval success page (hydra URLS_DEVICE_SUCCESS target).
@@ -167,16 +170,13 @@ config:
     bknAgent:
       baseURL: "http://bkn-agent:30800"
       timeout: "3s"
-    executionFactory:
-      baseURL: "http://agent-operator-integration:9000"
-      timeout: "3s"
     vegaBackend:
       baseURL: "http://vega-backend-svc:13014"
       timeout: "3s"
     ontologyQuery:
       # Used by Enterprise row-filter policy validation. Keep this internal:
       # callers never supply schema or backend capability metadata themselves.
-      baseURL: "http://ontology-query-svc:13018"
+      baseURL: "http://bkn-backend-svc:13014"
       timeout: "3s"
   hydra:
     adminURL: "http://bkn-safe-hydra-admin:4445"

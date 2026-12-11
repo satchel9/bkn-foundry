@@ -630,20 +630,26 @@ func TestIntegerArithmeticOverflows(t *testing.T) {
 // refuses, recording who read what.
 type accountDataAPI struct {
 	interfaces.VegaBackendAccess
-	mu          sync.Mutex
-	sqlRequest  *interfaces.RawQueryRequest
-	sqlResponse *interfaces.RawQueryResponse
-	api         *fakeDataAPI
-	refused     map[string]bool
-	readers     []string
+	mu           sync.Mutex
+	sqlRequest   *interfaces.RawQueryRequest
+	sqlResponse  *interfaces.RawQueryResponse
+	api          *fakeDataAPI
+	refused      map[string]bool
+	readers      []string
+	readContexts []context.Context
 	// resources is where each resource lives, as vega-backend reports it.
 	resources map[string]*interfaces.VegaResource
 }
 
-func (v *accountDataAPI) QueryResourceDataAs(ctx context.Context, account interfaces.AccountInfo, resourceID string,
-	params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+func (v *accountDataAPI) QueryResourceData(ctx context.Context, resourceID string,
+	params *interfaces.ResourceDataQueryParams, isProxyReq bool) (*interfaces.DatasetQueryResponse, error) {
+	account, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+	if isProxyReq {
+		account, _ = interfaces.ProxyAccountFromContext(ctx)
+	}
 	v.mu.Lock()
 	v.readers = append(v.readers, account.ID)
+	v.readContexts = append(v.readContexts, ctx)
 	v.mu.Unlock()
 	if v.refused[account.ID] {
 		return nil, interfaces.NewDependencyError("vega", "resource_data", interfaces.DependencyForbidden, http.StatusForbidden)
@@ -652,7 +658,7 @@ func (v *accountDataAPI) QueryResourceDataAs(ctx context.Context, account interf
 }
 
 // GetResourcesByIDs answers the resources it was given; others stay unknown.
-func (v *accountDataAPI) GetResourcesByIDs(_ context.Context, ids []string) ([]*interfaces.VegaResource, error) {
+func (v *accountDataAPI) GetResourcesByIDs(_ context.Context, ids []string, _ bool) ([]*interfaces.VegaResource, error) {
 	var found []*interfaces.VegaResource
 	for _, id := range ids {
 		if resource, ok := v.resources[id]; ok {
@@ -663,7 +669,7 @@ func (v *accountDataAPI) GetResourcesByIDs(_ context.Context, ids []string) ([]*
 }
 
 // RawQuery serves the SQL fallback.
-func (v *accountDataAPI) RawQuery(_ context.Context, req *interfaces.RawQueryRequest) (*interfaces.RawQueryResponse, error) {
+func (v *accountDataAPI) RawQuery(_ context.Context, req *interfaces.RawQueryRequest, _ bool) (*interfaces.RawQueryResponse, error) {
 	v.sqlRequest = req
 	if v.sqlResponse != nil {
 		return v.sqlResponse, nil
@@ -734,6 +740,13 @@ func TestBindJoinRetriesRefusedCallerUnderProxyAccount(t *testing.T) {
 	if vega.readers[0] != caller.ID || vega.readers[len(vega.readers)-1] != "proxy-1" {
 		t.Fatalf("readers = %v, want the caller refused and then the proxy", vega.readers)
 	}
+	for i, ctx := range vega.readContexts {
+		proxy, delegated := interfaces.ProxyAccountFromContext(ctx)
+		if ctx.Value(interfaces.ACCOUNT_INFO_KEY) != caller || delegated != (vega.readers[i] != caller.ID) ||
+			(delegated && proxy != (interfaces.AccountInfo{ID: readyProxy().ProxyAccountID, Type: readyProxy().ProxyAccountType})) {
+			t.Fatalf("unexpected identity context for reader %s", vega.readers[i])
+		}
+	}
 	if spans.attrs["cypher.execution_path"] != "proxy" {
 		t.Fatalf("span attrs = %v", spans.attrs)
 	}
@@ -790,8 +803,8 @@ type slowDataAPI struct {
 	accountDataAPI
 }
 
-func (v *slowDataAPI) QueryResourceDataAs(ctx context.Context, _ interfaces.AccountInfo, _ string,
-	_ *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+func (v *slowDataAPI) QueryResourceData(ctx context.Context, _ string,
+	_ *interfaces.ResourceDataQueryParams, _ bool) (*interfaces.DatasetQueryResponse, error) {
 	<-ctx.Done()
 	// A read cut off partway reports a transport failure, not the deadline.
 	return nil, interfaces.NewDependencyError("vega", "resource_data", interfaces.DependencyTransportKind(ctx.Err()), 0)
@@ -945,6 +958,9 @@ func TestLikePushdownKeepsCypherTextSeparateFromStoredPatterns(t *testing.T) {
 		{"literal backslash", PlanStringMatch{Column: "name", Operator: Contains, Value: `a\b`}, "like", `%a\\b%`},
 		{"quotes and index metacharacters", PlanStringMatch{Column: "name", Operator: Contains, Value: `it's *?[ok]`}, "like", `%it's *?[ok]%`},
 		{"empty contains", PlanStringMatch{Column: "name", Operator: Contains, Value: ""}, "like", "%%"},
+		{"empty starts with", PlanStringMatch{Column: "name", Operator: StartsWith, Value: ""}, "like", "%"},
+		{"negated empty starts with", PlanNegation{Operand: PlanStringMatch{Column: "name", Operator: StartsWith, Value: ""}}, "not_like", "%"},
+		{"negated empty contains", PlanNegation{Operand: PlanStringMatch{Column: "name", Operator: Contains, Value: ""}}, "not_like", "%%"},
 		{"negated contains", PlanNegation{Operand: PlanStringMatch{Column: "name", Operator: Contains, Value: "苹果"}}, "not_like", "%苹果%"},
 		{"stored exact pattern", PlanStringMatch{Column: "name", Operator: LikePattern, Value: "苹果"}, "like", "苹果"},
 		{"stored containment pattern", PlanStringMatch{Column: "name", Operator: LikePattern, Value: "%苹果%"}, "like", "%苹果%"},
@@ -957,6 +973,36 @@ func TestLikePushdownKeepsCypherTextSeparateFromStoredPatterns(t *testing.T) {
 			}
 		})
 	}
+	t.Run("empty string predicates preserve local and pushed null semantics", func(t *testing.T) {
+		for _, operator := range []StringMatchOperator{Contains, StartsWith, EndsWith} {
+			for _, negated := range []bool{false, true} {
+				var predicate PlanPredicate = PlanStringMatch{Column: "name", Operator: operator, Value: ""}
+				if negated {
+					predicate = PlanNegation{Operand: predicate}
+				}
+				pushed, ok := pushFilter(predicate)
+				if ok != (operator != EndsWith) {
+					t.Fatalf("%s changed its existing pushdown capability", operator)
+				}
+				for _, row := range []map[string]any{{"name": ""}, {"name": "foo"}, {"name": nil}, {}} {
+					got, err := evaluatePredicate(predicate, scope{row: binding{row}})
+					want := truthUnknown
+					if value, exists := row["name"]; exists && value != nil {
+						want = truthOf(!negated)
+					}
+					if err != nil || got != want {
+						t.Fatalf("%s row=%v negated=%v: got=%v, error=%v, want=%v", operator, row, negated, got, err, want)
+					}
+					if ok {
+						holds, err := fakeFilter(pushed.condition, row)
+						if err != nil || holds != (want == truthTrue) {
+							t.Fatalf("%s pushed row=%v negated=%v: got=%v, error=%v", operator, row, negated, holds, err)
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 func TestStoredLikePatternLocalEvaluationAndNullNegation(t *testing.T) {

@@ -81,15 +81,8 @@ When adding a version, all of the following are required:
 | --- | --- | --- |
 | `bkn-backend` | `openbkn` | `adp/bkn/bkn-backend` |
 | `bkn-backend-trace-outbox` | `openbkn` | `adp/bkn/bkn-backend` |
-| `ontology-query-trace-outbox` | `openbkn` | `adp/bkn/ontology-query` |
-| `bkn-project` | `openbkn` | `adp/bkn/bkn-project` |
+| `ontology-query-trace-outbox` | `openbkn` | `adp/bkn/bkn-backend` (legacy table) |
 | `vega-backend` | `openbkn` | `vega/vega-backend` |
-| `agent-operator-integration` | `openbkn` | `adp/execution-factory/operator-integration` |
 | `mf-model-manager` | `openbkn` | `infra/mf-model-manager` |
 | `bkn-agent` | `openbkn` | `infra/bkn-agent` |
 | `oss-gateway-backend` | `openbkn` | `infra/oss-gateway-backend` |
-| `sandbox` | `openbkn` | `infra/sandbox` |
-
-`sandbox_control_plane` uses an independent Python migrator (a single `.py` file
-rather than the `<database-type>/<version>/init.sql` layout) and is not managed
-by data-migrator.

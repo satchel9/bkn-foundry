@@ -326,7 +326,7 @@ func TestMariaDBConnectorExecuteQuery(t *testing.T) {
 	}{
 		{name: "select references removed column", context: "failed to execute SQL builder query"},
 		{name: "row iteration returns unknown column", context: "failed to iterate result rows", rowError: true},
-		{name: "count query returns unknown column", context: "failed to scan total", needTotal: true},
+		{name: "count failure leaves total absent after rows were read", needTotal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -346,6 +346,14 @@ func TestMariaDBConnectorExecuteQuery(t *testing.T) {
 			}
 
 			result, err := connector.ExecuteQuery(context.Background(), resource, params)
+
+			if tc.needTotal {
+				require.NoError(t, err)
+				require.Equal(t, []map[string]any{{"missing": "value"}}, result.Entries)
+				assert.Nil(t, result.TotalCount)
+				require.NoError(t, mock.ExpectationsWereMet())
+				return
+			}
 
 			assert.Nil(t, result)
 			var invalid *interfaces.SourceQueryInvalidParameterError
@@ -377,18 +385,22 @@ func TestMariaDBConnectorExecuteQuery(t *testing.T) {
 				{Name: "payload", Type: payloadType}, {Name: "name", Type: interfaces.DataType_String},
 			}}
 			params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 10}}
+			payloadNativeType := "VARCHAR"
 			var payload any = "data"
 			if preserveBinary {
 				mode := interfaces.BinaryModeContent
 				params.BinaryMode = &mode
 				payload = []byte("data")
+				payloadNativeType = "BLOB"
 			}
-			mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"payload", "name"}).AddRow([]byte("data"), []byte("text")).AddRow(nil, nil))
+			mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+				sqlmock.NewColumn("payload").OfType(payloadNativeType, []byte{}), sqlmock.NewColumn("name").OfType("VARCHAR", ""),
+			).AddRow([]byte("data"), []byte("text")).AddRow(nil, nil))
 			result, err := connector.ExecuteQuery(context.Background(), resource, params)
 			require.NoError(t, err)
-			assert.Equal(t, []string{"payload", "name"}, result.Columns)
+			assert.Equal(t, []interfaces.ColumnInfo{{Name: "payload", Type: payloadType, NativeType: payloadNativeType}, {Name: "name", Type: interfaces.DataType_String, NativeType: "VARCHAR"}}, result.Columns)
 			assert.Equal(t, []map[string]any{{"payload": payload, "name": "text"}, {"payload": nil, "name": nil}}, result.Entries)
-			assert.Zero(t, result.TotalCount)
+			assert.Nil(t, result.TotalCount)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
@@ -420,7 +432,7 @@ func TestMariaDBConnectorExecuteQuery(t *testing.T) {
 			mock.ExpectQuery("SELECT COUNT(*) FROM (" + statement + ") AS `_resource_total`").WithArgs(2).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(8))
 			result, err := connector.ExecuteQuery(context.Background(), resource, params)
 			require.NoError(t, err)
-			assert.EqualValues(t, 8, result.TotalCount)
+			assert.Equal(t, new(int64(8)), result.TotalCount)
 			if emptyPage {
 				assert.Empty(t, result.Entries)
 			} else {
@@ -739,11 +751,12 @@ func TestMariaDBConvertValue(t *testing.T) {
 	})
 }
 
-func TestMariadbQueryError(t *testing.T) {
+func TestMariaDBConnectorClassifyQueryError(t *testing.T) {
+	connector := &MariaDBConnector{}
 	for _, code := range []uint16{1052, 1054, 1055, 1056, 1060, 1064, 1111, 1140, 1210, 1221, 1222, 1241, 1271, 1473, 1582, 1583, 1584, 3028, 3029, 3065} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			cause := &mysql.MySQLError{Number: code, Message: "private source SQL and values"}
-			err := mariadbQueryError(fmt.Errorf("query failed: %w", cause))
+			err := connector.ClassifyQueryError(fmt.Errorf("query failed: %w", cause))
 			var failure *interfaces.SourceQueryInvalidParameterError
 			require.ErrorAs(t, err, &failure)
 			assert.ErrorIs(t, err, cause)
@@ -759,7 +772,7 @@ func TestMariadbQueryError(t *testing.T) {
 		})
 	}
 	for _, cause := range []error{context.Canceled, driver.ErrBadConn, &mysql.MySQLError{Number: 1040, Message: "connection limit"}, &mysql.MySQLError{Number: 1146, Message: "missing physical table"}, &mysql.MySQLError{Number: 1205, Message: "lock timeout"}} {
-		err := mariadbQueryError(cause)
+		err := connector.ClassifyQueryError(cause)
 		assert.ErrorIs(t, err, cause)
 		_, ok := interfaces.RequestSideQueryError(err)
 		assert.False(t, ok)
@@ -782,7 +795,7 @@ func TestMariaDBConnectorExecuteSQLResourceQuery(t *testing.T) {
 	mock.ExpectQuery("SELECT COUNT(*) FROM (SELECT `id` AS `id`, `name` AS `name` FROM `orders` WHERE (`id` > ?)) AS `_resource_total`").WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(8))
 	result, err := connector.ExecuteQuery(context.Background(), resource, params)
 	require.NoError(t, err)
-	assert.Equal(t, int64(8), result.TotalCount)
+	assert.Equal(t, new(int64(8)), result.TotalCount)
 	assert.Equal(t, []map[string]any{{"id": int64(5), "name": "five"}}, result.Entries)
 }
 
@@ -1199,7 +1212,7 @@ func TestMariaDBConnectorExecuteSQLBuilder(t *testing.T) {
 				).AddRow([]byte{0xff, 0x00}, []byte("text")).AddRow([]byte{}, []byte{}).AddRow(nil, nil))
 				result, err := connector.ExecuteSQLBuilder(context.Background(), sb.Select(&sb.Column{Name: "payload"}, &sb.Column{Name: "label"}).From(&sb.Table{SourceIdentifier: "orders"}))
 				require.NoError(t, err)
-				assert.Equal(t, []interfaces.ColumnInfo{{Name: "payload", Type: interfaces.DataType_Binary}, {Name: "label", Type: interfaces.DataType_Text}}, result.Columns)
+				assert.Equal(t, []interfaces.ColumnInfo{{Name: "payload", Type: interfaces.DataType_Binary, NativeType: native}, {Name: "label", Type: interfaces.DataType_Text, NativeType: "TEXT"}}, result.Columns)
 				assert.Equal(t, []map[string]any{{"payload": []byte{0xff, 0x00}, "label": "text"}, {"payload": []byte{}, "label": ""}, {"payload": nil, "label": nil}}, result.Entries)
 				wire, err := json.Marshal(result.Entries)
 				require.NoError(t, err)
@@ -1218,7 +1231,7 @@ func TestMariaDBConnectorExecuteSQLBuilder(t *testing.T) {
 			).AddRow([]byte{0xff, 0x00}, int64(127)).AddRow([]byte{0}, int64(0)).AddRow(nil, nil))
 			result, err := connector.ExecuteSQLBuilder(context.Background(), sb.Select(&sb.Column{Name: "bits"}, &sb.Column{Name: "flag"}).From(&sb.Table{SourceIdentifier: "orders"}))
 			require.NoError(t, err)
-			assert.Equal(t, []interfaces.ColumnInfo{{Name: "bits", Type: interfaces.DataType_Binary}, {Name: "flag", Type: interfaces.DataType_Integer}}, result.Columns)
+			assert.Equal(t, []interfaces.ColumnInfo{{Name: "bits", Type: interfaces.DataType_Binary, NativeType: "BIT"}, {Name: "flag", Type: interfaces.DataType_Integer, NativeType: "TINYINT"}}, result.Columns)
 			assert.Equal(t, []map[string]any{{"bits": []byte{0xff, 0x00}, "flag": int64(127)}, {"bits": []byte{0}, "flag": int64(0)}, {"bits": nil, "flag": nil}}, result.Entries)
 			wire, err := json.Marshal(result.Entries)
 			require.NoError(t, err)
@@ -1251,7 +1264,7 @@ func TestMariaDBConnectorExecuteSQLBuilder(t *testing.T) {
 			).AddRow([]byte("text"), nil))
 			result, err := connector.ExecuteSQLBuilder(context.Background(), sb.Select(&sb.Column{Name: "value"}, &sb.Column{Name: "optional"}).From(&sb.Table{SourceIdentifier: "orders"}))
 			require.NoError(t, err)
-			assert.Equal(t, []interfaces.ColumnInfo{{Name: "value", Type: interfaces.DataType_String}, {Name: "optional", Type: interfaces.DataType_Integer}}, result.Columns)
+			assert.Equal(t, []interfaces.ColumnInfo{{Name: "value", Type: interfaces.DataType_String, NativeType: "VARCHAR"}, {Name: "optional", Type: interfaces.DataType_Integer, NativeType: "INT"}}, result.Columns)
 			assert.Equal(t, []map[string]any{{"value": "text", "optional": nil}}, result.Entries)
 			require.NotNil(t, result.TotalCount)
 			assert.EqualValues(t, 1, *result.TotalCount)
@@ -1316,7 +1329,7 @@ func TestMariaDBConnectorExecuteSQLBuilder(t *testing.T) {
 			).AddRow(int64(11), []byte("alice")).AddRow(int64(12), nil)).RowsWillBeClosed()
 			result, err := connector.ExecuteSQLBuilder(context.Background(), query)
 			require.NoError(t, err)
-			assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer}, {Name: "name", Type: interfaces.DataType_String}}, result.Columns)
+			assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer, NativeType: "BIGINT"}, {Name: "name", Type: interfaces.DataType_String, NativeType: "VARCHAR"}}, result.Columns)
 			assert.Equal(t, []map[string]any{{"id": int64(11), "name": "alice"}, {"id": int64(12), "name": nil}}, result.Entries)
 			require.NotNil(t, result.TotalCount)
 			assert.EqualValues(t, 2, *result.TotalCount)
@@ -1352,7 +1365,7 @@ func TestMariaDBConnectorExecuteSQLBuilder(t *testing.T) {
 		query := sb.Select(&sb.Column{Name: "id"}).From(&sb.Table{SourceIdentifier: "`orders`"})
 		result, err := connector.ExecuteSQLBuilder(context.Background(), query)
 		require.NoError(t, err)
-		assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer}}, result.Columns)
+		assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer, NativeType: "BIGINT"}}, result.Columns)
 		assert.NotNil(t, result.Entries)
 		assert.Empty(t, result.Entries)
 		require.NotNil(t, result.TotalCount)
@@ -1422,6 +1435,42 @@ func TestSQLBuilderArguments(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestMariaDBConnectorOpenTableRead(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		mock.ExpectClose()
+		assert.NoError(t, db.Close())
+	})
+	connector := &MariaDBConnector{db: db, connected: true}
+	resource := &interfaces.Resource{
+		SourceIdentifier: "events",
+		SchemaDefinition: []*interfaces.Property{
+			{Name: "data", Type: interfaces.DataType_Json},
+			{Name: "payload", Type: interfaces.DataType_Binary},
+		},
+	}
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"data", "payload"}).AddRow([]byte("null"), nil)).
+		RowsWillBeClosed()
+	mock.ExpectRollback()
+
+	session, err := connector.OpenTableRead(t.Context(), resource, &interfaces.ResourceDataQueryParams{})
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+	page, err := session.ReadPage(t.Context(), 1)
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{
+		"data": nil,
+		"payload": interfaces.ResourceValue{
+			Mode:   interfaces.ResourceValueModeUnavailable,
+			Reason: interfaces.ResourceValueReasonNotRequested,
+		},
+	}}, page.Entries)
+	require.NoError(t, session.Close())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestMariaDBConnectorOpenSQLBuilder(t *testing.T) {
 	t.Run("returns unread Rows and column metadata to caller", func(t *testing.T) {
 		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
@@ -1436,7 +1485,7 @@ func TestMariaDBConnectorOpenSQLBuilder(t *testing.T) {
 		mock.ExpectQuery("SELECT `id` FROM `orders` WHERE (`id` > ?)").WithArgs(int64(1)).WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("id").OfType("BIGINT", int64(0))).AddRow(2).RowError(0, unread)).RowsWillBeClosed()
 		rows, columns, err := connector.OpenSQLBuilder(context.Background(), sb.Select(&sb.Column{Name: "id"}).From(&sb.Table{SourceIdentifier: "`orders`"}).Where(&sb.Gt{Left: &sb.Column{Name: "id"}, Right: &sb.Param{Value: json.Number("1")}}))
 		require.NoError(t, err)
-		assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: "integer"}}, columns)
+		assert.Equal(t, []interfaces.ColumnInfo{{Name: "id", Type: "integer", NativeType: "BIGINT"}}, columns)
 		assert.False(t, rows.Next())
 		assert.ErrorIs(t, rows.Err(), unread)
 		defer func() { assert.NoError(t, rows.Close()) }()
@@ -1457,4 +1506,20 @@ func TestMariaDBConnectorOpenSQLBuilder(t *testing.T) {
 		var invalid *interfaces.ConditionBuildError
 		assert.ErrorAs(t, err, &invalid)
 	})
+}
+
+func TestClassifyQueryErrorUnknownColumnName(t *testing.T) {
+	for message, want := range map[string]string{
+		"Unknown column 't0.native_name' in 'field list'": "native_name",
+		"Unknown column 'native_name' in 'where clause'":  "native_name",
+		"private source column details":                   "",
+	} {
+		err := (&MariaDBConnector{}).ClassifyQueryError(&mysql.MySQLError{Number: 1054, Message: message})
+		var invalid *interfaces.SourceQueryInvalidParameterError
+		require.ErrorAs(t, err, &invalid)
+		assert.Equal(t, want, invalid.DriverColumn, message)
+		// The physical name is never rendered until it is mapped to a public name.
+		detail, _ := interfaces.RequestSideQueryError(err)
+		assert.Equal(t, "query references an unknown column", detail)
+	}
 }

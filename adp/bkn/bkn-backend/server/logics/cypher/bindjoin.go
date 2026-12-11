@@ -8,6 +8,7 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -133,6 +134,11 @@ func (e *bindJoinExecutor) prepare() error {
 	}
 
 	for i, table := range e.plan.Tables {
+		if table.Backing {
+			// A backing resource is no object: it has no primary key, and
+			// what it is read with is its join keys.
+			continue
+		}
 		objectType := e.schema.objectTypesByID[table.ObjectTypeID]
 		if objectType == nil {
 			return fmt.Errorf("plan table %d has unknown object type %q", i, table.ObjectTypeID)
@@ -170,6 +176,9 @@ func (e *bindJoinExecutor) prepare() error {
 		walkPredicateColumns(term, need)
 		if len(tables) == 1 && !e.plan.Tables[tables[0]].Optional {
 			if pushed, ok := pushFilter(term); ok {
+				if err := e.checkFilterable(tables[0], term); err != nil {
+					return err
+				}
 				e.filters[tables[0]] = append(e.filters[tables[0]], pushed)
 				continue
 			}
@@ -197,6 +206,9 @@ func (e *bindJoinExecutor) prepare() error {
 				// can attach, which is exactly what reading it filtered does.
 				if len(tables) == 1 && tables[0] == join.OptionalTable {
 					if pushed, ok := pushFilter(term); ok {
+						if err := e.checkFilterable(join.OptionalTable, term); err != nil {
+							return err
+						}
 						e.filters[join.OptionalTable] = append(e.filters[join.OptionalTable], pushed)
 						continue
 					}
@@ -896,6 +908,19 @@ func runBindJoin(ctx context.Context, plan *Plan, schema *Schema, read dataReade
 		// wrong result, such as the groups rather than their totals.
 		return nil, nil, fmt.Errorf("the bind-join executor does not run this query; the SQL path does")
 	}
+	if len(plan.Branches) > 0 {
+		rows, err := runBranches(ctx, plan, schema, read, limits)
+		if err != nil {
+			return nil, nil, err
+		}
+		plan = markConditionValueDates(plan, dateColumnCheck(plan, schema))
+		entries, _, err := finishRows(plan, rows, defaultLimit, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return bindJoinColumns(plan, schema, entries), entries, nil
+	}
+	plan = throughBackings(plan)
 	plan, err := resolveSemiJoins(ctx, plan, schema, read, limits)
 	if err != nil {
 		return nil, nil, err
@@ -915,6 +940,80 @@ func runBindJoin(ctx context.Context, plan *Plan, schema *Schema, read dataReade
 		return nil, nil, err
 	}
 	return bindJoinColumns(plan, schema, entries), entries, nil
+}
+
+// runBranches matches the pattern of a branched plan: each branch as a query
+// of its own, sharing one read budget, its rows read as rows of the plan's
+// tables with the branch's number on the first.
+func runBranches(ctx context.Context, plan *Plan, schema *Schema, read dataReader,
+	limits bindJoinLimits) ([]binding, error) {
+	var rows []binding
+	var spent int64
+	for index, branch := range plan.Branches {
+		matched := throughBackings(branch.Plan)
+		matched, err := resolveSemiJoins(ctx, matched, schema, read, limits)
+		if err != nil {
+			return nil, err
+		}
+		matched = markConditionValueDates(matched, dateColumnCheck(matched, schema))
+		executor, err := newBindJoinExecutor(matched, schema, read, limits)
+		if err != nil {
+			return nil, err
+		}
+		executor.rowsRead.Store(spent)
+		found, err := executor.run(ctx)
+		if err != nil {
+			return nil, err
+		}
+		spent = executor.rowsRead.Load()
+		if len(rows)+len(found) > limits.maxRows {
+			return nil, &ReadBudgetError{Limit: limits.maxRows}
+		}
+		for _, local := range found {
+			row := make(binding, len(plan.Tables))
+			for table, values := range local {
+				row[branch.Tables[table]] = values
+			}
+			first := make(map[string]any, len(row[0])+1)
+			for column, value := range row[0] {
+				first[column] = value
+			}
+			first[branchColumn] = index
+			row[0] = first
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+// throughBackings writes each join over an indirect relation as the two inner
+// joins the SQL path writes it as: the left end to a backing row on the
+// relation's source keys, and that row to the right end on its target keys.
+// The backing table is then read like any other, by the keys the bound rows
+// hold, and a link row matches only where both of its key sets do. A join
+// keeps its index, since a relationship value names it by index; the second
+// half is appended. An outer join over a backing row never comes here (the
+// planner marks it SQLOnly). The plan is copied, as the caller still holds it.
+func throughBackings(plan *Plan) *Plan {
+	if !slices.ContainsFunc(plan.Joins, func(join PlanJoin) bool { return join.Backing != nil }) {
+		return plan
+	}
+	copied := *plan
+	copied.Joins = slices.Clone(plan.Joins)
+	for index, join := range plan.Joins {
+		link := join.Backing
+		if link == nil {
+			continue
+		}
+		near := join
+		near.Right, near.Backing, near.Readings = link.Table, nil, [][]PlanJoinKey{link.LeftKeys}
+		copied.Joins[index] = near
+		copied.Joins = append(copied.Joins, PlanJoin{
+			Left: link.Table, Right: join.Right, RelationTypeID: join.RelationTypeID,
+			Direction: join.Direction, Readings: [][]PlanJoinKey{link.RightKeys},
+		})
+	}
+	return &copied
 }
 
 // readWindow is a single sorted, limited read.

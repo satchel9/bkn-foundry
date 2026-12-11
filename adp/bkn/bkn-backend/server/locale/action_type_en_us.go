@@ -11,7 +11,7 @@ var actionTypeEnUS = i18n.I18nMessages{
 	Messages: map[string]string{
 		"BknBackend.ActionType.InvalidParameter.Declarations":                                   "Invalid action type declarations. Fix aliases or lifecycle as the error details say and try again.",
 		"BknBackend.ActionType.DeclarationsWouldBeCleared":                                      "This overwrite would clear existing action type declarations. The error details list the declarations it would clear. Submit again with confirm_clear_declarations=true to clear them, or keep them in the file.",
-		"BknBackend.ActionType.StillReferenced":                                                 "The action type is still referenced by the lifecycle replaced_by of another definition of its kind. The error details list the references. Change or remove them first, then delete it.",
+		"BknBackend.ActionType.StillReferenced":                                                 "The action type is still referenced: by the lifecycle replaced_by of another action type, or as the handling action of an event class. The error details list the references. Change or remove them first, then delete it.",
 		"BknBackend.ActionType.Duplicated.IDInFile":                                             "Same Action Type ID Existed. Please check whether the parameter is correct.",
 		"BknBackend.ActionType.Duplicated.Name":                                                 "Same Action Type Name Existed. Please check whether the parameter is correct.",
 		"BknBackend.ActionType.InvalidParameter":                                                "Invalid Request Paramter. Please check whether the parameter is correct.",
@@ -27,7 +27,7 @@ var actionTypeEnUS = i18n.I18nMessages{
 		"BknBackend.ActionType.InternalError.CheckActionTypeIfExistFailed":                      "Check Action Type Exist Failed. Please try again. If the error occurs again, please submit the work order or contact technical support.",
 		"BknBackend.ActionType.InternalError.GetActionTypesByIDsFailed":                         "Get Action Type By IDS Failed. Please try again. If the error occurs again, please submit the work order or contact technical support.",
 		"BknBackend.ActionType.InternalError.InsertOpenSearchDataFailed":                        "Insert Action Type Data Into OpenSearch Failed. Please try again. If the error occurs again, please submit the work order or contact technical support.",
-		"BknBackend.ActionType.InvalidParameter.Detail.ConditionRequiresObjectType":             "An action type without an object_type_id cannot include a condition.",
+		"BknBackend.ActionType.InvalidParameter.Detail.ConditionRequiresObjectType":             "A condition on an unbound action type must declare its own object type.",
 		"BknBackend.ActionType.InvalidParameter.Detail.PropertyValueRequiresObjectType":         "An action type without an object_type_id cannot obtain parameter values from data properties.",
 		"BknBackend.ActionType.InvalidParameter.Detail.ParameterNameRequired":                   "Action type {{.actionType}} has an unnamed action-resource parameter.",
 		"BknBackend.ActionType.InvalidParameter.Detail.ConditionOperationRequired":              "An action condition requires an operation.",

@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Allow opted-in background Trace runs to archive interactions over 8 MiB in verified chunks. Re-evaluate earlier retained interactions, preserve their run history, and stream both old and new archives as JSONL. Chunked writes default to off. (#3459)
+
 - Trace identity pages use summary-only projection reads and at most one receipt refill within the existing page budget, completing high-fanout summaries when they fit while preserving genuine receipt/artifact truncation and current authorization. Representative requests follow the first visible receipt; no cache, schema change or higher scan cap is introduced (#2882).
 
 - Avoid the non-covering Trace-root index scan on unbounded global-administrator Trace identity pages, reducing receipt table lookups while preserving live totals, ordering and cursor/offset semantics. Scoped, time-filtered and root-filtered queries retain their existing index choices; no cache or schema change is introduced (#2883).
@@ -23,6 +25,8 @@ All notable changes to this project will be documented in this file.
 - Claim MariaDB projection work through ordered, bounded ID candidate pages using the v040 covering index, then lock and revalidate selected rows. Preserve ID ordering, `SKIP LOCKED`, payload budgets and lease fencing; add historical-volume, 100k/500k pending capacity and real worker/OpenSearch throughput regressions. (#2585)
 
 ### Changed
+
+- Add administrator-only archive history grouped by run, with log and Trace filters and separate pagination for each run’s batches. Show runs awaiting cleanup first, then sort by start time descending. Existing per-kind history endpoints remain available.
 
 - Add an explicit, read-only-by-default historical integrity recheck command. It streams exact-version output artifacts through bounded token/hash verification and applies the existing integrity rules; optional source-version CAS completion preserves exhausted retry history and records real gaps instead of certifying them as complete. No schema, queue, producer or page-read changes.
 

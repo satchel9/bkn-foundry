@@ -170,6 +170,11 @@ func (rts *relationTypeService) CreateRelationTypes(ctx context.Context, tx *sql
 		relationType.BKNRawContent = bknsdk.SerializeRelationType(bknRel)
 	}
 
+	if len(relationTypes) > 0 {
+		if err = rts.refuseKindRelations(ctx, relationTypes[0].KNID, relationTypes[0].Branch, relationTypes, nil); err != nil {
+			return []string{}, err
+		}
+	}
 	createRelationTypes, updateRelationTypes, err := rts.handleRelationTypeImportMode(ctx, mode, relationTypes)
 	if err != nil {
 		return []string{}, err
@@ -241,9 +246,10 @@ func (rts *relationTypeService) CreateRelationTypes(ctx context.Context, tx *sql
 	permission.TrackResourceParents(ctx, interfaces.RESOURCE_TYPE_RELATION_TYPE,
 		interfaces.RESOURCE_TYPE_KN, parentItems)
 
-	// Update.
+	// Update. Modify on these relation types was checked above, or by the trusted caller that marked
+	// the save prechecked, such as an event class saving its own system relation (#3462).
 	if len(updateRelationTypes) == 1 {
-		err = rts.updateRelationType(ctx, tx, updateRelationTypes[0], strictMode, false)
+		err = rts.updateRelationType(ctx, tx, updateRelationTypes[0], strictMode, false, true)
 		if err != nil {
 			return []string{}, err
 		}
@@ -465,6 +471,13 @@ func (rts *relationTypeService) GetRelationTypesByIDs(ctx context.Context, knID 
 	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, rtIDs); err != nil {
 		return nil, err
 	}
+	metricExecution := permission.IsMetricExecutionModelRead(ctx)
+	if metricExecution {
+		if err := permission.CheckKNChildBatchPermission(ctx, rts.ps, interfaces.RESOURCE_TYPE_RELATION_TYPE,
+			knID, rtIDs, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+			return nil, err
+		}
+	}
 	var err error
 
 	// De-duplicate IDs before querying.
@@ -489,16 +502,21 @@ func (rts *relationTypeService) GetRelationTypesByIDs(ctx context.Context, knID 
 		return []*interfaces.RelationType{}, httperrors.NewHTTPError(ctx, http.StatusNotFound,
 			berrors.BknBackend_RelationType_RelationTypeNotFound).WithErrorDetails(errStr)
 	}
-	if len(rtIDs) == 1 {
+	switch {
+	case metricExecution:
+		// The query_data check above authorizes the internal model read.
+	case len(rtIDs) == 1:
 		operations, err := permission.GetKNChildOperations(ctx, rts.ps,
 			interfaces.RESOURCE_TYPE_RELATION_TYPE, knID, rtIDs[0])
 		if err != nil {
 			return nil, err
 		}
 		relationTypes[0].Operations = operations
-	} else if err = permission.CheckKNChildBatchPermission(ctx, rts.ps,
-		interfaces.RESOURCE_TYPE_RELATION_TYPE, knID, rtIDs, interfaces.OPERATION_TYPE_VIEW_DETAIL); err != nil {
-		return nil, err
+	default:
+		if err = permission.CheckKNChildBatchPermission(ctx, rts.ps,
+			interfaces.RESOURCE_TYPE_RELATION_TYPE, knID, rtIDs, interfaces.OPERATION_TYPE_VIEW_DETAIL); err != nil {
+			return nil, err
+		}
 	}
 	// All or nothing, like the permission check above: a relation type whose endpoint the caller
 	// holds nothing on is not readable, so asking for it by id is refused.
@@ -638,13 +656,20 @@ func (rts *relationTypeService) GetRelationTypesByIDs(ctx context.Context, knID 
 // UpdateRelationType is an interactive update: it keeps the stored declarations its request leaves
 // out.
 func (rts *relationTypeService) UpdateRelationType(ctx context.Context, tx *sql.Tx, relationType *interfaces.RelationType, strictMode bool) error {
-	return rts.updateRelationType(ctx, tx, relationType, strictMode, true)
+	if err := rts.refuseKindRelations(ctx, relationType.KNID, relationType.Branch,
+		[]*interfaces.RelationType{relationType}, nil); err != nil {
+		return err
+	}
+	return rts.updateRelationType(ctx, tx, relationType, strictMode, true, false)
 }
 
 // updateRelationType saves a relation type over the stored one. keepStoredDeclarations is set for an
-// interactive update; an overwrite import takes its file as the whole state.
+// interactive update; an overwrite import takes its file as the whole state. modifyChecked is set
+// when the caller has already checked modify on the relation type, so it is not checked again
+// here: CreateRelationTypes checks its updates as a batch, or skips them for a save its trusted
+// caller already authorized.
 func (rts *relationTypeService) updateRelationType(ctx context.Context, tx *sql.Tx,
-	relationType *interfaces.RelationType, strictMode bool, keepStoredDeclarations bool) error {
+	relationType *interfaces.RelationType, strictMode bool, keepStoredDeclarations bool, modifyChecked bool) error {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Update relation type")
 	defer span.End()
 
@@ -658,11 +683,12 @@ func (rts *relationTypeService) updateRelationType(ctx context.Context, tx *sql.
 	if !exists {
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_RelationType_RelationTypeNotFound)
 	}
-	resource := interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_RELATION_TYPE,
-		relationType.KNID, relationType.RTID)
-	err = rts.ps.CheckPermission(ctx, resource, []string{interfaces.OPERATION_TYPE_MODIFY})
-	if err != nil {
-		return err
+	if !modifyChecked {
+		resource := interfaces.KNChildPermissionResource(interfaces.RESOURCE_TYPE_RELATION_TYPE,
+			relationType.KNID, relationType.RTID)
+		if err = rts.ps.CheckPermission(ctx, resource, []string{interfaces.OPERATION_TYPE_MODIFY}); err != nil {
+			return err
+		}
 	}
 	if keepStoredDeclarations {
 		stored, err := rts.rta.GetRelationTypeByID(ctx, relationType.KNID, relationType.Branch, relationType.RTID)
@@ -787,6 +813,9 @@ func (rts *relationTypeService) DeleteRelationTypesByIDs(ctx context.Context, tx
 	if err := permission.ValidateKNChildAuthorizationIDs(ctx, knID, rtIDs); err != nil {
 		return err
 	}
+	if err := rts.refuseKindRelations(ctx, knID, branch, nil, rtIDs); err != nil {
+		return err
+	}
 	if len(rtIDs) == 1 {
 		_, exists, err := rts.CheckRelationTypeExistByID(ctx, knID, branch, rtIDs[0])
 		if err != nil {
@@ -872,11 +901,19 @@ func (rts *relationTypeService) DeleteRelationTypesByIDs(ctx context.Context, tx
 
 	for _, rtID := range rtIDs {
 		docid := interfaces.GenerateConceptDocuemtnID(knID, interfaces.MODULE_TYPE_RELATION_TYPE, rtID, branch)
-		err = rts.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docid)
+		err = rts.vbs.DeleteConceptDatasetDocumentByID(ctx, docid)
 		if err != nil {
 			logger.Errorf("DeleteDatasetDocumentByID error: %s", err.Error())
 			span.SetStatus(codes.Error, "删除关系类概念索引失败")
-			return err
+
+			// Vega returns ordinary errors. Normalize them to HTTPError before propagating.
+			// Otherwise handler type assertions panic before headers are written and the gateway reports 502.
+			var httpErr *httperrors.HTTPError
+			if errors.As(err, &httpErr) {
+				return httpErr
+			}
+			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_RelationType_InternalError).WithErrorDetails(err.Error())
 		}
 	}
 	permission.TrackKNChildAuthorizationCleanup(ctx,
@@ -1039,7 +1076,7 @@ func (rts *relationTypeService) InsertDatasetData(ctx context.Context, relationT
 		}
 	}
 
-	documents := make([]vega_backend.DatasetDocument, 0, len(relationTypes))
+	documents := make([]interfaces.DatasetDocument, 0, len(relationTypes))
 	for _, relationType := range relationTypes {
 		docid := interfaces.GenerateConceptDocuemtnID(relationType.KNID, interfaces.MODULE_TYPE_RELATION_TYPE,
 			relationType.RTID, relationType.Branch)
@@ -1055,7 +1092,7 @@ func (rts *relationTypeService) InsertDatasetData(ctx context.Context, relationT
 		}
 		documents = append(documents, document)
 	}
-	if err := vega_backend.WriteDatasetDocuments(ctx, rts.vbs, interfaces.BKN_DATASET_ID, documents); err != nil {
+	if err := rts.vbs.WriteConceptDatasetDocuments(ctx, documents); err != nil {
 		logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 		span.SetStatus(codes.Error, "关系类概念索引写入失败")
 		return err
@@ -1190,6 +1227,8 @@ func (rts *relationTypeService) SearchRelationTypes(ctx context.Context,
 				rtIDs = append(rtIDs, rtID)
 			}
 		}
+		// The groups' members are a scope as well: a knn picks its neighbours among them.
+		filterCondition = permission.ScopeKnnToIDs(filterCondition, rtIDs)
 	}
 
 	// Decide whether to query the total based on NeedTotal.
@@ -1204,7 +1243,7 @@ func (rts *relationTypeService) SearchRelationTypes(ctx context.Context,
 				},
 				NeedTotal: true,
 			}
-			datasetResp, err := rts.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+			datasetResp, err := rts.vbs.QueryConceptDatasetData(ctx, params)
 			if err != nil {
 				logger.Errorf("QueryDatasetData error: %s", err.Error())
 				span.SetStatus(codes.Error, "业务知识网络关系类检索查询总数失败")
@@ -1249,7 +1288,7 @@ func (rts *relationTypeService) SearchRelationTypes(ctx context.Context,
 			NeedTotal:       true,
 			Sort:            sort,
 		}
-		datasetResp, err := rts.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+		datasetResp, err := rts.vbs.QueryConceptDatasetData(ctx, params)
 		if err != nil {
 			logger.Errorf("QueryResourceData error: %s", err.Error())
 			span.SetStatus(codes.Error, "业务知识网络关系类检索查询失败")
@@ -1321,7 +1360,7 @@ func (rts *relationTypeService) SearchRelationTypes(ctx context.Context,
 	return response, nil
 }
 
-func (rts *relationTypeService) GetTotal(ctx context.Context, filterCondition map[string]any) (total int64, err error) {
+func (rts *relationTypeService) GetTotal(ctx context.Context, filterCondition map[string]any) (*int64, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "logic layer: search relation type total ")
 	defer span.End()
 
@@ -1333,17 +1372,17 @@ func (rts *relationTypeService) GetTotal(ctx context.Context, filterCondition ma
 		},
 		NeedTotal: true,
 	}
-	datasetResp, err := rts.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+	datasetResp, err := rts.vbs.QueryConceptDatasetData(ctx, params)
 	if err != nil {
 		span.SetStatus(codes.Error, "Search total documents count failed")
-		return total, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_RelationType_InternalError).
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_RelationType_InternalError).
 			WithErrorDetails(err.Error())
 	}
 
 	span.SetStatus(codes.Ok, "")
 
 	if datasetResp == nil {
-		return 0, nil
+		return nil, nil
 	}
 	return datasetResp.TotalCount, nil
 }
@@ -1368,10 +1407,36 @@ func (rts *relationTypeService) GetRelationTypeIDsByKnID(ctx context.Context, kn
 	return rtIDs, nil
 }
 
+// GetAllRelationTypesByKnID reads every relation type of one network branch, unfiltered.
+// Internal call without permission checks: the caller applies its own.
+func (rts *relationTypeService) GetAllRelationTypesByKnID(ctx context.Context, knID string, branch string) ([]*interfaces.RelationType, error) {
+	ctx, span := oteltrace.StartNamedInternalSpan(ctx, fmt.Sprintf("Get all relation types of knowledge network [%s]", knID))
+	defer span.End()
+
+	if branch == "" {
+		branch = interfaces.MAIN_BRANCH
+	}
+	relationTypes, err := rts.rta.ListRelationTypes(ctx, interfaces.RelationTypesQueryParams{
+		PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1},
+		KNID:                      knID,
+		Branch:                    branch,
+	})
+	if err != nil {
+		logger.Errorf("GetAllRelationTypesByKnID error: %s", err.Error())
+		span.SetStatus(codes.Error, fmt.Sprintf("Get all relation types by kn_id[%s] error: %v", knID, err))
+
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_RelationType_InternalError).WithErrorDetails(err.Error())
+	}
+
+	span.SetStatus(codes.Ok, "")
+	return relationTypes, nil
+}
+
 // Query in batches.
 func (rts *relationTypeService) GetTotalWithLargeRTIDs(ctx context.Context,
 	filterCondition map[string]any,
-	rtIDs []string) (int64, error) {
+	rtIDs []string) (*int64, error) {
 
 	total := int64(0)
 	for i := 0; i < len(rtIDs); i += interfaces.GET_TOTAL_CONCEPTID_BATCH_SIZE {
@@ -1382,20 +1447,20 @@ func (rts *relationTypeService) GetTotalWithLargeRTIDs(ctx context.Context,
 
 		batchIDs := rtIDs[i:end]
 		batchTotal, err := rts.GetTotalWithRTIDs(ctx, filterCondition, batchIDs)
-		if err != nil {
-			return 0, err
+		if err != nil || batchTotal == nil {
+			return nil, err
 		}
 
-		total += batchTotal
+		total += *batchTotal
 	}
 
-	return total, nil
+	return &total, nil
 }
 
 // Query the total count for specified relation type IDs.
 func (rts *relationTypeService) GetTotalWithRTIDs(ctx context.Context,
 	filterCondition map[string]any,
-	rtIDs []string) (int64, error) {
+	rtIDs []string) (*int64, error) {
 
 	// Build a filter condition containing the relation type ID filter.
 	rtIDCondition := map[string]any{
@@ -1418,13 +1483,7 @@ func (rts *relationTypeService) GetTotalWithRTIDs(ctx context.Context,
 		}
 	}
 
-	// Execute the count query.
-	total, err := rts.GetTotal(ctx, combinedCondition)
-	if err != nil {
-		return total, err
-	}
-
-	return total, nil
+	return rts.GetTotal(ctx, combinedCondition)
 }
 
 // Validate object types and data views referenced by relation types.
@@ -1521,10 +1580,8 @@ func (rts *relationTypeService) validateDependency(ctx context.Context, tx *sql.
 			}
 			lookupCtx := interfaces.WithDependencyBindingScope(ctx, relationType.KNID,
 				interfaces.MODULE_TYPE_RELATION_TYPE, relationType.RTID)
-			_, controlledLookup := interfaces.VerifiedDependencyAccount(lookupCtx, "resource", mappingRules.BackingDataSource.ID,
-				interfaces.OPERATION_TYPE_QUERY_DATA)
-			res, err := rts.vbs.GetResourceSchema(lookupCtx, mappingRules.BackingDataSource.ID,
-				interfaces.OPERATION_TYPE_QUERY_DATA)
+			res, controlledLookup, err := logics.ReadDependencyResourceSchema(lookupCtx, rts.vbs,
+				mappingRules.BackingDataSource.ID, interfaces.OPERATION_TYPE_QUERY_DATA)
 			if err != nil {
 				localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.RelationType.InvalidParameter.Detail.BackingDataSourceNotFound", map[string]any{"resource": mappingRules.BackingDataSource.ID})
 				if renderErr != nil {

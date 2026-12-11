@@ -50,7 +50,8 @@ class Provider:
     # Every tool name this provider can build; an Agent may mount a subset.
     tool_names: frozenset[str]
     # The ExecutionScope field this provider reads (for example "canvas") and
-    # the model it must validate against.
+    # the model it must validate against. The model must accept {}: a context
+    # that is absent or not valid is read as empty, never refused.
     context_key: str
     context_model: type[BaseModel]
     # Builds this execution's tools. Called once per run.
@@ -78,6 +79,10 @@ def register(provider: Provider) -> None:
     if provider.name in _providers:
         raise ValueError(f"builtin provider {provider.name} is already registered")
     _providers[provider.name] = provider
+
+
+def unregister(name: str) -> None:
+    _providers.pop(name, None)
 
 
 def get(name: str) -> Provider | None:
@@ -170,8 +175,3 @@ async def instructions() -> str:
 
 def is_builtin(tool) -> bool:
     return (getattr(tool, "metadata", None) or {}).get("bkn_builtin_trust_token") is BUILTIN_TRUST_TOKEN
-
-
-# Providers register themselves on import; keep them loaded with the registry so
-# a reference is never validated against an empty one.
-from app.core import graph_explorer_tools  # noqa: E402,F401

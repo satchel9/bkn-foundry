@@ -45,7 +45,7 @@ Request fields:
 | --- | --- |
 | `query` | The Cypher text, at most 8192 characters |
 | `parameters` | Values for `$name`. A parameter is always a value, never a label, relationship type or property name; null is accepted only where the query tests `$name IS NULL` (see "Optional conditions" below). Parameter names are case-sensitive and may be keywords, such as `$end` or `$limit` |
-| `object_properties` | Extra properties a returned node carries, per node variable, as in `{"t": ["team_name"]}`. Each variable must be a node the query returns; at most 128 properties in all, authorized like any other property the query names |
+| `object_properties` | Extra properties a returned node carries, as in `{"t": ["team_name"]}`. A key is a node variable (`t` in `(t:team)`) or the alias the node is returned as (`team` for `RETURN t AS team`), and must be a node the query returns; at most 128 properties in all, authorized like any other property the query names |
 | `explain` | When `true`, returns the plan and reads nothing; see "Checking a query with explain" below |
 
 The branch is chosen with the `branch` query parameter, `main` by default.
@@ -72,7 +72,8 @@ With `"explain": true` the query is read, authorized and compiled as usual but n
 ## 🧭 Naming things
 
 - A **label** is an object type's id or name, and a **relationship type** is a relation type's id or name, both as `search_schema`, `get_object_types` and `get_relation_types` return them.
-- A **property** is a logical property name. Display names and physical column names are not accepted. Logic properties (computed by a function or a metric) cannot be used in Cypher; read them with `get_logic_properties_values`.
+- Object type names are unique in a network; relation type names are not, and relation types may share a name, as Sales Order → Customer and Invoice → Customer may both be called Customer. Written by name, a relationship type resolves to the relation type that connects the two nodes' object types the way the arrow reads; when two of them do, the query is refused as ambiguous, so use the relation type's id. So `(o:SalesOrder)-[:Customer]->(c:Customer)` and `(i:Invoice)-[:Customer]->(c:Customer)` each take their own relation type, while two same-named relation types with the same ends, or an undirected `-[:R]-` with a same-named relation type each way, are refused as ambiguous; the latter can also be settled by writing the arrow's direction. When none connects, the error lists every relation type of that name with its ends.
+- A **property** is a logical property name. Display names and physical column names are not accepted. A logic property is itself one read-only Cypher statement stored on the object type (see below); it cannot be referenced as a property inside another query, so read its value with `get_logic_properties_values`.
 - Quote a name that holds spaces or special characters with backticks: `` (p:`产品BOM`) ``.
 
 ---
@@ -85,7 +86,16 @@ WHERE t.team_name = 'Brazil'
 RETURN count(*) AS goals
 ```
 
-- A path may take several hops. A relationship is written `-[:R]->`, `<-[:R]-`, or undirected `-[:R]-`, and names exactly one relation type. A node names exactly one object type where its variable first appears.
+- A path may take several hops. A relationship is written `-[:R]->`, `<-[:R]-`, or undirected `-[:R]-`, and names its relation type. A node names exactly one object type where its variable first appears.
+- **A relationship may name several relation types** separated by `|`, as in `-[:rel_matches_home_team|rel_matches_away_team]->`, matching any of them: the query reads each relation type and puts the rows they match together, so two nodes linked under both are two rows, and grouping, aggregates, DISTINCT, ORDER BY, SKIP and LIMIT apply to all of the rows together. A relationship variable such as `r` is the relationship of the type that matched its row. A listed relation type that cannot connect the two nodes the way the pattern reads it matches nothing, and only none connecting is an error; one written twice counts once. A query's relationships may make at most 20 choices of relation types between them (an OPTIONAL MATCH's counts one more: none of them found).
+
+```cypher
+MATCH (m:matches)-[:rel_matches_home_team|rel_matches_away_team]->(t:teams {team_code: 'PRT'})
+RETURN m.tournament_id AS cup, count(m) AS played
+ORDER BY cup DESC LIMIT 3
+```
+
+- The exception: a relationship without a type, `-[]-` with no variable, is accepted only to count neighbours (degree), as in `OPTIONAL MATCH (t)-[]-(y) RETURN t.id AS id, count(y) AS degree`: it runs once per relation type that reaches t and adds the counts up; the neighbour may leave its label out and appears only in `count(y)` or `count(y.property)` (or `count(*)` under MATCH), never returned, filtered or counted DISTINCT; it sorts by returned columns only, cannot be combined with WITH or UNION, and reads at most 20 relation types.
 - A node may carry inline properties, `(t:teams {team_name: 'Brazil'})`, which mean the same equalities in WHERE.
 - **A variable written twice is the same node.** Several comma-separated paths, or several MATCH clauses, describe one shape: two paths that share a variable meet at that node, and paths that share none combine pairwise. When two parts are neither connected nor narrowed by any condition (every row of one table against every row of another), the query is refused (`Unsupported`); connect them with a relation type or an equality such as `a.code = b.code`, or add a condition to one side, as in `(c:Customer {code: 'A'})`.
 - **To compare two sets** (the materials two products have in common, say), no WITH is needed. Let the two paths share a node:
@@ -113,6 +123,8 @@ When nothing matches, the row stays and the optional side's columns are null, so
 - OPTIONAL MATCH cannot be the first reading clause of the query; a MATCH must come before it.
 - One OPTIONAL MATCH writes one relationship and introduces one new node, attached to a node an earlier clause found.
 - What it introduces may not be required again by a later MATCH or by the query's WHERE, which would drop the rows it kept.
+
+With several relation types on its relationship (`OPTIONAL MATCH (t)<-[:rel_matches_home_team|rel_matches_away_team]-(m:matches)`), a row gains no null row while any of them matches; only when none does is the row kept with the optional side null. The new node's object type then needs a primary key.
 
 ---
 
@@ -152,7 +164,7 @@ ORDER BY goals DESC LIMIT 10
 
 - **Properties**, optionally renamed with `AS`. Without an alias the column is named after what was written, as in `t.team_name`.
 - **`DISTINCT`** removes duplicate rows.
-- **Aggregates**: `count`, `sum`, `avg`, `min` and `max`, each also in its `DISTINCT` form, plus `count(*)`. `count(n)` counts the rows where node n was found; `count(DISTINCT n)` counts distinct objects by primary key, by all its properties together when it has several; an object type without a primary key cannot be counted this way. `count(r)` counts relationship r: every row of a MATCH holds one, so it equals `count(*)` there, and in an OPTIONAL MATCH a row with no relationship found is not counted (the object type of the node that clause introduces needs a primary key). `count(DISTINCT r)` counts each pair of objects once, by both ends' primary keys, so both object types need one.
+- **Aggregates**: `count`, `sum`, `avg`, `min` and `max`, each also in its `DISTINCT` form, plus `count(*)`. `count(n)` counts the rows where node n was found; `count(DISTINCT n)` counts distinct objects by primary key, by all its properties together when it has several; an object type without a primary key cannot be counted this way. `count(r)` counts relationship r: every row of a MATCH holds one, so it equals `count(*)` there, and in an OPTIONAL MATCH a row with no relationship found is not counted (the object type of the node that clause introduces needs a primary key). `count(DISTINCT r)` counts each pair of objects once, by both ends' primary keys (once per relation type when the relationship names several), so both object types need one.
 - **There is no GROUP BY.** Returning an aggregate groups by every other returned column. Writing GROUP BY is a syntax error.
 - **Arithmetic** `+ - * / %` with parentheses, as in `count(*) * 2`, `sum(o.price * o.qty)` or `count(o.x) * 1.0 / count(*)`.
   - Dividing two integers is refused: Cypher drops the remainder, and SQL databases do not agree on it. Multiply one side by `1.0` for a fractional result.
@@ -249,6 +261,7 @@ RETURN t.team_name AS team, n ORDER BY n DESC
 
 - Values in a WITH are named with `AS`. A node may be passed on as it is (`WITH t`) and groups by its primary key, so two objects that share a name stay two groups. A node passed on may be returned as it is, as in `WITH p, t, count(g) AS n WHERE n > 1 RETURN p AS source, 'SCORED_FOR' AS relationType, t AS target, n` (see "Derived relationships with evidence").
 - In the WITH's WHERE, a condition on grouping keys filters rows before grouping, and one on aggregates is tested per group.
+- `min` and `max` give a value of the property's own type, so the `min` or `max` of a date or a string compares too, dates by time: `WITH o, max(s.ship_date) AS last WHERE last > o.due_date`. `sum` and `avg` take numbers only.
 - **WITHs may be chained.** Only the first aggregates; later ones compute from the names before them, each with its own WHERE:
 
 ```cypher
@@ -413,6 +426,8 @@ Only the basic forms are available there:
 | Form | On datasets and indexes |
 | --- | --- |
 | MATCH, multi-hop relationships, OPTIONAL MATCH | Yes |
+| A relationship of several relation types, `-[:A|B]->` | Yes |
+| Relations that link their ends through a link table, common in networks built from a knowledge base | Yes in MATCH; no in OPTIONAL MATCH, refused naming the relation type |
 | WHERE conditions (comparisons, IN, string matching, IS NULL, arithmetic) | Yes |
 | Returning properties, aggregates (count, sum, avg, min, max), ORDER BY / SKIP / LIMIT | Yes |
 | WITH to filter after aggregating or by an earlier stage's values (semi-join) | Yes |
@@ -422,8 +437,27 @@ Only the basic forms are available there:
 | `collect` | No |
 
 - A form that is not available returns 400, naming what cannot be used. explain only compiles and cannot see where an object type's data lives, so this refusal comes when the query runs.
+- A data source can keep a field readable but not filterable, such as a JSON field in a knowledge base, marked `filterable: false` in the object type detail and in search_schema. A WHERE or inline condition on it returns 400 `Unsupported` naming the property, before any data is read; returning it and filtering on other properties are unaffected, so to compare its values, return them and compare.
 - Reading table by table and joining is slower than SQL; a query that reads more than the limit or runs out of time returns 400 `ReadBudgetExceeded`, so narrow it with conditions.
 - Only relation types join by key here. Two nodes connected only by an equality such as `a.code = b.code` are read in full, combined pairwise and then filtered, which easily exceeds the limit; use a relation type where there is one. explain gives no warning for this.
+
+---
+
+## 🧮 Logic properties are Cypher
+
+A logic property is one read-only Cypher statement on an object type, available in every edition and evaluated without Execution Factory. In JSON it is `type: "cypher"` with `data_source: {"type": "cypher", "statement": "..."}`; in a `.bkn` file the Source table has `Source Type` `cypher` and a `**Statement**` label followed by one fenced `cypher` block.
+
+- The statement starts from the current instance by its primary key: bind `$id`, or one parameter per key for a composite key, with `value_from: property`.
+- Other `$name` values come from `parameters` (`property`, `input` or `const`); every parameter must be used and every `$name` bound.
+- It returns exactly one column and at most one row, a scalar. No row is null; more than one row is an error.
+- Permissions follow the knowledge network authorization, as in run_cypher: the caller needs knowledge-network access to the object types and properties involved; when the caller holds no grant on the underlying resource, the network's proxy reads it.
+- The retired `tool` source is rejected on save and import.
+
+```cypher
+MATCH (o:order {order_no: $id})-[:order_has_item]->(i:order_item)
+WHERE i.status = $status
+RETURN sum(i.amount) AS total
+```
 
 ---
 
@@ -460,14 +494,16 @@ Only the basic forms are available there:
 | HTTP | error_code | Meaning |
 | --- | --- | --- |
 | 400 | `BknBackend.Cypher.SyntaxError` | Could not be parsed |
-| 400 | `BknBackend.Cypher.Unsupported` | Valid openCypher outside the supported subset, or two parts of the pattern neither connected nor narrowed by any condition |
-| 400 | `BknBackend.Cypher.InvalidQuery` | Does not match the model: an unknown label or property, a type mismatch, ... |
+| 400 | `BknBackend.Cypher.Unsupported` | Valid openCypher outside the supported subset, two parts of the pattern neither connected nor narrowed by any condition, or a condition on a property a dataset or index cannot filter on |
+| 400 | `BknBackend.Cypher.InvalidQuery` | Does not match the model: an unknown label or property, a type mismatch, ...; or a property the query reads maps to a field its data resource no longer has (`metadata.stale_mappings` lists them; map them again in the object type) |
 | 400 | `BknBackend.Cypher.LimitExceeded` | `LIMIT` above 10000 |
-| 400 | `BknBackend.Cypher.InvalidParameter` | Empty or oversized query, or an invalid parameter |
+| 400 | `BknBackend.Cypher.InvalidParameter` | Empty or oversized query, an invalid parameter, a condition the data source of a dataset or index rejected, or a compiled statement the data source rejected |
 | 400 | `BknBackend.Cypher.ReadBudgetExceeded` | The evidence a `collect` reads reaches 10000 rows, or a query on datasets or indexes reads more than the limit or runs out of time |
 | 403 | `BknBackend.Cypher.PropertyForbidden` | Names a masked or structure-only property |
 | 403 | `BknBackend.Cypher.Forbidden` | The data source refused a resource the query reads, and the network's proxy account could not be used |
 | 500 | `BknBackend.Cypher.QueryFailed` | The compiled statement failed to run |
+
+Context Loader returns these errors as bkn-backend sent them (HTTP status, `error_code`, `description`, `error_details`, `metadata`), for REST and MCP alike. Only a failed connection, a timeout, or a response that is not a standard error is reported as `agentRetrieval.<status>.CommonExternalServerError`.
 
 `error_details` carries the compiler's message, with the line and column of the construct and usually a suggested rewrite.
 

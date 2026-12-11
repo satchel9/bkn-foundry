@@ -56,6 +56,8 @@ var ErrManagedLoginDisabled = fmt.Errorf("%w: managed account login disabled", E
 // ErrUserDisabled is returned when the account exists but is disabled.
 var ErrUserDisabled = errors.New("user disabled")
 
+var ErrUserExpired = fmt.Errorf("%w: account expired", ErrUserDisabled)
+
 // ErrAccountAlreadyExists indicates a user creation rejected by the unique
 // account constraint, including a concurrent creation of the same account.
 var ErrAccountAlreadyExists = errors.New("account already exists")
@@ -80,6 +82,16 @@ type UserStore struct {
 // NewUserStore builds a local user store.
 func NewUserStore(db *gorm.DB) *UserStore { return &UserStore{db: db} }
 
+func (s *UserStore) AccountPolicy() identity.AccountPolicy {
+	return identity.InstalledAccountPolicy(s.db)
+}
+
+func (s *UserStore) InTransaction(ctx context.Context, run func(*UserStore, *gorm.DB) error) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return run(NewUserStore(tx), tx)
+	})
+}
+
 // Verify checks account+password against the local store. Returns
 // ErrInvalidCredentials on any mismatch and ErrUserDisabled for disabled users.
 func (s *UserStore) Verify(ctx context.Context, account, password string) (*model.User, error) {
@@ -98,7 +110,7 @@ func (s *UserStore) Verify(ctx context.Context, account, password string) (*mode
 	if managed {
 		return nil, ErrManagedLoginDisabled
 	}
-	if u.PasswordHash == "" {
+	if u.Source != model.SourceLocal || u.PasswordHash == "" {
 		// No local password (e.g. an LDAP/app identity) — not a local login.
 		return nil, ErrInvalidCredentials
 	}
@@ -108,7 +120,21 @@ func (s *UserStore) Verify(ctx context.Context, account, password string) (*mode
 	if !u.Enabled {
 		return nil, ErrUserDisabled
 	}
+	if err := s.CheckAccountAccess(ctx, u.ID); err != nil {
+		return nil, err
+	}
 	return &u, nil
+}
+
+func (s *UserStore) CheckAccountAccess(ctx context.Context, id string) error {
+	allowed, err := identity.AccountAccess(s.db.WithContext(ctx), id)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrUserExpired
+	}
+	return nil
 }
 
 // CreateLocalUser creates a local user with a bcrypt-hashed password. The
@@ -150,6 +176,17 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, fields map[string
 	if err := rejectManagedMutation(ctx, s.db, id); err != nil {
 		return err
 	}
+	var current model.User
+	if err := s.db.WithContext(ctx).First(&current, "id = ?", id).Error; err != nil {
+		return err
+	}
+	if current.Source != model.SourceLocal {
+		for _, key := range []string{"name", "email", "telephone", "account_type"} {
+			if _, present := fields[key]; present {
+				return identity.ErrExternalIdentity
+			}
+		}
+	}
 	res := s.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", id).Updates(fields)
 	if res.Error != nil {
 		return res.Error
@@ -181,6 +218,11 @@ func (s *UserStore) DeleteUser(ctx context.Context, id string) error {
 		}
 		if err := identity.CleanupUser(tx, id); err != nil {
 			return err
+		}
+		if policy := identity.InstalledAccountPolicy(tx); policy != nil {
+			if err := policy.SetDeadline(tx, id, nil); err != nil {
+				return err
+			}
 		}
 		return tx.Where("member_id = ?", id).Delete(&model.GroupMember{}).Error
 	})
@@ -227,12 +269,19 @@ func (s *UserStore) ResetPassword(ctx context.Context, userID, password string) 
 	if err := rejectManagedMutation(ctx, s.db, userID); err != nil {
 		return err
 	}
+	var user model.User
+	if err := s.db.WithContext(ctx).First(&user, "id = ?", userID).Error; err != nil {
+		return err
+	}
+	if user.Source != model.SourceLocal {
+		return identity.ErrExternalIdentity
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
 	return s.db.WithContext(ctx).Model(&model.User{}).
-		Where("id = ?", userID).
+		Where("id = ? AND source = ?", userID, model.SourceLocal).
 		Updates(map[string]any{"password_hash": string(hash), "must_change_password": true}).Error
 }
 
@@ -242,12 +291,19 @@ func (s *UserStore) SetPassword(ctx context.Context, userID, password string) er
 	if err := rejectManagedMutation(ctx, s.db, userID); err != nil {
 		return err
 	}
+	var user model.User
+	if err := s.db.WithContext(ctx).First(&user, "id = ?", userID).Error; err != nil {
+		return err
+	}
+	if user.Source != model.SourceLocal {
+		return identity.ErrExternalIdentity
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
 	return s.db.WithContext(ctx).Model(&model.User{}).
-		Where("id = ?", userID).
+		Where("id = ? AND source = ?", userID, model.SourceLocal).
 		Updates(map[string]any{"password_hash": string(hash), "must_change_password": false}).Error
 }
 

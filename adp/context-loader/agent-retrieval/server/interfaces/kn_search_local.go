@@ -163,9 +163,10 @@ type KnSearchPropertyFilterConfig struct {
 type KnSearchLocalResponse struct {
 	ObjectTypes   []*KnSearchObjectType   `json:"object_types,omitempty"`
 	RelationTypes []*KnSearchRelationType `json:"relation_types,omitempty"`
-	ActionTypes   []*KnSearchActionType   `json:"action_types,omitempty"`
 	Nodes         []*KnSearchNode         `json:"nodes,omitempty"`
 	Message       string                  `json:"message,omitempty"`
+	// Extra holds the concept lists an extension contributes (see ExtraConcepts).
+	Extra ExtraConcepts `json:"-"`
 }
 
 // KnSearchObjectType object type (local response shape)
@@ -178,6 +179,15 @@ type KnSearchObjectType struct {
 	Tags           []string                `json:"tags,omitempty"`
 	DataSource     *ResourceInfo           `json:"data_source,omitempty"`
 	DataProperties []*KnSearchDataProperty `json:"data_properties,omitempty"`
+	// OmittedDataProperties names, in definition order, the data properties search_schema left
+	// out of data_properties for a wide object type (field_scope=relevant); get_object_types
+	// with fields returns their definitions. DataPropertiesTotal counts every data property and
+	// is set with it.
+	OmittedDataProperties []string `json:"omitted_data_properties,omitempty"`
+	DataPropertiesTotal   int      `json:"data_properties_total,omitzero"`
+	// KeyProperties are the primary keys, which a narrowed object type keeps in full. Brief mode
+	// drops primary_keys from the response, so they are carried here, off the wire.
+	KeyProperties []string `json:"-"`
 	// IndexOperations is the index-derived operator list shared by this object type's indexed
 	// properties, lifted here so it is not repeated on every one of them. A property that has
 	// it carries indexed=true instead of its own condition_operations; a property whose
@@ -216,13 +226,17 @@ type KnSearchDataProperty struct {
 	ConditionOperations []KnOperationType `json:"condition_operations,omitempty"`
 	// Indexed says this property supports the operators its object type publishes as
 	// index_operations. It stands in for repeating that list on every indexed property.
-	Indexed bool `json:"indexed,omitempty"`
+	Indexed bool `json:"indexed,omitzero"`
+	// Filterable is only ever false: the property can be returned but its data source
+	// refuses a condition on it, so no comparison operator applies. Absent means the
+	// property filters as its type suggests. See OnlyUnfilterable.
+	Filterable *bool `json:"filterable,omitempty"`
 	// BKN spec 3.0 property declarations (SPECIFICATION.md §6.8). Each is omitted when the
 	// property does not declare it; brief mode keeps only semantic. unit, crs and timezone come
 	// from the property's constraints.
 	Aliases  []string `json:"aliases,omitempty"`
 	Semantic string   `json:"semantic,omitempty"`
-	Required bool     `json:"required,omitempty"`
+	Required bool     `json:"required,omitzero"`
 	Unit     string   `json:"unit,omitempty"`
 	CRS      string   `json:"crs,omitempty"`
 	Timezone string   `json:"timezone,omitempty"`
@@ -232,8 +246,19 @@ type KnSearchDataProperty struct {
 	// EnumMatchCount says how many items enum_query matched when Enum lists only the first of them.
 	ValueType      string              `json:"value_type,omitempty"`
 	Enum           []*KnSearchEnumItem `json:"enum,omitempty"`
-	EnumCount      int                 `json:"enum_count,omitempty"`
-	EnumMatchCount int                 `json:"enum_match_count,omitempty"`
+	EnumCount      int                 `json:"enum_count,omitzero"`
+	EnumMatchCount int                 `json:"enum_match_count,omitzero"`
+}
+
+// OnlyUnfilterable keeps a filterable switch only when it is off. A property that can be
+// filtered is the default an agent assumes from its type, so saying so on every property
+// would only add bytes; the switch that is off is the one an agent cannot infer.
+func OnlyUnfilterable(filterable *bool) *bool {
+	if filterable == nil || *filterable {
+		return nil
+	}
+	off := false
+	return &off
 }
 
 // KnSearchEnumItem is one enum item of a property's value type. A deprecated item stays listed:
@@ -241,7 +266,7 @@ type KnSearchDataProperty struct {
 type KnSearchEnumItem struct {
 	Value      string `json:"value"`
 	Display    string `json:"display"`
-	Deprecated bool   `json:"deprecated,omitempty"`
+	Deprecated bool   `json:"deprecated,omitzero"`
 }
 
 // KnSearchLogicProperty logic property (local response shape)
@@ -288,20 +313,6 @@ type KnSearchRelationFallback struct {
 	Rule         string `json:"rule"`
 }
 
-// KnSearchActionType action type (local response shape)
-type KnSearchActionType struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Aliases        []string `json:"aliases,omitempty"`
-	ObjectTypeID   string   `json:"object_type_id"`
-	ObjectTypeName string   `json:"object_type_name"`
-	Comment        string   `json:"comment,omitempty"`
-	Tags           []string `json:"tags,omitempty"`
-	KnID           string   `json:"kn_id"`
-	// Lifecycle is omitted while the action type is active.
-	Lifecycle *Lifecycle `json:"lifecycle,omitempty"`
-}
-
 // KnSearchNode node (semantic instance) in local response
 type KnSearchNode struct {
 	ObjectTypeID     string         `json:"object_type_id"`
@@ -312,7 +323,7 @@ type KnSearchNode struct {
 	// Rank is the 1-based position of this row in the returned list, and it is the only field a caller
 	// should order by. Which score decided that position depends on the request (fusion, or the reranker
 	// when one ran), so re-sorting by any single score field can silently produce a different order.
-	Rank int `json:"rank,omitempty"`
+	Rank int `json:"rank,omitzero"`
 	// Score is the fused rank score: sum over channels of weight/(k+rank+1), normalized by 2(k+1) so
 	// that "first place in one channel" is 1.0 and "first place in both" is 2.0. It expresses agreement
 	// between channels, not absolute relevance — a channel's top row scores 1.0 even when the whole
@@ -335,18 +346,18 @@ type KnSearchNode struct {
 	// BM25Score is the full-text channel's raw OpenSearch _score. Unbounded, and it shifts with corpus
 	// size, document length and query length, so it is evidence for reading a result, never a threshold
 	// to compare across queries or knowledge networks.
-	BM25Score float64 `json:"bm25_score,omitempty"`
+	BM25Score *float64 `json:"bm25_score,omitempty"`
 	// KnnScore is the vector channel's similarity, 0~1 under a fixed embedding model. This is the one
 	// raw score that is roughly comparable across queries.
-	KnnScore float64 `json:"knn_score,omitempty"`
+	KnnScore *float64 `json:"knn_score,omitempty"`
 	// RerankerScore is the cross-encoder's relevance judgement, 0~1. Present only when a reranker ran and
 	// scored this row; rows past the rerank window keep their fusion order and carry no such score.
 	// Its presence is also the only way to tell a real rerank from a silent degrade to fusion order.
-	RerankerScore float64 `json:"reranker_score,omitempty"`
+	RerankerScore *float64 `json:"reranker_score,omitempty"`
 	// HeuristicScore is the local fallback score (0/0.3/0.5/0.85 tiers) used when no channel returned an
 	// index _score, so ranks are meaningless. Present only on that path; it does not share a scale with
 	// RRFScore.
-	HeuristicScore float64 `json:"heuristic_score,omitempty"`
+	HeuristicScore *float64 `json:"heuristic_score,omitempty"`
 }
 
 // ==================== Internal Structures ====================
@@ -355,7 +366,8 @@ type KnSearchNode struct {
 type KnSearchConceptResult struct {
 	ObjectTypes   []*KnSearchObjectType
 	RelationTypes []*KnSearchRelationType
-	ActionTypes   []*KnSearchActionType
+	// Extra holds the concept lists the registered concept kinds recalled.
+	Extra ExtraConcepts
 	// UnmatchedObjectTypes lists the ids from the caller's object_types allow list that match no
 	// object type in this knowledge network. Carried out of concept retrieval so the caller can be
 	// told "these ids do not exist" instead of being handed a bare empty result.

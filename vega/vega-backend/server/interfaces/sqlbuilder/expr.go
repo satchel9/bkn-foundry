@@ -4,6 +4,8 @@
 
 package sqlbuilder
 
+import "bytes"
+
 const (
 	Add      ArithmeticOperator = "+"
 	Subtract ArithmeticOperator = "-"
@@ -53,7 +55,8 @@ type IntervalUnit string
 type CastType string
 
 // Column 是字段引用；Qualifier 是来源别名，Name 是单个列名。
-// 物理表字段按输入名称保留；View 字段映射由 View 展开逻辑处理。
+// SQL 用户输入按 SchemaDefinition.Name 精确绑定，物理执行列由公共 binding 映射。
+// View 保留公开列，由 EE 展开投影及固定过滤并维持字段隔离。
 type Column struct {
 	Qualifier string
 	Name      string
@@ -72,14 +75,27 @@ type Param struct {
 	Value any
 }
 
+// DeepCopy 复制参数节点，但将驱动值视为整体，保留精确小数等类型的私有表示。
+func (p *Param) DeepCopy() any {
+	if p == nil {
+		return (*Param)(nil)
+	}
+	if data, ok := p.Value.([]byte); ok {
+		return &Param{Value: bytes.Clone(data)}
+	}
+	return &Param{Value: p.Value}
+}
+
 // Star 表示 * 或 alias.*，只能用于允许通配符的位置。
 type Star struct {
 	Qualifier string
 }
 
 type Alias struct {
-	Expr SqlNode
-	Name string
+	// Implicit distinguishes a compiler-generated label from an authored output name.
+	Implicit bool
+	Expr     SqlNode
+	Name     string
 }
 
 type Eq struct {
@@ -184,6 +200,12 @@ type Function struct {
 	Distinct bool
 }
 
+// BinaryLength 返回二进制值的字节数。NativeType 供方言选择表达式，不作为 SQL 文本输出。
+type BinaryLength struct {
+	Expr       SqlNode
+	NativeType string
+}
+
 // Case 同时表达简单 CASE 与搜索 CASE；Operand=nil 表示搜索 CASE。
 // Else=nil 表示省略 ELSE，显式 ELSE NULL 使用 &Param{Value:nil}。
 type Case struct {
@@ -248,6 +270,8 @@ func (*Arithmetic) sqlNode() {}
 func (*Unary) sqlNode() {}
 
 func (*Function) sqlNode() {}
+
+func (*BinaryLength) sqlNode() {}
 
 func (*Case) sqlNode() {}
 

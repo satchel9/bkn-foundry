@@ -30,7 +30,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 )
 
-// metadataFilterConnector 验证 Oracle 转换签名接收到的源列元数据和原始条件。
+// metadataFilterConnector 记录过滤条件转换收到的条件、属性和源列元数据。
 type metadataFilterConnector struct {
 	interfaces.TableConnector
 	properties    []*interfaces.Property
@@ -56,15 +56,13 @@ func TestConnectorFactoryRegisterCoreLocalConnectors(t *testing.T) {
 
 		cf.RegisterCoreLocalConnectors()
 
-		assert.Contains(t, cf.connectors, "mysql")
-		assert.Contains(t, cf.connectors, "mariadb")
-		assert.Contains(t, cf.connectors, "postgresql")
-		assert.Contains(t, cf.connectors, "opensearch")
-		assert.Contains(t, cf.connectors, "anyshare")
-		assert.NotContains(t, cf.connectors, "sqlserver")
-		assert.NotContains(t, cf.connectors, "oracle")
-		assert.NotContains(t, cf.connectors, "doris")
-		assert.Equal(t, licverify.EditionCommunity, cf.connectorRequiredEditions["mysql"])
+		coreTypes := []string{"mysql", "mariadb", "postgresql", "opensearch", "anyshare"}
+		assert.Len(t, cf.connectors, len(coreTypes))
+		assert.Len(t, cf.connectorRequiredEditions, len(coreTypes))
+		for _, connectorType := range coreTypes {
+			assert.Contains(t, cf.connectors, connectorType)
+			assert.Equal(t, licverify.EditionCommunity, cf.connectorRequiredEditions[connectorType])
+		}
 		assert.NotSame(t, cf.connectors["mysql"], cf.connectors["mariadb"])
 		assert.Empty(t, entitlement.Assembled())
 
@@ -118,23 +116,24 @@ func TestConnectorFactoryApplyPersistedConnectorTypes(t *testing.T) {
 func TestConnectorFactoryGetConnectorAvailability(t *testing.T) {
 	connector := vmock.NewMockConnector(gomock.NewController(t))
 	connector.EXPECT().GetEnabled().Return(true)
+	connector.EXPECT().SupportDiscover().Return(true)
 	cf := &connectorFactory{
 		connectors: map[string]interfaces.Connector{
 			"registered": connector,
 		},
 		connectorRequiredEditions: map[string]licverify.Edition{
-			"sqlserver": licverify.EditionProfessional,
+			"licensed-table": licverify.EditionProfessional,
 		},
 	}
 
 	registered := cf.GetConnectorAvailability("registered")
 	assert.True(t, registered.Available)
 	assert.Empty(t, registered.RequiredEdition)
-	assert.False(t, registered.Disabled)
+	assert.True(t, registered.Enabled)
+	assert.True(t, registered.SupportDiscover)
 
 	missing := cf.GetConnectorAvailability("missing")
-	assert.False(t, missing.Available)
-	assert.Empty(t, missing.RequiredEdition)
+	assert.Equal(t, interfaces.ConnectorAvailability{}, missing)
 	t.Run("enabled state changes independently of edition availability", func(t *testing.T) {
 		connector := mariadb.NewMySQLConnector()
 		cf := &connectorFactory{connectors: map[string]interfaces.Connector{"mysql": connector}}
@@ -142,7 +141,8 @@ func TestConnectorFactoryGetConnectorAvailability(t *testing.T) {
 			cf.SetConnectorEnabled("mysql", enabled)
 			availability := cf.GetConnectorAvailability("mysql")
 			assert.True(t, availability.Available)
-			assert.Equal(t, !enabled, availability.Disabled)
+			assert.Equal(t, enabled, availability.Enabled)
+			assert.True(t, availability.SupportDiscover)
 		}
 	})
 }
@@ -150,35 +150,38 @@ func TestConnectorFactoryGetConnectorAvailability(t *testing.T) {
 func TestConnectorFactoryPrivateConnectorUsesCurrentEntitlement(t *testing.T) {
 	connectorBuilder := vmock.NewMockConnector(gomock.NewController(t))
 	connectorBuilder.EXPECT().GetEnabled().Return(true).AnyTimes()
+	connectorBuilder.EXPECT().SupportDiscover().Return(true).AnyTimes()
 	entitlement.SetGateForTest(entitlement.FixedGate(licverify.EditionCommunity))
 	t.Cleanup(entitlement.ResetForTest)
 
 	cf := &connectorFactory{
 		connectors: map[string]interfaces.Connector{
-			"sqlserver": connectorBuilder,
+			"licensed-table": connectorBuilder,
 		},
 		connectorRequiredEditions: map[string]licverify.Edition{
-			"sqlserver": licverify.EditionProfessional,
+			"licensed-table": licverify.EditionProfessional,
 		},
 	}
 
-	availability := cf.GetConnectorAvailability("sqlserver")
+	availability := cf.GetConnectorAvailability("licensed-table")
 	assert.False(t, availability.Available)
+	assert.True(t, availability.Enabled)
+	assert.True(t, availability.SupportDiscover)
 	assert.Equal(t, licverify.EditionProfessional, availability.RequiredEdition)
-	connector, err := cf.CreateConnectorInstance(context.Background(), "sqlserver", nil)
+	connector, err := cf.CreateConnectorInstance(context.Background(), "licensed-table", nil)
 	require.Error(t, err)
 	assert.Nil(t, connector)
 	assert.ErrorIs(t, err, ErrConnectorEntitlementDenied)
 
 	_, err = cf.GetConnectorFieldConfig(context.Background(), &interfaces.ConnectorType{
-		Type: "sqlserver",
+		Type: "licensed-table",
 		Mode: interfaces.ConnectorModeLocal,
 	})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrConnectorEntitlementDenied)
 
 	entitlement.SetGate(entitlement.FixedGate(licverify.EditionProfessional))
-	assert.True(t, cf.GetConnectorAvailability("sqlserver").Available)
+	assert.True(t, cf.GetConnectorAvailability("licensed-table").Available)
 }
 
 func TestConnectorFactoryRegisterConnector(t *testing.T) {
@@ -637,7 +640,7 @@ func TestConnectorFactoryValidateFilterCondition(t *testing.T) {
 				builder.EXPECT().GetEnabled().Return(true)
 				want := errors.New("conversion failed")
 				connector := &metadataFilterConnector{TableConnector: builder, conversionErr: want}
-				cf := &connectorFactory{connectors: map[string]interfaces.Connector{"oracle": connector}}
+				cf := &connectorFactory{connectors: map[string]interfaces.Connector{"test-table": connector}}
 				condition := &filter_condition.AndCond{SubConds: []interfaces.FilterCondition{&filter_condition.OrCond{}}}
 				source := &interfaces.Resource{Category: interfaces.ResourceCategoryTable, SchemaDefinition: []*interfaces.Property{{Name: "flag", OriginalType: "NUMBER", Type: interfaces.DataType_Decimal}}, SourceMetadata: map[string]any{"columns": []interfaces.TableColumnMeta{{Name: "flag", Type: "NUMBER", NumPrecision: 1, Nullable: true}}}}
 				if persisted {
@@ -649,7 +652,7 @@ func TestConnectorFactoryValidateFilterCondition(t *testing.T) {
 				}
 				before, err := json.Marshal(source)
 				require.NoError(t, err)
-				err = cf.ValidateFilterCondition("oracle", condition, source)
+				err = cf.ValidateFilterCondition("test-table", condition, source)
 				assert.Same(t, want, err)
 				assert.Same(t, condition, connector.condition)
 				require.Len(t, connector.properties, 1)
@@ -776,6 +779,38 @@ func TestConnectorFactoryConvertSQLFilterCondition(t *testing.T) {
 		connector.EXPECT().ConvertFilterCondition(condition, source.SchemaDefinition,
 			map[string]interfaces.TableColumnMeta{"tenant_id": {Name: "tenant_id", Type: "VARCHAR"}}).Return(want, nil)
 		got, err := cf.ConvertSQLFilterCondition("table", condition, source)
+		require.NoError(t, err)
+		assert.Same(t, want, got)
+	})
+	t.Run("logical view filters resolve against published columns", func(t *testing.T) {
+		connector := vmock.NewMockTableConnector(gomock.NewController(t))
+		connector.EXPECT().GetEnabled().Return(true)
+		cf := &connectorFactory{connectors: map[string]interfaces.Connector{"table": connector}}
+		view := &interfaces.Resource{Category: interfaces.ResourceCategoryLogicalView,
+			SchemaDefinition: []*interfaces.Property{{Name: "region_code", Type: interfaces.DataType_String}}}
+		condition := &filter_condition.AndCond{}
+		want := &sqlbuilder.Eq{Left: &sqlbuilder.Column{Name: "region_code"}, Right: &sqlbuilder.Param{Value: "CN"}}
+		connector.EXPECT().ConvertFilterCondition(condition, view.SchemaDefinition, gomock.Nil()).Return(want, nil)
+		got, err := cf.ConvertSQLFilterCondition("table", condition, view)
+		require.NoError(t, err)
+		assert.Same(t, want, got)
+	})
+	t.Run("direct view projection passes native metadata under its published alias", func(t *testing.T) {
+		connector := vmock.NewMockTableConnector(gomock.NewController(t))
+		connector.EXPECT().GetEnabled().Return(true)
+		cf := &connectorFactory{connectors: map[string]interfaces.Connector{"table": connector}}
+		field := &interfaces.Property{Name: "active", OriginalType: "number", Type: interfaces.DataType_Decimal}
+		column := interfaces.TableColumnMeta{Name: "active", Type: "number", NumPrecision: 1, NumScale: 0}
+		view := &interfaces.Resource{
+			Category:         interfaces.ResourceCategoryLogicalView,
+			SchemaDefinition: []*interfaces.Property{field},
+			SourceMetadata:   map[string]any{"columns": []interfaces.TableColumnMeta{column}},
+		}
+		condition := &filter_condition.AndCond{}
+		want := &sqlbuilder.Eq{Left: &sqlbuilder.Column{Name: "active"}, Right: &sqlbuilder.Param{Value: 1}}
+		connector.EXPECT().ConvertFilterCondition(condition, view.SchemaDefinition,
+			map[string]interfaces.TableColumnMeta{"active": column}).Return(want, nil)
+		got, err := cf.ConvertSQLFilterCondition("table", condition, view)
 		require.NoError(t, err)
 		assert.Same(t, want, got)
 	})

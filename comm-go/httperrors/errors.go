@@ -8,12 +8,15 @@ package httperrors
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
-
-	"github.com/bytedance/sonic"
+	"reflect"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 )
 
@@ -111,23 +114,87 @@ func (e *HTTPError) Render() error {
 // to inspect rendering failures; this method returns only JSON encoding errors.
 func (e HTTPError) MarshalJSON() ([]byte, error) {
 	_ = e.Render()
-	return sonic.Marshal(e.BaseError)
+	return jsoncodec.Marshal(e.BaseError)
 }
 
 func (e *HTTPError) Error() string {
-	data, err := e.MarshalJSON()
-	if err != nil {
-		logger.Errorf("serialize HTTP error failed: error_code=%s", e.ErrorCode)
-		return e.ErrorCode
-	}
-	return string(data)
+	rendered := *e
+	_ = rendered.Render()
+	return rendered.BaseError.diagnosticString(&e.BaseError)
 }
 
+// Error formats the error for diagnostics. It may contain internal error text.
 func (e *BaseError) Error() string {
-	data, err := sonic.Marshal(e)
-	if err != nil {
-		logger.Errorf("serialize base error failed: error_code=%s", e.ErrorCode)
-		return e.ErrorCode
+	if e == nil {
+		return "null"
 	}
-	return string(data)
+	return e.diagnosticString(e)
+}
+
+func (e *BaseError) diagnosticString(source *BaseError) string {
+	diagnostic := *e
+	diagnostic.ErrorDetails = diagnosticDetail{
+		value:        e.ErrorDetails,
+		activeErrors: map[*BaseError]struct{}{source: {}},
+	}
+	data, err := jsoncodec.MarshalString(diagnostic)
+	if err == nil {
+		return data
+	}
+
+	failureType := fmt.Sprintf("%T", err)
+	var semanticErr *jsonv2.SemanticError
+	if errors.As(err, &semanticErr) && semanticErr.GoType != nil {
+		failureType = semanticErr.GoType.String()
+	}
+	logger.Errorf("serialize error diagnostic failed: error_code=%s failed_type=%s", e.ErrorCode, failureType)
+	return e.ErrorCode
+}
+
+type diagnosticDetail struct {
+	value        any
+	activeErrors map[*BaseError]struct{}
+}
+
+func (d diagnosticDetail) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return jsonv2.MarshalEncode(enc, d.value, jsonv2.WithMarshalers(jsonv2.MarshalToFunc(d.marshalError)))
+}
+
+// These standard errors return text already built by their constructors.
+// Calling an arbitrary Error method could re-enter diagnostic formatting.
+var diagnosticTextErrorTypes = map[reflect.Type]struct{}{
+	reflect.TypeOf(errors.New("")):                                                     {},
+	reflect.TypeOf(fmt.Errorf("%w", errors.ErrUnsupported)):                            {},
+	reflect.TypeOf(fmt.Errorf("%w; %w", errors.ErrUnsupported, errors.ErrUnsupported)): {},
+}
+
+func (d diagnosticDetail) marshalError(enc *jsontext.Encoder, detail error) error {
+	switch detail := detail.(type) {
+	case *HTTPError:
+		return d.marshalNestedError(enc, &detail.BaseError, detail)
+	case *BaseError:
+		return d.marshalNestedError(enc, detail, nil)
+	}
+	if _, ok := diagnosticTextErrorTypes[reflect.TypeOf(detail)]; ok {
+		return enc.WriteToken(jsontext.String(detail.Error()))
+	}
+	return errors.ErrUnsupported
+}
+
+func (d diagnosticDetail) marshalNestedError(enc *jsontext.Encoder, source *BaseError, httpErr *HTTPError) error {
+	if _, alreadyActive := d.activeErrors[source]; alreadyActive {
+		return enc.WriteToken(jsontext.String(source.ErrorCode))
+	}
+	d.activeErrors[source] = struct{}{}
+	defer delete(d.activeErrors, source)
+
+	nested := *source
+	if httpErr != nil {
+		rendered := *httpErr
+		_ = rendered.Render()
+		nested = rendered.BaseError
+	}
+	nested.ErrorDetails = diagnosticDetail{value: nested.ErrorDetails, activeErrors: d.activeErrors}
+	// The wrapper applies diagnostic formatting to details alone.
+	return jsonv2.MarshalEncode(enc, nested, jsonv2.WithMarshalers(new(jsonv2.Marshalers)))
 }

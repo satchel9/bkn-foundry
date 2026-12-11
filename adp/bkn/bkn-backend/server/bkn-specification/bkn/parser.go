@@ -373,6 +373,16 @@ func parseLogicPropertySubSection(name, content string) *LogicProperty {
 		if currentLabel == "" || len(tableLines) == 0 {
 			return
 		}
+		if currentLabel == "Statement" {
+			if statement, ok := fencedCypherBody(tableLines); ok {
+				if prop.DataSource == nil {
+					prop.DataSource = &ResourceInfo{}
+				}
+				prop.DataSource.Statement = statement
+			}
+			tableLines = nil
+			return
+		}
 		rows := parseTable(tableLines)
 		switch currentLabel {
 		case "Meta":
@@ -383,14 +393,16 @@ func parseLogicPropertySubSection(name, content string) *LogicProperty {
 			}
 		case "Source":
 			if len(rows) > 0 {
-				prop.DataSource = &ResourceInfo{
-					Type:       rows[0]["Source Type"],
-					ID:         rows[0]["Source ID"],
-					Name:       rows[0]["Source Name"],
-					BoxID:      firstNonEmpty(rows[0], "BoxID", "Box ID", "Toolbox ID"),
-					ToolID:     firstNonEmpty(rows[0], "ToolID", "Tool ID"),
-					ResultPath: firstNonEmpty(rows[0], "ResultPath", "Result Path"),
+				// The Statement block may come first; keep what it read.
+				if prop.DataSource == nil {
+					prop.DataSource = &ResourceInfo{}
 				}
+				prop.DataSource.Type = rows[0]["Source Type"]
+				prop.DataSource.ID = rows[0]["Source ID"]
+				prop.DataSource.Name = rows[0]["Source Name"]
+				prop.DataSource.BoxID = firstNonEmpty(rows[0], "BoxID", "Box ID", "Toolbox ID")
+				prop.DataSource.ToolID = firstNonEmpty(rows[0], "ToolID", "Tool ID")
+				prop.DataSource.ResultPath = firstNonEmpty(rows[0], "ResultPath", "Result Path")
 			}
 		case "Parameters":
 			for _, row := range rows {
@@ -432,10 +444,39 @@ func parseLogicPropertySubSection(name, content string) *LogicProperty {
 		// start with a pipe here would drop the tail of a row an old exporter split at a line
 		// break, and parseTable would then join the *next* row onto the open one — losing a
 		// parameter instead of restoring one. parseTable already skips what is not a table.
+		if currentLabel == "Statement" {
+			// Keep the indentation of the statement.
+			tableLines = append(tableLines, line)
+			continue
+		}
 		tableLines = append(tableLines, trimmed)
 	}
 	flush()
 	return prop
+}
+
+// fencedCypherBody returns the text of the first fenced code block among lines, whatever the
+// fence language says: the block under **Statement** holds the statement and nothing else.
+func fencedCypherBody(lines []string) (string, bool) {
+	var body []string
+	inFence := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if inFence {
+				return strings.TrimSpace(strings.Join(body, "\n")), true
+			}
+			inFence = true
+			continue
+		}
+		if inFence {
+			body = append(body, line)
+		}
+	}
+	if inFence {
+		return strings.TrimSpace(strings.Join(body, "\n")), true
+	}
+	return "", false
 }
 
 func parseKeys(sectionText string) (pks []string, dk string, ik string) {
@@ -621,6 +662,18 @@ func parseObjectTypeFile(text string, sourcePath string, opts parseOptions) (*Bk
 		obj.PrimaryKeys = pks
 		obj.DisplayKey = dk
 		obj.IncrementalKey = ik
+	}
+	if opts.eventClasses() {
+		// 3.0 has read the frontmatter as written already; 2.1 reads it here.
+		fm := header.raw
+		if !opts.v3() {
+			if fm, err = parseRawFrontmatter(text); err != nil {
+				return nil, err
+			}
+		}
+		if err := parseObjectTypeKinds(obj, fm, sections); err != nil {
+			return nil, err
+		}
 	}
 	if opts.v3() {
 		if err := parseObjectTypeDeclarationsV3(obj, sections, explicitFalse); err != nil {
@@ -842,6 +895,9 @@ func parseActionTypeFile(text string, sourcePath string, opts parseOptions) (*Bk
 			return nil, specErrorf("Operation Config requires operation_config")
 		}
 		act.OperationConfig = payload.OperationConfig
+		if err := checkActionOperationSpec(act, opts); err != nil {
+			return nil, err
+		}
 	}
 	if s, ok := sections["Bound Object"]; ok {
 		bo, at := parseBoundObject(s)
@@ -878,6 +934,10 @@ func parseActionTypeFile(text string, sourcePath string, opts parseOptions) (*Bk
 	}
 	if s, ok := sections["Schedule"]; ok {
 		act.Schedule = parseSchedule(s)
+		// The Timezone column comes with 2.1: 2.0 reads the schedule as it always did.
+		if act.Schedule != nil && !opts.eventClasses() {
+			act.Schedule.Timezone = ""
+		}
 	}
 	if act.OperationConfig != nil {
 		for index := range act.Parameters {
@@ -1104,6 +1164,7 @@ func parseSchedule(sectionText string) *Schedule {
 	return &Schedule{
 		Type:       r["Type"],
 		Expression: r["Expression"],
+		Timezone:   r["Timezone"],
 	}
 }
 

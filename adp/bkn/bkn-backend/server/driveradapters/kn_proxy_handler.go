@@ -18,6 +18,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 )
 
 func proxyRequestContext(c *gin.Context) (context.Context, string) {
@@ -183,12 +184,24 @@ func (r *restHandler) proxyBranchReadable(ctx context.Context, c *gin.Context, k
 		return true
 	}
 	n, err := strconv.Atoi(strings.TrimPrefix(branch, "v"))
-	if !strings.HasPrefix(branch, "v") || err != nil || n <= 0 || r.kvs == nil {
+	if !strings.HasPrefix(branch, "v") || err != nil || n <= 0 {
 		replyKNVersionError(c, httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_KNVersion_InvalidVersion).
 			WithErrorDetails("a proxy read is for main or a version branch v<N>"))
 		return false
 	}
-	if _, err := r.kvs.ResolveBranch(ctx, knID, interfaces.KNBranchRequest{KNVersion: strconv.Itoa(n)}); err != nil {
+	req := interfaces.KNBranchRequest{KNVersion: strconv.Itoa(n)}
+	if r.versioningEntitled != nil && !r.versioningEntitled() {
+		if _, err := logics.ResolvePublishedBranch(ctx, knID, req); err != nil {
+			replyKNVersionError(c, err)
+			return false
+		}
+		return true
+	}
+	if r.kvs == nil {
+		replyKNVersionError(c, httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_KNVersion_InvalidVersion))
+		return false
+	}
+	if _, err := r.kvs.ResolveBranch(ctx, knID, req); err != nil {
 		replyKNVersionError(c, err)
 		return false
 	}

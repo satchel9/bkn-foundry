@@ -8,6 +8,7 @@ package common
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -16,12 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/fsnotify/fsnotify"
 	libdb "github.com/openbkn-ai/bkn-foundry/comm-go/db"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/hydra"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	libmq "github.com/openbkn-ai/bkn-foundry/comm-go/mq"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel"
@@ -80,7 +82,7 @@ type QueryConfig struct {
 type CatalogHealthCheckConfig struct {
 	// WorkerEnabled only controls periodic checks; it does not disable create/update/manual connection tests.
 	WorkerEnabled bool `mapstructure:"workerEnabled"`
-	// Timeout applies to every connector TestConnection invocation. Durations use Go duration strings.
+	// Timeout limits individual health-check requests issued by Ping or TestConnection.
 	Timeout time.Duration `mapstructure:"timeout"`
 	// CronExpr is the platform default Cron used by inherit-mode Schedules.
 	CronExpr string `mapstructure:"cronExpr"`
@@ -115,7 +117,7 @@ type AppSetting struct {
 	LogSetting          logger.LogSetting         `mapstructure:"log"`
 	OtelSetting         otel.OtelConfig           `mapstructure:"otel"`
 	CryptoSetting       CryptoSetting             `mapstructure:"crypto"`
-	DepServices         map[string]map[string]any `mapstructure:"depServices"`
+	DepServices         map[string]map[string]any `mapstructure:"depServices" json:"-"`
 	RateLimitingSetting RateLimitingConfig        `mapstructure:"rateLimiting"`
 	QuerySetting        QueryConfig               `mapstructure:"query"`
 	CatalogHealthCheck  CatalogHealthCheckConfig  `mapstructure:"catalogHealthCheck"`
@@ -151,13 +153,16 @@ const (
 	bknAgentServiceName            string = "bkn-agent"
 
 	DATA_BASE_NAME string = "openbkn"
+
+	defaultCatalogHealthCheckTimeout = 30 * time.Second
 )
 
 var (
 	appSetting *AppSetting
 	vp         *viper.Viper
 
-	settingOnce sync.Once
+	settingOnce               sync.Once
+	catalogHealthCheckTimeout atomic.Int64
 
 	// Current system time zone
 	APP_LOCATION *time.Location
@@ -165,6 +170,14 @@ var (
 	errBknSafeURLRequired = errors.New("BKN_SAFE_URL is required when authentication is enabled")
 	errBknSafeURLInvalid  = errors.New("BKN_SAFE_URL must be an absolute HTTP or HTTPS URL with a host and without credentials, query, or fragment")
 )
+
+// CatalogHealthCheckTimeout returns the timeout for connector health checks, or 30 seconds by default.
+func CatalogHealthCheckTimeout() time.Duration {
+	if timeout := time.Duration(catalogHealthCheckTimeout.Load()); timeout > 0 {
+		return timeout
+	}
+	return defaultCatalogHealthCheckTimeout
+}
 
 // NewSetting reads the service configuration
 func NewSetting() *AppSetting {
@@ -202,6 +215,7 @@ func loadSetting(vp *viper.Viper) {
 		logger.Fatalf("err:%s\n", err)
 	}
 
+	vp.SetDefault("catalogHealthCheck.timeout", defaultCatalogHealthCheckTimeout)
 	if err := vp.Unmarshal(appSetting); err != nil {
 		logger.Fatalf("err:%s\n", err)
 	}
@@ -259,12 +273,16 @@ func loadSetting(vp *viper.Viper) {
 
 	appSetting.OtelSetting.ServiceName = version.ServerName
 	appSetting.OtelSetting.ServiceVersion = version.ServerVersion
+	catalogHealthCheckTimeout.Store(int64(appSetting.CatalogHealthCheck.Timeout))
 	logger.Infof("ServerName: %s, ServerVersion: %s, Language: %s, GoVersion: %s, GoArch: %s",
 		version.ServerName, version.ServerVersion, version.LanguageGo,
 		version.GoVersion, version.GoArch)
 
-	s, _ := sonic.MarshalString(appSetting)
-	logger.Debug(s)
+	if s, err := jsoncodec.MarshalString(appSetting, json.FormatDurationAsNano(true)); err != nil {
+		logger.Warnf("Failed to encode application settings for debug logging: %v", err)
+	} else {
+		logger.Debug(s)
+	}
 	logger.Infof("Application settings loaded")
 }
 

@@ -9,14 +9,16 @@ package mcp
 import (
 	"embed"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"sync"
 
-	"github.com/bytedance/sonic"
+	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/extension/knversionkit"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/extension/mcptool"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
 
-//go:embed schemas/*.json schemas/*.py schemas/locales/*/*.json schemas/locales/*/*.txt
+//go:embed schemas/*.json schemas/locales/*/*.json schemas/locales/*/*.txt
 var schemasFS embed.FS
 
 // ToolMeta defines tool metadata: the wire identity (name, description) plus
@@ -41,19 +43,9 @@ type ToolMeta struct {
 	Gateway *GatewayCard `json:"gateway,omitempty"`
 }
 
-// GatewayCard is the compact gateway's copy for one tool, kept beside the
-// tool's other metadata so each tool is described in one place. Its short
-// fields let a model choose between neighbouring tools without reading full
-// schemas, its keywords feed search, and its example is the call template
-// describe_native_tool hands out.
-type GatewayCard struct {
-	Summary          string          `json:"summary,omitempty"`
-	UseWhen          string          `json:"use_when,omitempty"`
-	NotFor           string          `json:"not_for,omitempty"`
-	NextStep         string          `json:"next_step,omitempty"`
-	Keywords         []string        `json:"keywords,omitempty"`
-	ExampleArguments json.RawMessage `json:"example_arguments,omitempty"`
-}
+// GatewayCard is the gateway summary of a tool; the shape lives in mcptool so
+// enterprise tools can carry one.
+type GatewayCard = mcptool.GatewayCard
 
 // loadToolMeta loads a tool's metadata from schemas/tools_meta.json.
 func loadToolMeta(toolKey string) ToolMeta {
@@ -76,7 +68,7 @@ var allToolMeta = sync.OnceValue(func() map[string]ToolMeta {
 		panic("cannot read tools_meta.json: " + err.Error())
 	}
 	var meta map[string]ToolMeta
-	if err := sonic.Unmarshal(data, &meta); err != nil {
+	if err := jsoncodec.Unmarshal(data, &meta); err != nil {
 		panic("invalid tools_meta.json: " + err.Error())
 	}
 	return meta
@@ -94,18 +86,13 @@ func loadToolSchemas(toolKey string) (input, output json.RawMessage) {
 	if input, output, ok := lifecycleToolSchemas(toolKey); ok {
 		return input, output
 	}
-	// The PTC tool has no files under schemas/, and the declaration exists in PTC's own locale resource.
-	// The baseline locale is sufficient: callers that require localization go to mcpLocaleBundle.ToolSchemas.
-	if input, output, ok := ptcToolSchemas(loadMCPLocaleBundle(defaultMCPLocale), toolKey); ok {
-		return input, output
-	}
 	path := fmt.Sprintf("schemas/%s.json", toolKey)
 	data, err := schemasFS.ReadFile(path)
 	if err != nil {
 		panic("cannot read " + path + ": " + err.Error())
 	}
 	var wrapper toolSchemaFile
-	if err := sonic.Unmarshal(data, &wrapper); err != nil {
+	if err := jsoncodec.Unmarshal(data, &wrapper); err != nil {
 		panic("invalid " + path + ": " + err.Error())
 	}
 	if len(wrapper.InputSchema) == 0 {
@@ -114,7 +101,7 @@ func loadToolSchemas(toolKey string) (input, output json.RawMessage) {
 	if isBusinessTool(toolKey) {
 		wrapper.InputSchema = offerBKNContext(wrapper.InputSchema)
 	}
-	wrapper.InputSchema = offerKnVersion(wrapper.InputSchema)
+	wrapper.InputSchema = knversionkit.OfferKnVersion(wrapper.InputSchema)
 	return wrapper.InputSchema, wrapper.OutputSchema
 }
 
@@ -170,8 +157,8 @@ func lifecycleToolSchemas(toolKey string) (json.RawMessage, json.RawMessage, boo
 		"type": "object", "properties": properties, "required": required,
 		"additionalProperties": false,
 	}
-	input, _ := sonic.ConfigStd.Marshal(inputSchema)
-	output, _ := sonic.ConfigStd.Marshal(lifecycleOutputSchema(toolKey))
+	input, _ := jsoncodec.Marshal(inputSchema, jsonv2.Deterministic(true))
+	output, _ := jsoncodec.Marshal(lifecycleOutputSchema(toolKey), jsonv2.Deterministic(true))
 	return input, output, true
 }
 
@@ -354,8 +341,8 @@ func businessRefOutputSchema() map[string]any {
 	// It will recursively compare the two sides item by item. If a value is missing, it will be red.
 	return closedSchema(map[string]any{
 		"ref_type": enumSchema(
-			"action_instance", "action_type", "data_resource", "function",
-			"knowledge_network", "logic", "metric", "object_instance",
+			"data_resource",
+			"knowledge_network", "logic", "object_instance",
 			"object_type", "property", "relation_type",
 		),
 		"ref_id":       stringSchema(),
@@ -431,7 +418,7 @@ func extraInputSchema(tool mcptool.ExtraTool) json.RawMessage {
 
 func offerBKNContext(input json.RawMessage) json.RawMessage {
 	var schema map[string]any
-	if err := sonic.Unmarshal(input, &schema); err != nil {
+	if err := jsoncodec.Unmarshal(input, &schema); err != nil {
 		panic("invalid business tool input schema: " + err.Error())
 	}
 	properties, _ := schema["properties"].(map[string]any)
@@ -446,12 +433,12 @@ func offerBKNContext(input json.RawMessage) json.RawMessage {
 	}
 	for _, value := range required {
 		if value == "bkn_context" {
-			raw, _ := sonic.ConfigStd.Marshal(schema)
+			raw, _ := jsoncodec.Marshal(schema, jsonv2.Deterministic(true))
 			return raw
 		}
 	}
 	schema["required"] = append(required, "bkn_context")
-	raw, err := sonic.ConfigStd.Marshal(schema)
+	raw, err := jsoncodec.Marshal(schema, jsonv2.Deterministic(true))
 	if err != nil {
 		panic("marshal business tool input schema: " + err.Error())
 	}
@@ -509,7 +496,7 @@ func bknContextInputSchema() map[string]any {
 								"value itself except: knowledge_network=kn, object_type=object, "+
 								"relation_type=relation, data_resource=resource.",
 							"knowledge_network", "object_type", "object_instance", "property", "relation_type",
-							"data_resource", "metric", "logic", "function", "action_type", "action_instance",
+							"data_resource", "logic",
 						),
 						"ref_id": describedStringSchema(
 							"Canonical colon-separated id: the prefix ref_type requires, then, for every kind " +

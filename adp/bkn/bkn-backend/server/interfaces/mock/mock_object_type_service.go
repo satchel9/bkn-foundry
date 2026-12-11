@@ -74,6 +74,20 @@ func (mr *MockObjectTypeServiceMockRecorder) CheckObjectTypeExistByName(ctx, knI
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckObjectTypeExistByName", reflect.TypeOf((*MockObjectTypeService)(nil).CheckObjectTypeExistByName), ctx, knID, branch, otName)
 }
 
+// CheckOverwriteDeclarations mocks base method.
+func (m *MockObjectTypeService) CheckOverwriteDeclarations(ctx context.Context, knID, branch string, objectTypes []*interfaces.ObjectType, mode string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CheckOverwriteDeclarations", ctx, knID, branch, objectTypes, mode)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CheckOverwriteDeclarations indicates an expected call of CheckOverwriteDeclarations.
+func (mr *MockObjectTypeServiceMockRecorder) CheckOverwriteDeclarations(ctx, knID, branch, objectTypes, mode any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckOverwriteDeclarations", reflect.TypeOf((*MockObjectTypeService)(nil).CheckOverwriteDeclarations), ctx, knID, branch, objectTypes, mode)
+}
+
 // CreateObjectTypes mocks base method.
 func (m *MockObjectTypeService) CreateObjectTypes(ctx context.Context, tx *sql.Tx, objectTypes []*interfaces.ObjectType, mode string, needCreateConceptGroupRelation, strictMode bool) ([]string, error) {
 	m.ctrl.T.Helper()
@@ -177,6 +191,21 @@ func (mr *MockObjectTypeServiceMockRecorder) GetObjectTypeIDsByKnID(ctx, knID, b
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectTypeIDsByKnID", reflect.TypeOf((*MockObjectTypeService)(nil).GetObjectTypeIDsByKnID), ctx, knID, branch)
 }
 
+// GetObjectTypeMappingSchema mocks base method.
+func (m *MockObjectTypeService) GetObjectTypeMappingSchema(ctx context.Context, knID, branch, otID string) (*interfaces.ObjectTypeMappingSchema, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetObjectTypeMappingSchema", ctx, knID, branch, otID)
+	ret0, _ := ret[0].(*interfaces.ObjectTypeMappingSchema)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetObjectTypeMappingSchema indicates an expected call of GetObjectTypeMappingSchema.
+func (mr *MockObjectTypeServiceMockRecorder) GetObjectTypeMappingSchema(ctx, knID, branch, otID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObjectTypeMappingSchema", reflect.TypeOf((*MockObjectTypeService)(nil).GetObjectTypeMappingSchema), ctx, knID, branch, otID)
+}
+
 // GetObjectTypeSampleData mocks base method.
 func (m *MockObjectTypeService) GetObjectTypeSampleData(ctx context.Context, knID, branch, otID string, query interfaces.ObjectTypeSampleDataQueryParams) (*interfaces.ObjectTypeSampleData, error) {
 	m.ctrl.T.Helper()
@@ -268,6 +297,21 @@ func (mr *MockObjectTypeServiceMockRecorder) ListObjectTypes(ctx, tx, query any)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListObjectTypes", reflect.TypeOf((*MockObjectTypeService)(nil).ListObjectTypes), ctx, tx, query)
 }
 
+// SearchObjectTypeProperties mocks base method.
+func (m *MockObjectTypeService) SearchObjectTypeProperties(ctx context.Context, query *interfaces.PropertySearchQuery) (*interfaces.PropertySearchResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SearchObjectTypeProperties", ctx, query)
+	ret0, _ := ret[0].(*interfaces.PropertySearchResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SearchObjectTypeProperties indicates an expected call of SearchObjectTypeProperties.
+func (mr *MockObjectTypeServiceMockRecorder) SearchObjectTypeProperties(ctx, query any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SearchObjectTypeProperties", reflect.TypeOf((*MockObjectTypeService)(nil).SearchObjectTypeProperties), ctx, query)
+}
+
 // SearchObjectTypes mocks base method.
 func (m *MockObjectTypeService) SearchObjectTypes(ctx context.Context, query *interfaces.ConceptsQuery) (interfaces.ObjectTypes, error) {
 	m.ctrl.T.Helper()
@@ -284,17 +328,17 @@ func (mr *MockObjectTypeServiceMockRecorder) SearchObjectTypes(ctx, query any) *
 }
 
 // UpdateDataProperties mocks base method.
-func (m *MockObjectTypeService) UpdateDataProperties(ctx context.Context, objectType *interfaces.ObjectType, dataProperties []*interfaces.DataProperty) error {
+func (m *MockObjectTypeService) UpdateDataProperties(ctx context.Context, objectType *interfaces.ObjectType, dataProperties []*interfaces.DataProperty, strictMode bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateDataProperties", ctx, objectType, dataProperties)
+	ret := m.ctrl.Call(m, "UpdateDataProperties", ctx, objectType, dataProperties, strictMode)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // UpdateDataProperties indicates an expected call of UpdateDataProperties.
-func (mr *MockObjectTypeServiceMockRecorder) UpdateDataProperties(ctx, objectType, dataProperties any) *gomock.Call {
+func (mr *MockObjectTypeServiceMockRecorder) UpdateDataProperties(ctx, objectType, dataProperties, strictMode any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDataProperties", reflect.TypeOf((*MockObjectTypeService)(nil).UpdateDataProperties), ctx, objectType, dataProperties)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateDataProperties", reflect.TypeOf((*MockObjectTypeService)(nil).UpdateDataProperties), ctx, objectType, dataProperties, strictMode)
 }
 
 // UpdateObjectType mocks base method.
@@ -323,18 +367,4 @@ func (m *MockObjectTypeService) ValidateObjectTypes(ctx context.Context, knID, b
 func (mr *MockObjectTypeServiceMockRecorder) ValidateObjectTypes(ctx, knID, branch, objectTypes, strictMode, batch, mode any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateObjectTypes", reflect.TypeOf((*MockObjectTypeService)(nil).ValidateObjectTypes), ctx, knID, branch, objectTypes, strictMode, batch, mode)
-}
-
-// CheckOverwriteDeclarations mocks base method.
-func (m *MockObjectTypeService) CheckOverwriteDeclarations(ctx context.Context, knID, branch string, objectTypes []*interfaces.ObjectType, mode string) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CheckOverwriteDeclarations", ctx, knID, branch, objectTypes, mode)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// CheckOverwriteDeclarations indicates an expected call of CheckOverwriteDeclarations.
-func (mr *MockObjectTypeServiceMockRecorder) CheckOverwriteDeclarations(ctx, knID, branch, objectTypes, mode any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CheckOverwriteDeclarations", reflect.TypeOf((*MockObjectTypeService)(nil).CheckOverwriteDeclarations), ctx, knID, branch, objectTypes, mode)
 }

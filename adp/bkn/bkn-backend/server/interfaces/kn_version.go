@@ -10,8 +10,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
-
-	"github.com/google/uuid"
+	"uuid"
 )
 
 // Reserved branches of a versioned network: the draft, and one immutable branch per version.
@@ -113,7 +112,7 @@ type KNVersioningView struct {
 	RunningVersion  int          `json:"running_version"`
 	PreviousVersion int          `json:"previous_version"`
 	FullHistory     bool         `json:"full_history"`
-	Draft           *KNDraftView `json:"draft,omitempty"`
+	Draft           *KNDraftView `json:"draft,omitzero"`
 }
 
 type KNDraftView struct {
@@ -183,7 +182,7 @@ type KNVersion struct {
 	DraftRevision int64            `json:"draft_revision"`
 	IndexBuild    string           `json:"-"`
 	Notes         string           `json:"notes"`
-	Source        *KNVersionSource `json:"source,omitempty"`
+	Source        *KNVersionSource `json:"source,omitzero"`
 	Publisher     AccountInfo      `json:"publisher"`
 	PublishTime   int64            `json:"publish_time"`
 	StatusBy      AccountInfo      `json:"status_by"`
@@ -267,7 +266,7 @@ const KNProblemBrokenReference = "broken_reference"
 
 type KNPublishResult struct {
 	*KNVersion
-	PurgedVersion int `json:"purged_version,omitempty"`
+	PurgedVersion int `json:"purged_version,omitzero"`
 	// Warnings never fail the publish; PublishedMetrics are the metric versions it made live.
 	Warnings         []*KNPublishWarning `json:"warnings,omitempty"`
 	PublishedMetrics []*MetricVersionRef `json:"published_metrics,omitempty"`
@@ -357,6 +356,30 @@ type KNResolvedBranch struct {
 	RunningVersion int
 }
 
+// Reported returns what a read of this branch reports about the version it read: the
+// version (X-Kn-Version), the draft revision when the draft of a versioned network is read
+// (X-Kn-Draft-Revision) and the running version of a versioned network (X-Kn-Running-Version).
+// Each is empty when not reported.
+func (r *KNResolvedBranch) Reported() (version, draftRevision, running string) {
+	if r == nil {
+		return "", "", ""
+	}
+	version = r.Version
+	if r.Branch == DRAFT_BRANCH && r.Versioned {
+		draftRevision = strconv.FormatInt(r.DraftRevision, 10)
+	}
+	if r.Versioned && r.RunningVersion > 0 {
+		running = strconv.Itoa(r.RunningVersion)
+	}
+	return version, draftRevision, running
+}
+
+// ChecksReadEnd reports whether a read of this branch must be checked once it has finished:
+// a version or the draft of a versioned network can be purged or written meanwhile.
+func (r *KNResolvedBranch) ChecksReadEnd() bool {
+	return r != nil && r.Versioned && r.Version != ""
+}
+
 // KNVersionService manages the versions of knowledge networks.
 type KNVersionService interface {
 	// ResolveBranch maps a request's branch and kn_version to the storage branch (design §10).
@@ -436,6 +459,8 @@ type KNVersionAccess interface {
 	TouchDefinitionRevision(ctx context.Context, tx *sql.Tx, kind, knID, branch, id string) error
 	// DefinitionRevisions returns the revisions of the given definitions by id.
 	DefinitionRevisions(ctx context.Context, kind, knID, branch string, ids []string) (map[string]string, error)
+	// DefinitionRevisionsInTx reads the revisions under the caller's transaction.
+	DefinitionRevisionsInTx(ctx context.Context, tx *sql.Tx, kind, knID, branch string, ids []string) (map[string]string, error)
 }
 
 // Kinds of definitions that carry a revision, the value compared with If-Match.
@@ -451,7 +476,7 @@ const (
 
 // NewDefinitionRevision returns a new revision for an inserted or changed definition.
 func NewDefinitionRevision() string {
-	return strings.ReplaceAll(uuid.NewString(), "-", "")
+	return strings.ReplaceAll(uuid.NewV7().String(), "-", "")
 }
 
 // Revisioned is a definition whose revision is returned on reads.

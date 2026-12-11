@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"math"
+	"slices"
 
 	bknsdk "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/bkn-specification/bkn"
 	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
@@ -65,9 +66,11 @@ func ToADPObjectType(knID string, branch string, bknObj *bknsdk.BknObjectType) *
 		},
 		Aliases:   interfaces.NormalizeAliases(bknObj.Aliases),
 		Lifecycle: toADPLifecycle(bknObj.Lifecycle),
+		Kinds:     slices.Clone(bknObj.Kinds),
 		KNID:      knID,
 		Branch:    branch,
 	}
+	adpObj.Event = ToADPEvent(bknObj.Event)
 
 	// Convert DataSource.
 	if bknObj.DataSource != nil {
@@ -98,6 +101,7 @@ func ToADPObjectType(knID string, branch string, bknObj *bknsdk.BknObjectType) *
 				BoxID:      lp.DataSource.BoxID,
 				ToolID:     lp.DataSource.ToolID,
 				ResultPath: lp.DataSource.ResultPath,
+				Statement:  lp.DataSource.Statement,
 			}
 		}
 
@@ -138,6 +142,7 @@ func ToBKNObjectType(adpObj *interfaces.ObjectType) *bknsdk.BknObjectType {
 			Tags:      adpObj.Tags,
 			Aliases:   adpObj.Aliases,
 			Lifecycle: toBKNLifecycle(adpObj.Lifecycle),
+			Kinds:     slices.Clone(adpObj.Kinds),
 		},
 		Summary:        bknsdk.ExtractSummary(adpObj.Comment),
 		Description:    adpObj.Comment,
@@ -145,6 +150,7 @@ func ToBKNObjectType(adpObj *interfaces.ObjectType) *bknsdk.BknObjectType {
 		DisplayKey:     adpObj.DisplayKey,
 		IncrementalKey: adpObj.IncrementalKey,
 	}
+	bknObj.Event = ToBKNEvent(adpObj.Event)
 
 	// Convert DataSource.
 	if adpObj.DataSource != nil {
@@ -175,6 +181,7 @@ func ToBKNObjectType(adpObj *interfaces.ObjectType) *bknsdk.BknObjectType {
 				BoxID:      adpLP.DataSource.BoxID,
 				ToolID:     adpLP.DataSource.ToolID,
 				ResultPath: adpLP.DataSource.ResultPath,
+				Statement:  adpLP.DataSource.Statement,
 			}
 		}
 
@@ -412,6 +419,7 @@ func ToADPActionType(knID string, branch string, bknAction *bknsdk.BknActionType
 		adpAction.OperationConfig = &interfaces.ActionOperationConfig{
 			Type: cfg.Type, RelationTypeID: cfg.RelationTypeID, RelationOperation: cfg.RelationOperation,
 			AnchorRole: cfg.AnchorRole, OtherObjectCondition: toADPActionCondCfg(cfg.OtherObjectCondition),
+			EventClass: cfg.EventClass, Targets: toADPEventTargets(cfg.Targets),
 		}
 	}
 	for _, ic := range bknAction.ImpactContracts {
@@ -469,6 +477,7 @@ func ToADPActionType(knID string, branch string, bknAction *bknsdk.BknActionType
 		adpAction.Schedule = interfaces.Schedule{
 			Type:       bknAction.Schedule.Type,
 			Expression: bknAction.Schedule.Expression,
+			Timezone:   bknAction.Schedule.Timezone,
 		}
 	}
 
@@ -503,6 +512,7 @@ func ToBKNActionType(adpAction *interfaces.ActionType) *bknsdk.BknActionType {
 		bknAction.OperationConfig = &bknsdk.ActionOperationConfig{
 			Type: cfg.Type, RelationTypeID: cfg.RelationTypeID, RelationOperation: cfg.RelationOperation,
 			AnchorRole: cfg.AnchorRole, OtherObjectCondition: toBKNActionCondCfg(cfg.OtherObjectCondition),
+			EventClass: cfg.EventClass, Targets: toBKNEventTargets(cfg.Targets),
 		}
 	}
 	for _, ic := range adpAction.ImpactContracts {
@@ -562,10 +572,75 @@ func ToBKNActionType(adpAction *interfaces.ActionType) *bknsdk.BknActionType {
 		bknAction.Schedule = &bknsdk.Schedule{
 			Type:       adpAction.Schedule.Type,
 			Expression: adpAction.Schedule.Expression,
+			Timezone:   adpAction.Schedule.Timezone,
 		}
 	}
+	// The execution subject, the rule version and the trial of a recognition action are the
+	// platform's: a package does not carry them.
 
 	return bknAction
+}
+
+// toADPEventTargets converts the targets of a recognition action.
+func toADPEventTargets(targets *bknsdk.ActionEventTargets) *interfaces.ActionEventTargets {
+	if targets == nil {
+		return nil
+	}
+	converted := &interfaces.ActionEventTargets{}
+	if c := targets.Cypher; c != nil {
+		converted.Cypher = &interfaces.ActionCypherTargets{Query: c.Query, Parameters: toADPTargetParameters(c.Parameters)}
+	}
+	if f := targets.Function; f != nil {
+		converted.Function = &interfaces.ActionFunctionTargets{BoxID: f.BoxID, ToolID: f.ToolID,
+			Parameters: toADPTargetParameters(f.Parameters)}
+	}
+	if m := targets.Metric; m != nil {
+		converted.Metric = &interfaces.ActionMetricTargets{MetricID: m.MetricID, Version: m.Version,
+			Operator: m.Operator, Value: m.Value, SubjectKey: m.SubjectKey}
+	}
+	return converted
+}
+
+func toADPTargetParameters(parameters map[string]bknsdk.ActionTargetParameter) map[string]interfaces.ActionTargetParameter {
+	if parameters == nil {
+		return nil
+	}
+	converted := make(map[string]interfaces.ActionTargetParameter, len(parameters))
+	for name, p := range parameters {
+		converted[name] = interfaces.ActionTargetParameter{ValueFrom: p.ValueFrom, Value: p.Value}
+	}
+	return converted
+}
+
+// toBKNEventTargets converts the targets of a recognition action.
+func toBKNEventTargets(targets *interfaces.ActionEventTargets) *bknsdk.ActionEventTargets {
+	if targets == nil {
+		return nil
+	}
+	converted := &bknsdk.ActionEventTargets{}
+	if c := targets.Cypher; c != nil {
+		converted.Cypher = &bknsdk.ActionCypherTargets{Query: c.Query, Parameters: toBKNTargetParameters(c.Parameters)}
+	}
+	if f := targets.Function; f != nil {
+		converted.Function = &bknsdk.ActionFunctionTargets{BoxID: f.BoxID, ToolID: f.ToolID,
+			Parameters: toBKNTargetParameters(f.Parameters)}
+	}
+	if m := targets.Metric; m != nil {
+		converted.Metric = &bknsdk.ActionMetricTargets{MetricID: m.MetricID, Version: m.Version,
+			Operator: m.Operator, Value: m.Value, SubjectKey: m.SubjectKey}
+	}
+	return converted
+}
+
+func toBKNTargetParameters(parameters map[string]interfaces.ActionTargetParameter) map[string]bknsdk.ActionTargetParameter {
+	if parameters == nil {
+		return nil
+	}
+	converted := make(map[string]bknsdk.ActionTargetParameter, len(parameters))
+	for name, p := range parameters {
+		converted[name] = bknsdk.ActionTargetParameter{ValueFrom: p.ValueFrom, Value: p.Value}
+	}
+	return converted
 }
 
 // ToADPRiskType converts a BKN RiskType to an ADP RiskType.
@@ -926,4 +1001,100 @@ func ValueTypeReferences(objectTypes []*interfaces.ObjectType, vtID string) []in
 		}
 	}
 	return refs
+}
+
+// ValueTypeReferenceCounts counts, per value type id, the data properties of objectTypes whose
+// constraints name it. A value type nothing names is absent.
+func ValueTypeReferenceCounts(objectTypes []*interfaces.ObjectType) map[string]int {
+	counts := map[string]int{}
+	for _, ot := range objectTypes {
+		if ot == nil {
+			continue
+		}
+		for _, p := range ot.DataProperties {
+			if p != nil && p.Constraints != nil && p.Constraints.ValueType != "" {
+				counts[p.Constraints.ValueType]++
+			}
+		}
+	}
+	return counts
+}
+
+// ToBKNEvent is the event configuration of an event class as the specification has it, which its
+// checks read; nil for nil.
+func ToBKNEvent(event *interfaces.ObjectTypeEvent) *bknsdk.ObjectTypeEvent {
+	if event == nil {
+		return nil
+	}
+	spec := &bknsdk.ObjectTypeEvent{
+		Source:       event.Source,
+		Subject:      event.Subject,
+		Severity:     event.Severity,
+		MergeHours:   event.MergeHours,
+		HandlingNote: event.HandlingNote,
+	}
+	for _, handling := range event.Handlings {
+		spec.Handlings = append(spec.Handlings, bknsdk.EventHandling{
+			ActionTypeID: handling.ActionTypeID, Mode: handling.Mode, Parameters: toBKNHandlingParameters(handling.Parameters),
+		})
+	}
+	if escalation := event.Escalation; escalation != nil {
+		spec.Escalation = &bknsdk.EventEscalation{AfterHours: escalation.AfterHours, Severity: escalation.Severity}
+		if action := escalation.Action; action != nil {
+			spec.Escalation.Action = &bknsdk.EventEscalationAction{
+				ActionTypeID: action.ActionTypeID, Parameters: toBKNHandlingParameters(action.Parameters),
+			}
+		}
+	}
+	return spec
+}
+
+// ToADPEvent is the event configuration of an event class as the platform keeps it; nil for nil.
+func ToADPEvent(spec *bknsdk.ObjectTypeEvent) *interfaces.ObjectTypeEvent {
+	if spec == nil {
+		return nil
+	}
+	event := &interfaces.ObjectTypeEvent{
+		Source:       spec.Source,
+		Subject:      spec.Subject,
+		Severity:     spec.Severity,
+		MergeHours:   spec.MergeHours,
+		HandlingNote: spec.HandlingNote,
+	}
+	for _, handling := range spec.Handlings {
+		event.Handlings = append(event.Handlings, interfaces.ObjectTypeEventHandling{
+			ActionTypeID: handling.ActionTypeID, Mode: handling.Mode, Parameters: toADPHandlingParameters(handling.Parameters),
+		})
+	}
+	if escalation := spec.Escalation; escalation != nil {
+		event.Escalation = &interfaces.ObjectTypeEventEscalation{AfterHours: escalation.AfterHours, Severity: escalation.Severity}
+		if action := escalation.Action; action != nil {
+			event.Escalation.Action = &interfaces.ObjectTypeEventEscalationAction{
+				ActionTypeID: action.ActionTypeID, Parameters: toADPHandlingParameters(action.Parameters),
+			}
+		}
+	}
+	return event
+}
+
+func toBKNHandlingParameters(parameters map[string]interfaces.ObjectTypeEventHandlingParameter) map[string]bknsdk.EventHandlingParameter {
+	if len(parameters) == 0 {
+		return nil
+	}
+	converted := make(map[string]bknsdk.EventHandlingParameter, len(parameters))
+	for name, parameter := range parameters {
+		converted[name] = bknsdk.EventHandlingParameter{ValueFrom: parameter.ValueFrom, Value: parameter.Value}
+	}
+	return converted
+}
+
+func toADPHandlingParameters(parameters map[string]bknsdk.EventHandlingParameter) map[string]interfaces.ObjectTypeEventHandlingParameter {
+	if len(parameters) == 0 {
+		return nil
+	}
+	converted := make(map[string]interfaces.ObjectTypeEventHandlingParameter, len(parameters))
+	for name, parameter := range parameters {
+		converted[name] = interfaces.ObjectTypeEventHandlingParameter{ValueFrom: parameter.ValueFrom, Value: parameter.Value}
+	}
+	return converted
 }

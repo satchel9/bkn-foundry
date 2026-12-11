@@ -25,7 +25,7 @@
       },
       "condition": {
         "type": "object",
-        "description": "过滤条件。operation 必填。比较算子配 field + value + value_from（value 与 value_from 必须同时出现，value_from 仅支持 const）；逻辑算子（and/or）配 sub_conditions 递归嵌套同结构条件。无过滤条件时可整体省略 condition。\n算子分两类，判断依据不同：\n① 比较算子按属性 type 自行判断，不会出现在 condition_operations 里。字符串类（string/keyword/text）：== != in not_in > >= < <= like not_like regex；数值/日期时间类：== != in not_in > >= < <= range out_range（不支持 like/regex）；exist / not_exist 任意类型可用，且不带 value。text 字段走本地索引时，== / != / in / not_in 使用 keyword 子字段；新保存或重新保存的表资源配置会自动补齐。旧配置未重新保存时，构建会被拒并提示重新保存；旧索引查询若缺 keyword 也会返回 400，按提示重新保存配置后新建构建任务，或改用 match。默认 keyword 的 ignore_above 为 256，超过此长度的精确比较会返回 400。\n② 索引算子以属性的 condition_operations 为准：含 match 才能全文匹配，含 knn 才能向量检索——它们取决于绑定资源上这个字段建没建全文/向量索引，从 type 推不出来。search_schema / search_instance 把共用的那份列表提到对象类的 index_operations，属性上写 indexed=true；能力与对象类不同的属性才自带 condition_operations（get_object_types 始终逐属性给全量）。两个键都没有才说明该字段没建索引，而没建索引不代表它不能过滤。condition_operations 里的 multi_match 只是「建了全文索引」的标记，本工具不支持该算子，用 match。\nvalue 形状：单值算子用单值；in / not_in 用数组；range 用 [min, max]，两端都闭；out_range 同样用 [min, max]，排除这个闭区间；exist / not_exist 不传 value。knn 另需 limit_key=k + limit_value=<近邻数>。\nlike/not_like 使用完整 SQL LIKE 模式：foo 只匹配完整值，%foo% 匹配包含 foo 的值，_ 匹配一个字符；\\%、\\_、\\\\ 分别匹配字面量 %、_、反斜杠；末尾孤立的反斜杠无效。regex 的锚定随资源存储而变：索引路径是整串全匹配，表类资源翻成不加锚的 SQL 正则（MariaDB `REGEXP`、PostgreSQL `~`）是搜索语义，所以「包含」一律写 .*词.*（两条路都成立）。字符串比较是否区分大小写同样由存储决定：索引路径区分，表类资源随列的排序规则（常见的 utf8mb4_*_ci 不区分），== / like / regex 都受影响，别拿大小写当筛选条件。",
+        "description": "过滤条件。operation 必填。比较算子配 field + value + value_from（value 与 value_from 必须同时出现，value_from 仅支持 const）；逻辑算子（and/or）配 sub_conditions 递归嵌套同结构条件。无过滤条件时可整体省略 condition。\n算子分两类，判断依据不同：\n① 比较算子按属性 type 自行判断，不会出现在 condition_operations 里。字符串类（string/keyword/text）：== != in not_in > >= < <= like not_like regex；数值/日期时间类：== != in not_in > >= < <= range out_range（不支持 like/regex）；exist / not_exist 任意类型可用，且不带 value。text 字段走本地索引时，== / != / in / not_in 使用 keyword 子字段；新保存或重新保存的表资源配置会自动补齐。旧配置未重新保存时，构建会被拒并提示重新保存；旧索引查询若缺 keyword 也会返回 400，按提示重新保存配置后新建构建任务，或改用 match。默认 keyword 的 ignore_above 为 256，超过此长度的精确比较会返回 400。\n② 索引算子以属性的 condition_operations 为准：含 match 才能全文匹配，含 knn 才能向量检索——它们取决于绑定资源上这个字段建没建全文/向量索引，从 type 推不出来。search_schema / search_instance 把共用的那份列表提到对象类的 index_operations，属性上写 indexed=true；能力与对象类不同的属性才自带 condition_operations（get_object_types 始终逐属性给全量）。两个键都没有才说明该字段没建索引，而没建索引不代表它不能过滤；标了 filterable=false 的属性除外：数据源能返回它，但拒绝按它过滤，条件里不要写它，取回值后再比对。condition_operations 里的 multi_match 只是「建了全文索引」的标记，本工具不支持该算子，用 match。\nvalue 形状：单值算子用单值；in / not_in 用数组；range 用 [min, max]，两端都闭；out_range 同样用 [min, max]，排除这个闭区间；exist / not_exist 不传 value。knn 另需 limit_key=k + limit_value=<近邻数>。\nlike/not_like 使用完整 SQL LIKE 模式：foo 只匹配完整值，%foo% 匹配包含 foo 的值，_ 匹配一个字符；\\%、\\_、\\\\ 分别匹配字面量 %、_、反斜杠；末尾孤立的反斜杠无效。regex 的锚定随资源存储而变：索引路径是整串全匹配，表类资源翻成不加锚的 SQL 正则（MariaDB `REGEXP`、PostgreSQL `~`）是搜索语义，所以「包含」一律写 .*词.*（两条路都成立）。字符串比较是否区分大小写同样由存储决定：索引路径区分，表类资源随列的排序规则（常见的 utf8mb4_*_ci 不区分），== / like / regex 都受影响，别拿大小写当筛选条件。",
         "required": [
           "operation"
         ],
@@ -135,7 +135,7 @@
             },
             "op": {
               "type": "string",
-              "description": "比较算子：按属性 type 判断（字符串类才有 like/not_like/regex）；match 需该属性的 condition_operations 含 match，或该属性 indexed=true 且对象类的 index_operations 含 match。text 字段的 == / != / in / not_in 依赖 keyword；若 400 提示缺失，需重新保存资源配置并新建构建任务，或改用 match。默认 keyword 的 ignore_above 为 256，超长值不可精确比较。like/not_like 使用完整 SQL LIKE 模式：foo 只匹配完整值，%foo% 匹配包含 foo 的值，_ 匹配一个字符；\\%、\\_、\\\\ 分别匹配字面量 %、_、反斜杠；末尾孤立的反斜杠无效。regex 的锚定与大小写敏感性随资源存储而变（「包含」写 .*词.*）",
+              "description": "比较算子：按属性 type 判断（字符串类才有 like/not_like/regex；filterable=false 的属性一个都不能用）；match 需该属性的 condition_operations 含 match，或该属性 indexed=true 且对象类的 index_operations 含 match。text 字段的 == / != / in / not_in 依赖 keyword；若 400 提示缺失，需重新保存资源配置并新建构建任务，或改用 match。默认 keyword 的 ignore_above 为 256，超长值不可精确比较。like/not_like 使用完整 SQL LIKE 模式：foo 只匹配完整值，%foo% 匹配包含 foo 的值，_ 匹配一个字符；\\%、\\_、\\\\ 分别匹配字面量 %、_、反斜杠；末尾孤立的反斜杠无效。regex 的锚定与大小写敏感性随资源存储而变（「包含」写 .*词.*）",
               "enum": [
                 "==",
                 "!=",
@@ -217,13 +217,21 @@
           "additionalProperties": false
         }
       },
+      "paging_mode": {
+        "type": "string",
+        "enum": [
+          "single",
+          "cursor"
+        ],
+        "description": "省略或指定 single 时只查一页。要用游标翻页，首屏和续页都指定 cursor。"
+      },
       "cursor": {
         "type": "string",
-        "description": "不透明游标：将上一次响应返回的 cursor 原样传入以获取下一页；首次查询不传。仅支持顺序翻页。"
+        "description": "续页时使用上次响应返回的不透明 cursor。必须指定 paging_mode=cursor，并沿用首屏的查询参数。首次查询留空。"
       },
       "offset": {
         "type": "integer",
-        "description": "偏移翻页（资源/vega 表源路径）：跳过前 N 条，支持跳到任意页。与 cursor 互斥。"
+        "description": "首屏读取的起始偏移。游标续页时沿用首屏的 offset。"
       },
       "properties": {
         "type": "array",
@@ -240,11 +248,28 @@
   },
   "output_schema": {
     "type": "object",
+    "required": [
+      "is_sorted"
+    ],
     "properties": {
       "query_source": {
         "type": "string",
-        "enum": ["local_index", "source"],
+        "enum": [
+          "local_index",
+          "source"
+        ],
         "description": "Vega 实际查询来源：local_index 表示资源本地索引，source 表示数据源；未执行资源查询时省略。该字段不用于决定分页，续页应使用 cursor。"
+      },
+      "is_sorted": {
+        "type": "boolean",
+        "description": "资源报告已排序时为 true。未报告排序状态或绑定 API 资源时为 false。"
+      },
+      "warnings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Vega 返回的查询警告。API 资源收到非空 sort 时会说明排序请求已被忽略。"
       },
       "datas": {
         "type": "array",
@@ -253,7 +278,12 @@
           "type": "object",
           "properties": {
             "_display": {
-              "type": ["string", "number", "boolean", "null"],
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ],
               "description": "给人看的展示名，由服务端按对象类的展示字段挑出；类型随展示字段而变（数值、布尔或日期等字符串），该行展示字段为空时为 null。"
             },
             "_instance_id": {
@@ -274,16 +304,20 @@
         "type": "object",
         "additionalProperties": {
           "type": "string",
-          "enum": ["schema", "masked", "full"]
+          "enum": [
+            "schema",
+            "masked",
+            "full"
+          ]
         }
       },
       "total_count": {
         "type": "integer",
-        "description": "满足过滤条件的实例总数，不受 limit 限制。判断「一共有多少条」读它，不要靠翻页累加。零命中时是 0（有值），不是字段缺失。字段缺失表示服务端本次没有计算总数——用 cursor 翻页时第二页起即如此，此时不能推断为 0，要总数就回到不带 cursor 的首次查询。"
+        "description": "取得总数时返回满足过滤条件的实例总数，不受 limit 限制。已确认零命中时返回 0，未取得时省略。"
       },
       "cursor": {
         "type": "string",
-        "description": "下一页不透明游标：非空时作为下次请求的 cursor 原样传入；为空表示已无更多数据。"
+        "description": "游标模式下的下一页不透明游标。续页保持 paging_mode=cursor 并原样回传。单页模式或游标查询结束时省略。"
       },
       "permission_guidance": {
         "type": "object",
@@ -297,11 +331,21 @@
             "type": "object",
             "description": "受限的对象类。name 仅在当前账号可查看该对象类定义时给出。",
             "properties": {
-              "type": {"type": "string"},
-              "id": {"type": "string"},
-              "kn_id": {"type": "string"},
-              "ot_id": {"type": "string"},
-              "name": {"type": "string"}
+              "type": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "kn_id": {
+                "type": "string"
+              },
+              "ot_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
             }
           },
           "shortfalls": {
@@ -312,11 +356,25 @@
               "properties": {
                 "scope": {
                   "type": "string",
-                  "enum": ["grant", "row_filter", "property_grants"],
+                  "enum": [
+                    "grant",
+                    "row_filter",
+                    "property_grants"
+                  ],
                   "description": "property_grants：properties 中的字段拿不到原始值（已脱敏或只可见字段名）；row_filter：行访问范围收窄了结果，结果可能不完整，但不代表一定缺数据；grant：缺少基础操作权限。"
                 },
-                "operations": {"type": "array", "items": {"type": "string"}},
-                "properties": {"type": "array", "items": {"type": "string"}},
+                "operations": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "properties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "request_permission_url": {
                   "type": "string",
                   "description": "Studio 权限申请地址。以 http 开头时可直接给用户点击；以 / 开头时是相对 Studio 所在主机的路径，不要自行拼接域名，请用户在 BKN Studio 中打开。没有此字段时请用户联系管理员。"

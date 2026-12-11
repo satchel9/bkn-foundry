@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics"
@@ -219,20 +220,209 @@ func TestBatchBuildWorkerHandleTask(t *testing.T) {
 		task := workerTestFullTask(t, resource)
 		task.ExecuteType = interfaces.BuildTaskExecuteTypeIncremental
 		task.IndexName = resource.LocalIndexName
-		task.Status = interfaces.BuildTaskStatusPending
+		task.Status = interfaces.BuildTaskStatusRunning
 		lim.EXPECT().CheckIndexExist(gomock.Any(), buildIndexName("r1", "old-task")).
 			Return(false, errors.New("opensearch unavailable"))
 		bts.EXPECT().InternalMarkFailed(gomock.Any(), nil, "t1",
-			"prepare local index failed: check local index exist failed: opensearch unavailable").
+			"prepare local index failed: check local index exist failed: opensearch unavailable", []string{interfaces.BuildTaskStatusRunning}).
 			Return(true, nil)
 
 		require.NoError(t, bbw.Run(context.Background(), task, resource, &interfaces.Catalog{Enabled: true}))
 		assert.Equal(t, buildIndexName("r1", "old-task"), resource.LocalIndexName)
 	})
 
+	t.Run("preserves an accepted stop when the full source read fails", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		lim := vmock.NewMockLocalIndexManager(ctrl)
+		bts := vmock.NewMockBuildTaskService(ctrl)
+		cf := vmock.NewMockConnectorFactory(ctrl)
+		connector := &streamTableConnector{vmock.NewMockTableConnector(ctrl), vmock.NewMockTableReadSessionConnector(ctrl)}
+		stream := vmock.NewMockQueryPageSession(ctrl)
+		resource := workerTestResource()
+		resource.LocalIndexName = "published-index"
+		task := workerTestFullTask(t, resource)
+		task.SyncedMark = `{"mode":"batch","cursor":[{"key":"id","value":20}]}`
+		worker := &batchBuildWorker{lim: lim, bts: bts, cf: cf}
+
+		gomock.InOrder(
+			lim.EXPECT().CheckIndexExist(gomock.Any(), task.IndexName).Return(true, nil),
+			cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil),
+			connector.MockTableConnector.EXPECT().Connect(gomock.Any()).Return(nil),
+			bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil),
+			connector.MockTableReadSessionConnector.EXPECT().OpenTableRead(gomock.Any(), resource, gomock.Any()).Return(stream, nil),
+			stream.EXPECT().ReadTotal(gomock.Any()).Return(nil, nil),
+			stream.EXPECT().ReadPage(gomock.Any(), 1000).Return(nil, errors.New("source read failed")),
+			stream.EXPECT().Close().Return(nil),
+			connector.MockTableConnector.EXPECT().Close(gomock.Any()).Return(nil),
+			// Stop has already changed running to stopping, so the failure update matches no rows.
+			bts.EXPECT().InternalMarkFailed(gomock.Any(), nil, task.ID, "read full build source page: source read failed",
+				[]string{interfaces.BuildTaskStatusRunning}).Return(false, nil),
+			bts.EXPECT().InternalMarkStopped(gomock.Any(), nil, task.ID, []string{interfaces.BuildTaskStatusStopping}).Return(true, nil),
+		)
+
+		require.NoError(t, worker.Run(t.Context(), task, resource, &interfaces.Catalog{ConnectorType: "mysql"}))
+		assert.Equal(t, "published-index", resource.LocalIndexName)
+	})
+}
+
+type streamTableConnector struct {
+	*vmock.MockTableConnector
+	*vmock.MockTableReadSessionConnector
 }
 
 func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
+	t.Run("primary key only full build resumes and publishes without a baseline", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		lim := vmock.NewMockLocalIndexManager(ctrl)
+		bts := vmock.NewMockBuildTaskService(ctrl)
+		rs := vmock.NewMockResourceService(ctrl)
+		cf := vmock.NewMockConnectorFactory(ctrl)
+		connector := &streamTableConnector{vmock.NewMockTableConnector(ctrl), vmock.NewMockTableReadSessionConnector(ctrl)}
+		reportedTotal := int64(0)
+		snapshot := vmock.NewMockQueryPageSession(ctrl)
+		resource := workerTestResource()
+		resource.IndexConfig.IncrementalFields = nil
+		resource.SyncMark = `{"mode":"batch","cursor":[{"key":"id","value":17}]}`
+		task := workerTestFullTask(t, resource)
+		task.IndexConfig.IncrementalFields = nil
+		task.SyncedMark = `{"mode":"batch","cursor":[{"key":"id","value":20}]}`
+		task.SyncedCount = 20
+		worker := &batchBuildWorker{lim: lim, bts: bts, rs: rs, cf: cf}
+
+		db, mockDB, err := sqlmock.New()
+		require.NoError(t, err)
+		oldDB := logics.DB
+		logics.DB = db
+		t.Cleanup(func() {
+			logics.DB = oldDB
+			_ = db.Close()
+		})
+		mockDB.ExpectBegin()
+		mockDB.ExpectCommit()
+
+		lim.EXPECT().CheckIndexExist(gomock.Any(), task.IndexName).Return(true, nil)
+		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
+		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil).Times(2)
+		var taskCheckpoint string
+		var totalProgress, syncedProgress []int64
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
+				if progress.TotalCount != nil {
+					totalProgress = append(totalProgress, *progress.TotalCount)
+				}
+				if progress.SyncedCount != nil {
+					syncedProgress = append(syncedProgress, *progress.SyncedCount)
+				}
+				if progress.SyncedMark != nil {
+					taskCheckpoint = *progress.SyncedMark
+				}
+				return true, nil
+			},
+		).Times(3)
+		lim.EXPECT().IndexDocuments(gomock.Any(), task.IndexName, gomock.Len(1)).DoAndReturn(successfulIndexDocuments).Times(2)
+		txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
+		mark := `{"mode":"batch","cursor":[{"key":"id","value":22}]}`
+		readCtx := gomock.Cond(func(ctx context.Context) bool { return ctx.Done() == nil })
+		gomock.InOrder(
+			connector.MockTableConnector.EXPECT().Connect(gomock.Any()).Return(nil),
+			connector.MockTableReadSessionConnector.EXPECT().OpenTableRead(readCtx, resource, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (interfaces.QueryPageSession, error) {
+					assert.True(t, params.NeedTotal)
+					assert.Zero(t, params.Paging.Limit)
+					assert.Equal(t, int64(20), params.FilterCondCfg.SubConds[0].SubConds[0].Value)
+					return snapshot, nil
+				}),
+			snapshot.EXPECT().ReadTotal(readCtx).Return(&reportedTotal, nil),
+			snapshot.EXPECT().ReadPage(readCtx, 1000).Return(&interfaces.QueryPage{Entries: []map[string]any{{"id": int64(21)}}, TotalCount: &reportedTotal, HasMore: true}, nil),
+			snapshot.EXPECT().ReadPage(readCtx, 1000).Return(&interfaces.QueryPage{Entries: []map[string]any{{"id": int64(22)}}}, nil),
+			snapshot.EXPECT().Close().Return(nil),
+			rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(resource, nil),
+			rs.EXPECT().InternalPublishLocalIndex(gomock.Any(), txMatcher, resource.ID, task.IndexName, "", resource.UpdateTime).Return(true, nil),
+			bts.EXPECT().InternalMarkCompleted(gomock.Any(), txMatcher, task.ID).Return(true, nil),
+			connector.MockTableConnector.EXPECT().Close(gomock.Any()).Return(nil),
+		)
+
+		require.NoError(t, worker.executeBuild(t.Context(), &interfaces.Catalog{ConnectorType: "mysql"}, resource, task))
+		assert.Equal(t, []int64{20}, totalProgress)
+		assert.Equal(t, []int64{21, 22}, syncedProgress)
+		assert.Equal(t, mark, taskCheckpoint)
+		assert.Empty(t, resource.SyncMark)
+		assert.Equal(t, interfaces.ResourceLocalIndexStatusAvailable, resource.LocalIndexStatus)
+		require.NoError(t, mockDB.ExpectationsWereMet())
+	})
+
+	t.Run("full snapshot errors and interruptions release the source without publishing", func(t *testing.T) {
+		fail := errors.New("snapshot failed")
+		for _, step := range []string{"begin", "count", "read", "close", "stop", "cancel"} {
+			t.Run(step, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				lim := vmock.NewMockLocalIndexManager(ctrl)
+				bts := vmock.NewMockBuildTaskService(ctrl)
+				cf := vmock.NewMockConnectorFactory(ctrl)
+				connector := &streamTableConnector{vmock.NewMockTableConnector(ctrl), vmock.NewMockTableReadSessionConnector(ctrl)}
+				snapshot := vmock.NewMockQueryPageSession(ctrl)
+				resource := workerTestResource()
+				resource.LocalIndexName = "published-index"
+				task := workerTestFullTask(t, resource)
+				task.SyncedMark = `{"mode":"batch","cursor":[{"key":"id","value":20}]}`
+				worker := &batchBuildWorker{lim: lim, bts: bts, cf: cf}
+
+				lim.EXPECT().CheckIndexExist(gomock.Any(), task.IndexName).Return(true, nil)
+				cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
+				connector.MockTableConnector.EXPECT().Connect(gomock.Any()).Return(nil)
+				connector.MockTableConnector.EXPECT().Close(gomock.Any()).Return(nil)
+				bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
+				begin := connector.MockTableReadSessionConnector.EXPECT().OpenTableRead(gomock.Any(), resource, gomock.Any())
+				switch step {
+				case "begin":
+					begin.Return(nil, fail)
+				case "count":
+					begin.Return(snapshot, nil)
+					snapshot.EXPECT().ReadTotal(gomock.Any()).Return(nil, fail)
+					snapshot.EXPECT().Close().Return(nil)
+				default:
+					begin.Return(snapshot, nil)
+					snapshot.EXPECT().ReadTotal(gomock.Any()).Return(nil, nil)
+					switch step {
+					case "read":
+						snapshot.EXPECT().ReadPage(gomock.Any(), 1000).Return(nil, fail)
+						snapshot.EXPECT().Close().Return(nil)
+					case "close":
+						snapshot.EXPECT().ReadPage(gomock.Any(), 1000).Return(&interfaces.QueryPage{}, nil)
+						snapshot.EXPECT().Close().Return(fail)
+					case "stop", "cancel":
+						rows := make([]map[string]any, 1000)
+						for i := range rows {
+							rows[i] = map[string]any{"id": int64(21 + i)}
+						}
+						snapshot.EXPECT().ReadPage(gomock.Any(), 1000).Return(&interfaces.QueryPage{Entries: rows, HasMore: true}, nil)
+						lim.EXPECT().IndexDocuments(gomock.Any(), task.IndexName, gomock.Len(1000)).DoAndReturn(successfulIndexDocuments)
+						bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).
+							DoAndReturn(func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
+								assert.Nil(t, progress.TotalCount)
+								assert.Equal(t, new(int64(1000)), progress.SyncedCount)
+								return true, nil
+							})
+						snapshot.EXPECT().Close().Return(nil)
+						status := interfaces.BuildTaskStatusCancelled
+						if step == "stop" {
+							status = interfaces.BuildTaskStatusStopping
+							bts.EXPECT().InternalMarkStopped(gomock.Any(), nil, task.ID, nil).Return(true, nil)
+						}
+						bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(status, nil)
+					}
+				}
+
+				err := worker.executeBuild(context.Background(), &interfaces.Catalog{ConnectorType: "mysql"}, resource, task)
+				if step == "stop" || step == "cancel" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, fail)
+				}
+				assert.Equal(t, "published-index", resource.LocalIndexName)
+			})
+		}
+	})
 	t.Run("corrupt columns fail before full rebuild index deletion or creation", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		lim := vmock.NewMockLocalIndexManager(ctrl)
@@ -248,43 +438,41 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		assert.EqualValues(t, 17, task.SyncedCount)
 		assert.Nil(t, resource.SchemaDefinition[0].Attributes)
 	})
-	for _, connectorType := range []string{"mysql", "mariadb", "postgresql", "sqlserver", "oracle", "doris", "hana"} {
-		t.Run("exact integer decimal write for "+connectorType, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			lim := vmock.NewMockLocalIndexManager(ctrl)
-			bts := vmock.NewMockBuildTaskService(ctrl)
-			cf := vmock.NewMockConnectorFactory(ctrl)
-			resource := &interfaces.Resource{LocalIndexName: "index", SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}, {Name: "amount", Type: interfaces.DataType_Decimal, OriginalType: "decimal(38,0)"}}}
-			mark := `{"mode":"batch","cursor":[{"key":"id","value":8000}]}`
-			task := &interfaces.BuildTask{ID: "task", IndexName: "index", ExecuteType: interfaces.BuildTaskExecuteTypeFull, SyncedMark: mark, SyncedCount: 8000,
-				IndexConfig: &interfaces.BuildTaskIndexConfig{IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}}}}
-			lim.EXPECT().CheckIndexExist(gomock.Any(), "index").Return(true, nil)
-			connector := vmock.NewMockTableConnector(ctrl)
-			cf.EXPECT().CreateConnectorInstance(gomock.Any(), connectorType, gomock.Any()).Return(connector, nil)
-			connector.EXPECT().Connect(gomock.Any()).Return(nil)
-			connector.EXPECT().Close(gomock.Any()).Return(nil)
-			document := map[string]any{"id": int64(8001), "amount": "9007199254740993"}
-			connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(&interfaces.ResourceDataQueryResult{TotalCount: 1, Entries: []map[string]any{document}}, nil)
-			bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
-			bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
-				assert.Nil(t, progress.SyncedMark)
-				assert.Nil(t, progress.SyncedCount)
-				return true, nil
-			})
-			writeError := errors.New("index write failed")
-			lim.EXPECT().IndexDocuments(gomock.Any(), "index", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, writes []interfaces.DocumentWrite) ([]interfaces.DocumentWriteResult, error) {
-				require.Len(t, writes, 1)
-				assert.Equal(t, int64(9007199254740993), writes[0].Document["amount"])
-				return nil, writeError
-			})
-			worker := &batchBuildWorker{lim: lim, bts: bts, cf: cf}
-			err := worker.executeBuild(context.Background(), &interfaces.Catalog{ConnectorType: connectorType}, resource, task)
-			require.ErrorIs(t, err, writeError)
-			assert.Equal(t, "9007199254740993", document["amount"])
-			assert.Equal(t, mark, task.SyncedMark)
-			assert.EqualValues(t, 8000, task.SyncedCount)
+	t.Run("exact integer decimal write through the table connector", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		lim := vmock.NewMockLocalIndexManager(ctrl)
+		bts := vmock.NewMockBuildTaskService(ctrl)
+		cf := vmock.NewMockConnectorFactory(ctrl)
+		resource := &interfaces.Resource{LocalIndexName: "index", SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}, {Name: "amount", Type: interfaces.DataType_Decimal, OriginalType: "decimal(38,0)"}}}
+		mark := `{"mode":"batch","cursor":[{"key":"id","value":8000}]}`
+		task := &interfaces.BuildTask{ID: "task", IndexName: "index", ExecuteType: interfaces.BuildTaskExecuteTypeFull, SyncedMark: mark, SyncedCount: 8000,
+			IndexConfig: &interfaces.BuildTaskIndexConfig{IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}}}}
+		lim.EXPECT().CheckIndexExist(gomock.Any(), "index").Return(true, nil)
+		connector := vmock.NewMockTableConnector(ctrl)
+		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "test-table", gomock.Any()).Return(connector, nil)
+		connector.EXPECT().Connect(gomock.Any()).Return(nil)
+		connector.EXPECT().Close(gomock.Any()).Return(nil)
+		document := map[string]any{"id": int64(8001), "amount": "9007199254740993"}
+		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(&interfaces.ResourceDataQueryResult{TotalCount: new(int64(1)), Entries: []map[string]any{document}}, nil)
+		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
+			assert.Nil(t, progress.SyncedMark)
+			assert.Nil(t, progress.SyncedCount)
+			return true, nil
 		})
-	}
+		writeError := errors.New("index write failed")
+		lim.EXPECT().IndexDocuments(gomock.Any(), "index", gomock.Any()).DoAndReturn(func(_ context.Context, _ string, writes []interfaces.DocumentWrite) ([]interfaces.DocumentWriteResult, error) {
+			require.Len(t, writes, 1)
+			assert.Equal(t, int64(9007199254740993), writes[0].Document["amount"])
+			return nil, writeError
+		})
+		worker := &batchBuildWorker{lim: lim, bts: bts, cf: cf}
+		err := worker.executeBuild(context.Background(), &interfaces.Catalog{ConnectorType: "test-table"}, resource, task)
+		require.ErrorIs(t, err, writeError)
+		assert.Equal(t, "9007199254740993", document["amount"])
+		assert.Equal(t, mark, task.SyncedMark)
+		assert.EqualValues(t, 8000, task.SyncedCount)
+	})
 
 	t.Run("invalid decimal values cannot write or advance incremental checkpoints", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -300,9 +488,9 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
 		connector.EXPECT().Connect(gomock.Any()).Return(nil)
 		connector.EXPECT().Close(gomock.Any()).Return(nil)
-		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(&interfaces.ResourceDataQueryResult{TotalCount: 1, Entries: []map[string]any{{"id": int64(8001), "amount": "1.234"}}}, nil)
+		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(&interfaces.ResourceDataQueryResult{TotalCount: new(int64(1)), Entries: []map[string]any{{"id": int64(8001), "amount": "1.234"}}}, nil)
 		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
-		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 			assert.Nil(t, progress.SyncedMark)
 			assert.Nil(t, progress.SyncedCount)
 			return true, nil
@@ -349,7 +537,7 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		assert.ErrorContains(t, err, "prepare local index failed: opensearch unavailable")
 	})
 
-	t.Run("empty full build publishes an established empty checkpoint", func(t *testing.T) {
+	t.Run("empty full build replaces the read-only index and publishes an established empty checkpoint", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		lim := vmock.NewMockLocalIndexManager(ctrl)
 		bts := vmock.NewMockBuildTaskService(ctrl)
@@ -357,6 +545,8 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		cf := vmock.NewMockConnectorFactory(ctrl)
 		connector := vmock.NewMockTableConnector(ctrl)
 		resource := workerTestResource()
+		resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusReadOnly
+		resource.LocalIndexName = "published-readonly"
 		resource.SchemaDefinition = append(resource.SchemaDefinition,
 			&interfaces.Property{Name: "attachment", Type: interfaces.DataType_Binary},
 			&interfaces.Property{Name: "metadata", Type: interfaces.DataType_Other},
@@ -376,8 +566,8 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		lim.EXPECT().CreateIndex(gomock.Any(), indexName, gomock.Any(), gomock.Any()).Return(nil)
 		var progressMarks []string
 		var totalCounts []int64
-		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(
-			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 				if progress.TotalCount != nil {
 					totalCounts = append(totalCounts, *progress.TotalCount)
 				}
@@ -391,7 +581,7 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _ *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 				assert.Equal(t, []string{"id"}, params.OutputFields)
-				return &interfaces.ResourceDataQueryResult{TotalCount: 0}, nil
+				return &interfaces.ResourceDataQueryResult{TotalCount: new(int64(0))}, nil
 			},
 		)
 		connector.EXPECT().Close(gomock.Any()).Return(nil)
@@ -399,8 +589,8 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		mockDB.ExpectBegin()
 		txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
 		rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(resource, nil)
-		rs.EXPECT().InternalUpdateLocalIndexState(gomock.Any(), txMatcher, resource.ID,
-			interfaces.ResourceLocalIndexStatusAvailable, indexName, `{"mode":"batch","cursor":[]}`).Return(true, nil)
+		rs.EXPECT().InternalPublishLocalIndex(gomock.Any(), txMatcher, resource.ID,
+			indexName, `{"mode":"batch","cursor":[]}`, resource.UpdateTime).Return(true, nil)
 		bts.EXPECT().InternalMarkCompleted(gomock.Any(), txMatcher, task.ID).Return(true, nil)
 		mockDB.ExpectCommit()
 
@@ -410,6 +600,8 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		assert.Equal(t, []int64{0}, totalCounts)
 		assert.Equal(t, []string{"", `{"mode":"batch","cursor":[]}`}, progressMarks)
 		assert.Equal(t, `{"mode":"batch","cursor":[]}`, resource.SyncMark)
+		assert.Equal(t, indexName, resource.LocalIndexName)
+		assert.Equal(t, interfaces.ResourceLocalIndexStatusAvailable, resource.LocalIndexStatus)
 		require.NoError(t, mockDB.ExpectationsWereMet())
 	})
 
@@ -420,6 +612,7 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		rs := vmock.NewMockResourceService(ctrl)
 		cf := vmock.NewMockConnectorFactory(ctrl)
 		connector := vmock.NewMockTableConnector(ctrl)
+		snapshotConnector := &streamTableConnector{connector, vmock.NewMockTableReadSessionConnector(ctrl)}
 		resource := workerTestResource()
 		resource.SchemaDefinition = append(resource.SchemaDefinition, &interfaces.Property{Name: "payload", Type: interfaces.DataType_Json})
 		resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
@@ -441,7 +634,7 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		defer func() { logics.DB = oldDB }()
 
 		lim.EXPECT().CheckIndexExist(gomock.Any(), "current-index").Return(true, nil)
-		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
+		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(snapshotConnector, nil)
 		connector.EXPECT().Connect(gomock.Any()).Return(nil)
 		payloads := []struct{ source, stored any }{
 			{`{"items":[{"sku":"BOX-01","count":2}]}`, map[string]any{"items": []any{map[string]any{"sku": "BOX-01", "count": json.Number("2")}}}},
@@ -470,14 +663,14 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 				}
 				result := &interfaces.ResourceDataQueryResult{Entries: entries}
 				if queryCount == 1 {
-					result.TotalCount = 72000
+					result.TotalCount = new(int64(72000))
 				}
 				return result, nil
 			})
 		connector.EXPECT().Close(gomock.Any()).Return(nil)
 		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil).Times(73)
-		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(
-			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 				require.NotNil(t, progress.TotalCount)
 				assert.EqualValues(t, 80000, *progress.TotalCount)
 				return true, nil
@@ -507,13 +700,17 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 				return resource, nil
 			})
 		var finalProgress interfaces.BuildTaskProgress
-		bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any()).Times(72).DoAndReturn(
-			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any(), runningOrStoppingStatuses).Times(72).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 				finalProgress = progress
 				return true, nil
 			})
-		rs.EXPECT().InternalUpdateLocalIndexState(gomock.Any(), txMatcher, resource.ID,
-			interfaces.ResourceLocalIndexStatusAvailable, "current-index", gomock.Any()).Return(true, nil).Times(72)
+		ra := vmock.NewMockResourceAccess(ctrl)
+		previousRA := logics.RA
+		logics.RA = ra
+		t.Cleanup(func() { logics.RA = previousRA })
+		ra.EXPECT().CompareAndSetSyncMark(gomock.Any(), txMatcher, resource.ID, "current-index",
+			interfaces.ResourceLocalIndexStatusAvailable, gomock.Any(), gomock.Any()).Return(true, nil).Times(72)
 		bts.EXPECT().InternalMarkCompleted(gomock.Any(), nil, task.ID).Return(true, nil)
 
 		err = bbw.executeBuild(context.Background(), &interfaces.Catalog{ConnectorType: "mysql"}, resource, task)
@@ -559,12 +756,12 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _ *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 				assert.Nil(t, params.FilterCondCfg)
-				return &interfaces.ResourceDataQueryResult{TotalCount: 1, Entries: []map[string]any{{"id": int64(1)}}}, nil
+				return &interfaces.ResourceDataQueryResult{TotalCount: new(int64(1)), Entries: []map[string]any{{"id": int64(1)}}}, nil
 			})
 		connector.EXPECT().Close(gomock.Any()).Return(nil)
 		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
-		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(
-			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 				require.NotNil(t, progress.TotalCount)
 				assert.EqualValues(t, 1, *progress.TotalCount)
 				return true, nil
@@ -573,9 +770,13 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		mockDB.ExpectBegin()
 		txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
 		rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(resource, nil)
-		bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any()).Return(true, nil)
-		rs.EXPECT().InternalUpdateLocalIndexState(gomock.Any(), txMatcher, resource.ID,
-			interfaces.ResourceLocalIndexStatusAvailable, "current-index", gomock.Any()).Return(true, nil)
+		bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any(), runningOrStoppingStatuses).Return(true, nil)
+		ra := vmock.NewMockResourceAccess(ctrl)
+		previousRA := logics.RA
+		logics.RA = ra
+		t.Cleanup(func() { logics.RA = previousRA })
+		ra.EXPECT().CompareAndSetSyncMark(gomock.Any(), txMatcher, resource.ID, "current-index",
+			interfaces.ResourceLocalIndexStatusAvailable, gomock.Any(), gomock.Any()).Return(true, nil)
 		mockDB.ExpectCommit()
 		bts.EXPECT().InternalMarkCompleted(gomock.Any(), nil, task.ID).Return(true, nil)
 
@@ -616,13 +817,13 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		connector.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _ *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 				require.NotNil(t, params.FilterCondCfg)
-				return &interfaces.ResourceDataQueryResult{TotalCount: 2, Entries: []map[string]any{{"id": int64(9)}, {"id": int64(10)}}}, nil
+				return &interfaces.ResourceDataQueryResult{TotalCount: new(int64(2)), Entries: []map[string]any{{"id": int64(9)}, {"id": int64(10)}}}, nil
 			})
 		connector.EXPECT().Close(gomock.Any()).Return(nil)
 		bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil)
 		progressCalls := 0
-		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).Times(2).DoAndReturn(
-			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+		bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).Times(2).DoAndReturn(
+			func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 				progressCalls++
 				if progressCalls == 1 {
 					require.NotNil(t, progress.TotalCount)
@@ -638,8 +839,8 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 		mockDB.ExpectBegin()
 		txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
 		rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(resource, nil)
-		rs.EXPECT().InternalUpdateLocalIndexState(gomock.Any(), txMatcher, resource.ID,
-			interfaces.ResourceLocalIndexStatusAvailable, "current-index", newMark).Return(true, nil)
+		rs.EXPECT().InternalPublishLocalIndex(gomock.Any(), txMatcher, resource.ID,
+			"current-index", newMark, resource.UpdateTime).Return(true, nil)
 		bts.EXPECT().InternalMarkCompleted(gomock.Any(), txMatcher, task.ID).Return(true, nil)
 		mockDB.ExpectCommit()
 
@@ -681,40 +882,259 @@ func TestBatchBuildWorkerExecuteBuild(t *testing.T) {
 	})
 }
 
-func TestBatchBuildWorkerRejectsIncrementalCheckpointWhenIndexChanged(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	bts := vmock.NewMockBuildTaskService(ctrl)
-	rs := vmock.NewMockResourceService(ctrl)
-	resource := workerTestResource()
-	resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
-	resource.LocalIndexName = "current-index"
-	resource.SyncMark = `{"mode":"batch","cursor":[]}`
-	current := *resource
-	current.LocalIndexName = "replacement-index"
-	task := workerTestFullTask(t, resource)
-	task.ExecuteType = interfaces.BuildTaskExecuteTypeIncremental
-	newMark := `{"mode":"batch","cursor":[{"key":"id","value":1}]}`
-	progress := interfaces.BuildTaskProgress{SyncedMark: &newMark}
-	bbw := &batchBuildWorker{bts: bts, rs: rs}
-
-	db, mockDB, err := sqlmock.New()
+func TestBatchBuildWorkerReconcileKeys(t *testing.T) {
+	const checkpoint = `{"mode":"batch","cursor":[{"key":"id","value":1},{"key":"tenant","value":"north"}]}`
+	const largeID int64 = 9007199254740993
+	found := map[string]any{"tenant": "north", "id": largeID, "title": "new title"}
+	foundID, err := generateDocumentID([]interfaces.KeyValue{
+		{Key: "tenant", Value: "north"}, {Key: "id", Value: largeID},
+	})
 	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-	oldDB := logics.DB
-	logics.DB = db
-	defer func() { logics.DB = oldDB }()
+	missingID, err := generateDocumentID([]interfaces.KeyValue{
+		{Key: "tenant", Value: "south"}, {Key: "id", Value: int64(7)},
+	})
+	require.NoError(t, err)
 
-	mockDB.ExpectBegin()
-	txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
-	rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(&current, nil)
-	mockDB.ExpectRollback()
+	for _, tc := range []struct {
+		name     string
+		page     *interfaces.QueryPage
+		openErr  error
+		readErr  error
+		closeErr error
+		recheck  bool
+		newIndex bool
+		indexErr bool
+		wantErr  string
+	}{
+		{name: "refreshes found key and deletes absent key from current index", recheck: true,
+			page: &interfaces.QueryPage{Entries: []map[string]any{found}}},
+		{name: "incomplete page cannot cause deletions",
+			page: &interfaces.QueryPage{HasMore: true}, wantErr: "could not complete the source key read"},
+		{name: "query permission failure cannot cause deletions",
+			openErr: errors.New("permission denied"), wantErr: "could not open a source key read session"},
+		{name: "read failure cannot cause deletions",
+			readErr: errors.New("source unavailable"), wantErr: "could not complete the source key read"},
+		{name: "session close failure cannot cause deletions",
+			page: &interfaces.QueryPage{}, closeErr: errors.New("connection failed"), wantErr: "could not complete the source key read"},
+		{name: "collation-equivalent row cannot cause deletion of exact key",
+			page:    &interfaces.QueryPage{Entries: []map[string]any{{"tenant": "NORTH", "id": largeID}}},
+			wantErr: "primary key does not exactly match"},
+		{name: "fails if published index changes during read", recheck: true, newIndex: true,
+			page: &interfaces.QueryPage{Entries: []map[string]any{found}}, wantErr: "published index or resource configuration changed"},
+		{name: "does not report completion after a partial write failure", recheck: true, indexErr: true,
+			page: &interfaces.QueryPage{Entries: []map[string]any{found}}, wantErr: "could not write all found keys"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bts := vmock.NewMockBuildTaskService(ctrl)
+			indexes := vmock.NewMockLocalIndexManager(ctrl)
+			resources := vmock.NewMockResourceService(ctrl)
+			factory := vmock.NewMockConnectorFactory(ctrl)
+			session := vmock.NewMockQueryPageSession(ctrl)
+			resource := workerTestResource()
+			resource.Enabled = true
+			resource.CatalogID = "catalog-1"
+			resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
+			resource.LocalIndexName = "current-index"
+			resource.SyncMark = checkpoint
+			resource.SchemaDefinition = append(resource.SchemaDefinition,
+				&interfaces.Property{Name: "tenant", Type: interfaces.DataType_String},
+				&interfaces.Property{Name: "title", Type: interfaces.DataType_String},
+			)
+			resource.IndexConfig.PrimaryKeyFields = []string{"tenant", "id"}
+			task := workerTestFullTask(t, resource)
+			task.IndexConfig.PrimaryKeyFields = resource.IndexConfig.PrimaryKeyFields
+			task.ExecuteType = interfaces.BuildTaskExecuteTypeKeys
+			task.IndexName = resource.LocalIndexName
+			task.Keys = []map[string]any{
+				{"id": json.Number("9007199254740993"), "tenant": "north"},
+				{"tenant": "south", "id": json.Number("7")},
+				{"tenant": "north", "id": json.Number("9007199254740993")},
+			}
+			catalog := &interfaces.Catalog{ConnectorType: "postgresql", Enabled: true}
+			connector := &streamTableConnector{vmock.NewMockTableConnector(ctrl), vmock.NewMockTableReadSessionConnector(ctrl)}
+			open := func(_ context.Context, gotResource *interfaces.Resource,
+				params *interfaces.ResourceDataQueryParams) (interfaces.QueryPageSession, error) {
+				assert.Same(t, resource, gotResource)
+				assert.ElementsMatch(t, []string{"id", "tenant", "title"}, params.OutputFields)
+				assert.False(t, params.NeedTotal)
+				assert.Zero(t, params.Paging.Offset)
+				require.NotNil(t, params.ActualFilterCond)
+				filter := params.FilterCondCfg
+				require.NotNil(t, filter)
+				assert.Equal(t, "or", filter.Operation)
+				require.Len(t, filter.SubConds, 2)
+				for i, tuple := range []struct {
+					tenant string
+					id     int64
+				}{{"north", largeID}, {"south", 7}} {
+					branch := filter.SubConds[i]
+					assert.Equal(t, "and", branch.Operation)
+					require.Len(t, branch.SubConds, 2)
+					assert.Equal(t, "tenant", branch.SubConds[0].Field)
+					assert.Equal(t, tuple.tenant, branch.SubConds[0].Value)
+					assert.Equal(t, "id", branch.SubConds[1].Field)
+					assert.Equal(t, tuple.id, branch.SubConds[1].Value)
+				}
+				if tc.openErr != nil {
+					return nil, tc.openErr
+				}
+				return session, nil
+			}
+			worker := &batchBuildWorker{bts: bts, rs: resources, cf: factory, lim: indexes}
 
-	err = bbw.commitIncrementalProgress(context.Background(), resource, task,
-		resource.LocalIndexName, resource.SyncMark, newMark, progress)
+			total := int64(2)
+			zero := int64(0)
+			initial := bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID,
+				interfaces.BuildTaskProgress{TotalCount: &total, SyncedCount: &zero},
+				runningOrStoppingStatuses).Return(true, nil)
+			calls := []any{
+				indexes.EXPECT().CheckIndexExist(gomock.Any(), resource.LocalIndexName).Return(true, nil),
+				initial,
+				factory.EXPECT().CreateConnectorInstance(gomock.Any(), catalog.ConnectorType, catalog.ConnectorCfg).Return(connector, nil),
+				connector.MockTableConnector.EXPECT().Connect(gomock.Any()).Return(nil),
+				connector.MockTableReadSessionConnector.EXPECT().OpenTableRead(gomock.Any(), resource, gomock.Any()).DoAndReturn(open),
+			}
+			if tc.openErr == nil {
+				calls = append(calls, session.EXPECT().ReadPage(gomock.Any(), 2).Return(tc.page, tc.readErr),
+					session.EXPECT().Close().Return(tc.closeErr))
+			}
+			calls = append(calls, connector.MockTableConnector.EXPECT().Close(gomock.Any()).Return(nil))
+			if tc.recheck {
+				currentResource := *resource
+				if tc.newIndex {
+					currentResource.LocalIndexName = "replacement-index"
+				}
+				calls = append(calls, resources.EXPECT().InternalGetByID(gomock.Any(), nil, resource.ID).Return(&currentResource, nil))
+				if !tc.newIndex {
+					documents := []interfaces.DocumentWrite{{ID: foundID, Document: found}}
+					status := 200
+					if tc.indexErr {
+						status = 500
+					}
+					calls = append(calls,
+						bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil),
+						indexes.EXPECT().IndexDocuments(gomock.Any(), resource.LocalIndexName, documents).
+							Return([]interfaces.DocumentWriteResult{{ID: foundID, Status: status}}, nil),
+					)
+				}
+			}
+			if tc.wantErr == "" {
+				calls = append(calls,
+					indexes.EXPECT().DeleteDocuments(gomock.Any(), resource.LocalIndexName, []string{missingID}).Return(nil),
+					bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, interfaces.BuildTaskProgress{SyncedCount: &total},
+						runningOrStoppingStatuses).Return(true, nil),
+					bts.EXPECT().InternalMarkCompleted(gomock.Any(), nil, task.ID).Return(true, nil),
+				)
+			}
+			if tc.wantErr == "" {
+				task.Status = interfaces.BuildTaskStatusPending
+				task.IndexName = "previous-attempt"
+				catalogs := vmock.NewMockCatalogService(ctrl)
+				worker.cs = catalogs
+				btsWorker := &BuildTaskWorker{bts: bts, bbw: worker}
+				claimCalls := []any{
+					bts.EXPECT().InternalGetByID(gomock.Any(), task.ID).Return(task, nil),
+					resources.EXPECT().InternalGetByID(gomock.Any(), nil, resource.ID).Return(resource, nil),
+					catalogs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(catalog, nil),
+					bts.EXPECT().InternalMarkRunning(gomock.Any(), nil, task.ID, &resource.LocalIndexName).Return(true, nil),
+				}
+				gomock.InOrder(append(claimCalls, calls...)...)
+				require.NoError(t, btsWorker.runBatchTask(t.Context(), task.ID))
+				assert.Equal(t, resource.LocalIndexName, task.IndexName)
+			} else {
+				gomock.InOrder(calls...)
+				err := worker.reconcileKeys(t.Context(), catalog, resource, task)
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			assert.Equal(t, checkpoint, resource.SyncMark)
+			assert.Empty(t, task.SyncedMark)
+		})
+	}
+}
 
-	require.ErrorContains(t, err, "resource local index changed during incremental build")
-	assert.Equal(t, `{"mode":"batch","cursor":[]}`, resource.SyncMark)
-	require.NoError(t, mockDB.ExpectationsWereMet())
+func TestBatchBuildWorkerKeysFailsWithoutTableReadSession(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	tasks := vmock.NewMockBuildTaskService(ctrl)
+	indexes := vmock.NewMockLocalIndexManager(ctrl)
+	factory := vmock.NewMockConnectorFactory(ctrl)
+	connector := vmock.NewMockTableConnector(ctrl)
+	resource := workerTestResource()
+	task := workerTestFullTask(t, resource)
+	task.ExecuteType = interfaces.BuildTaskExecuteTypeKeys
+	task.Keys = []map[string]any{{"id": int64(1)}}
+	catalog := &interfaces.Catalog{ConnectorType: "custom-table"}
+	worker := &batchBuildWorker{bts: tasks, cf: factory, lim: indexes}
+
+	total, zero := int64(1), int64(0)
+	gomock.InOrder(
+		indexes.EXPECT().CheckIndexExist(gomock.Any(), task.IndexName).Return(true, nil),
+		tasks.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID,
+			interfaces.BuildTaskProgress{TotalCount: &total, SyncedCount: &zero},
+			runningOrStoppingStatuses).Return(true, nil),
+		factory.EXPECT().CreateConnectorInstance(gomock.Any(), catalog.ConnectorType, catalog.ConnectorCfg).Return(connector, nil),
+		connector.EXPECT().Close(gomock.Any()).Return(nil),
+		tasks.EXPECT().InternalMarkFailed(gomock.Any(), nil, task.ID, "source connector does not support table read sessions",
+			[]string{interfaces.BuildTaskStatusRunning}).Return(true, nil),
+	)
+
+	require.NoError(t, worker.Run(t.Context(), task, resource, catalog))
+}
+
+func TestBatchBuildWorkerCommitIncrementalProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name, indexName, status, detail string
+		compareAndSet                   bool
+	}{
+		{"published index replaced", "replacement-index", interfaces.ResourceLocalIndexStatusAvailable,
+			"resource local index changed during incremental build", false},
+		{"published index read-only", "current-index", interfaces.ResourceLocalIndexStatusReadOnly,
+			"published local index is read-only", false},
+		{"index state changes after reading Resource", "current-index", interfaces.ResourceLocalIndexStatusAvailable,
+			"resource local index or checkpoint changed during incremental build", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bts := vmock.NewMockBuildTaskService(ctrl)
+			rs := vmock.NewMockResourceService(ctrl)
+			ra := vmock.NewMockResourceAccess(ctrl)
+			resource := workerTestResource()
+			resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
+			resource.LocalIndexName = "current-index"
+			resource.SyncMark = `{"mode":"batch","cursor":[]}`
+			current := *resource
+			current.LocalIndexName = tc.indexName
+			current.LocalIndexStatus = tc.status
+			task := workerTestFullTask(t, resource)
+			task.ExecuteType = interfaces.BuildTaskExecuteTypeIncremental
+			newMark := `{"mode":"batch","cursor":[{"key":"id","value":1}]}`
+			progress := interfaces.BuildTaskProgress{SyncedMark: &newMark}
+			bbw := &batchBuildWorker{bts: bts, rs: rs}
+
+			db, mockDB, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			oldDB, oldRA := logics.DB, logics.RA
+			logics.DB, logics.RA = db, ra
+			defer func() { logics.DB, logics.RA = oldDB, oldRA }()
+
+			mockDB.ExpectBegin()
+			txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
+			rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Return(&current, nil)
+			if tc.compareAndSet {
+				ra.EXPECT().CompareAndSetSyncMark(gomock.Any(), txMatcher, resource.ID, resource.LocalIndexName,
+					interfaces.ResourceLocalIndexStatusAvailable, resource.SyncMark, newMark).Return(false, nil)
+			}
+			mockDB.ExpectRollback()
+
+			err = bbw.commitIncrementalProgress(t.Context(), resource, task,
+				resource.LocalIndexName, resource.SyncMark, newMark, progress)
+
+			require.ErrorContains(t, err, tc.detail)
+			assert.Equal(t, `{"mode":"batch","cursor":[]}`, resource.SyncMark)
+			require.NoError(t, mockDB.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestBatchBuildWorkerReadsSameIncrementalValueAcrossPages(t *testing.T) {
@@ -796,14 +1216,14 @@ func TestBatchBuildWorkerReadsSameIncrementalValueAcrossPages(t *testing.T) {
 			}
 			result := &interfaces.ResourceDataQueryResult{Entries: entries}
 			if queryCount == 1 {
-				result.TotalCount = int64(len(sourceRows))
+				result.TotalCount = new(int64(len(sourceRows)))
 			}
 			return result, nil
 		})
 	connector.EXPECT().Close(gomock.Any()).Return(nil)
 	bts.EXPECT().InternalGetStatusByID(gomock.Any(), task.ID).Return(interfaces.BuildTaskStatusRunning, nil).Times(2)
-	bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any()).DoAndReturn(
-		func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+	bts.EXPECT().InternalSetProgress(gomock.Any(), nil, task.ID, gomock.Any(), runningOrStoppingStatuses).DoAndReturn(
+		func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 			require.NotNil(t, progress.TotalCount)
 			assert.EqualValues(t, 1500, *progress.TotalCount)
 			return true, nil
@@ -821,13 +1241,17 @@ func TestBatchBuildWorkerReadsSameIncrementalValueAcrossPages(t *testing.T) {
 	txMatcher := gomock.AssignableToTypeOf(&sql.Tx{})
 	rs.EXPECT().InternalGetByID(gomock.Any(), txMatcher, resource.ID).Times(2).Return(resource, nil)
 	var finalProgress interfaces.BuildTaskProgress
-	bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any()).Times(2).DoAndReturn(
-		func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress) (bool, error) {
+	bts.EXPECT().InternalSetProgress(gomock.Any(), txMatcher, task.ID, gomock.Any(), runningOrStoppingStatuses).Times(2).DoAndReturn(
+		func(_ context.Context, _ *sql.Tx, _ string, progress interfaces.BuildTaskProgress, _ []string) (bool, error) {
 			finalProgress = progress
 			return true, nil
 		})
-	rs.EXPECT().InternalUpdateLocalIndexState(gomock.Any(), txMatcher, resource.ID,
-		interfaces.ResourceLocalIndexStatusAvailable, "current-index", gomock.Any()).Return(true, nil).Times(2)
+	ra := vmock.NewMockResourceAccess(ctrl)
+	previousRA := logics.RA
+	logics.RA = ra
+	t.Cleanup(func() { logics.RA = previousRA })
+	ra.EXPECT().CompareAndSetSyncMark(gomock.Any(), txMatcher, resource.ID, "current-index",
+		interfaces.ResourceLocalIndexStatusAvailable, gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
 	bts.EXPECT().InternalMarkCompleted(gomock.Any(), nil, task.ID).Return(true, nil)
 
 	err = bbw.executeBuild(context.Background(), &interfaces.Catalog{ConnectorType: "mysql"}, resource, task)
@@ -902,6 +1326,26 @@ func TestReconcileTaskFulltextFeatures(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, "ik_max_word", schema[0].Features[0].Config["analyzer"])
+	})
+
+	t.Run("preserves empty fulltext config across jsoncodec round-trip", func(t *testing.T) {
+		schema := []*interfaces.Property{
+			{Name: "material_name", Type: interfaces.DataType_Text, Features: []interfaces.PropertyFeature{
+				{FeatureName: "fulltext", FeatureType: interfaces.PropertyFeatureType_Fulltext},
+			}},
+		}
+		task := buildTaskWithFulltext("material_name", "")
+		encoded, err := jsoncodec.MarshalString(task.IndexConfig)
+		require.NoError(t, err)
+		assert.Contains(t, encoded, `"material_name":{"fulltext":{}}`)
+
+		var decoded interfaces.BuildTaskIndexConfig
+		require.NoError(t, jsoncodec.Unmarshal([]byte(encoded), &decoded))
+		roundTripped := &interfaces.BuildTask{IndexConfig: &decoded}
+
+		err = validateTaskFulltextFeatures(schema, roundTripped)
+
+		require.NoError(t, err)
 	})
 }
 

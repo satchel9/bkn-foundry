@@ -45,7 +45,7 @@ A unified object storage gateway service supporting multiple cloud providers (Al
 
 ### Prerequisites
 
-- Go 1.26.0+
+- Go 1.27.4+
 - MariaDB/MySQL database
 - Redis 6.0+ (for multi-instance deployment)
 - Object storage account (OSS/OBS/Ceph)
@@ -178,6 +178,15 @@ See the [environment variable configuration document](./ENVIRONMENT_VARIABLES.md
 - `OSS_DEFAULT_VALID_SECONDS`: Default URL expiration time (default: 3600)
 - `OSS_MIN_PART_SIZE`: Minimum part size for multipart upload (default: 5MB)
 - `OSS_MAX_PART_SIZE`: Maximum part size for multipart upload (default: 5GB)
+
+#### Storage TLS
+
+- `ECEPH_TLS_INSECURE_SKIP_VERIFY`: skip certificate verification for ECEPH endpoints over HTTPS
+  (default: `true`, the historical behaviour for self-signed private deployments). Other vendors
+  are always verified. Helm: `outboundTLS.insecureSkipVerifyECEPH`.
+- `OUTBOUND_TLS_CA_FILE`: optional PEM CA bundle appended to the system trust store for every
+  verified HTTPS storage endpoint. Helm: `outboundTLS.caSecretName` / `caSecretKey`, mounted at
+  `/sysvol/tls-ca/`. An unreadable bundle fails requests to those endpoints with the read error.
 
 ## Multi-Instance Deployment
 

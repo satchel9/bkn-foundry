@@ -17,6 +17,7 @@ import (
 
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
@@ -41,6 +42,7 @@ func (kns *knowledgeNetworkService) PublishKNMain(ctx context.Context, knID, src
 			return err
 		}
 		kns.refreshConceptIndex(ctx, oldMain, candidate)
+		logics.MainChanged(ctx, knID)
 		return nil
 	}
 
@@ -65,6 +67,8 @@ func (kns *knowledgeNetworkService) PublishKNMain(ctx context.Context, knID, src
 			return proxyHTTPError(ctx, http.StatusServiceUnavailable, "load capability proxy bindings")
 		}
 	}
+	// Like the content, the bindings become main's: the copy keeps their ids.
+	bindings = rebranchBindings(bindings, interfaces.MAIN_BRANCH)
 	sources, _, err := kns.buildTypedProxyGrantSourcesWithCapabilities(ctx, candidate, bindings)
 	if err != nil {
 		return invalidProxyTargetError(ctx, err)
@@ -107,6 +111,7 @@ func (kns *knowledgeNetworkService) PublishKNMain(ctx context.Context, knID, src
 	}
 	committed = true
 	kns.refreshConceptIndex(ctx, oldMain, candidate)
+	logics.MainChanged(ctx, knID)
 	if staged {
 		if tracksOrphans {
 			// The event carries them now; the owner of the tracker must not remove them first.
@@ -220,6 +225,21 @@ func rebranch(kn *interfaces.KN, branch string) {
 	}
 }
 
+// rebranchBindings returns copies of bindings on branch, so that grant sources built from them
+// name that branch; the listed rows themselves are left as read.
+func rebranchBindings(bindings []*interfaces.CapabilityBinding, branch string) []*interfaces.CapabilityBinding {
+	moved := make([]*interfaces.CapabilityBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		if binding == nil {
+			continue
+		}
+		copied := *binding
+		copied.Branch = branch
+		moved = append(moved, &copied)
+	}
+	return moved
+}
+
 // refreshConceptIndex rewrites the concept index of a branch after its content was replaced
 // by a copy: documents of definitions no longer on the branch are deleted, the others written
 // again. Like the index writes of an import, it runs after commit, and a failure is only logged.
@@ -237,7 +257,7 @@ func (kns *knowledgeNetworkService) refreshConceptIndex(ctx context.Context, old
 		{"concept groups", func() error { return kns.cgs.InsertDatasetDatas(ctx, newKN.ConceptGroups) }},
 		{"object types", func() error { return kns.ots.InsertDatasetData(ctx, newKN.ObjectTypes) }},
 		{"relation types", func() error { return kns.rts.InsertDatasetData(ctx, newKN.RelationTypes) }},
-		{"action types", func() error { return kns.ats.InsertDatasetData(ctx, newKN.ActionTypes) }},
+		{"action types", func() error { return kns.indexActionTypes(ctx, newKN.ActionTypes) }},
 		{"risk types", func() error { return kns.riskTypeS.InsertDatasetData(ctx, newKN.RiskTypes) }},
 		{"network", func() error { return kns.InsertDatasetData(ctx, newKN) }},
 	}
@@ -256,7 +276,7 @@ func (kns *knowledgeNetworkService) deleteStaleConceptDocuments(ctx context.Cont
 		if _, ok := keep[id]; ok {
 			continue
 		}
-		if err := kns.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, id); err != nil {
+		if err := kns.vbs.DeleteConceptDatasetDocumentByID(ctx, id); err != nil {
 			otellog.LogError(ctx, fmt.Sprintf("Delete concept index document %s failed", id), err)
 		}
 	}
@@ -277,6 +297,13 @@ func conceptDocumentIDs(kn *interfaces.KN, withNetwork bool) map[string]struct{}
 	}
 	for _, item := range kn.ObjectTypes {
 		add(interfaces.MODULE_TYPE_OBJECT_TYPE, item.OTID)
+		for _, id := range object_type.PropertyDocumentIDs(item) {
+			set[id] = struct{}{}
+		}
+		// The relation types the kinds keep, which a package does not carry.
+		for _, id := range logics.OwnedRelationTypeIDs(item) {
+			add(interfaces.MODULE_TYPE_RELATION_TYPE, id)
+		}
 	}
 	for _, item := range kn.RelationTypes {
 		add(interfaces.MODULE_TYPE_RELATION_TYPE, item.RTID)
@@ -331,6 +358,10 @@ func pruneReplacedDefinitions(ctx context.Context, tx *sql.Tx, kn *interfaces.KN
 	add := func(kind, id string) { keep[kind] = append(keep[kind], id) }
 	for _, item := range kn.ObjectTypes {
 		add(interfaces.MODULE_TYPE_OBJECT_TYPE, item.OTID)
+		// A package does not carry the relation types the kinds keep: the import made them.
+		for _, id := range logics.OwnedRelationTypeIDs(item) {
+			add(interfaces.MODULE_TYPE_RELATION_TYPE, id)
+		}
 	}
 	for _, item := range kn.RelationTypes {
 		add(interfaces.MODULE_TYPE_RELATION_TYPE, item.RTID)
@@ -368,6 +399,13 @@ func (kns *knowledgeNetworkService) IndexVersion(ctx context.Context, knID, src,
 	return kns.writeConceptDocuments(ctx, kn)
 }
 
+func (kns *knowledgeNetworkService) indexActionTypes(ctx context.Context, actions []*interfaces.ActionType) error {
+	if kns.ats == nil {
+		return nil
+	}
+	return kns.ats.InsertDatasetData(ctx, actions)
+}
+
 // writeConceptDocuments writes the concept index document of every definition of kn and of the
 // network itself, on kn's branch, stopping at the first failure.
 func (kns *knowledgeNetworkService) writeConceptDocuments(ctx context.Context, kn *interfaces.KN) error {
@@ -375,7 +413,7 @@ func (kns *knowledgeNetworkService) writeConceptDocuments(ctx context.Context, k
 		func() error { return kns.cgs.InsertDatasetDatas(ctx, kn.ConceptGroups) },
 		func() error { return kns.ots.InsertDatasetData(ctx, kn.ObjectTypes) },
 		func() error { return kns.rts.InsertDatasetData(ctx, kn.RelationTypes) },
-		func() error { return kns.ats.InsertDatasetData(ctx, kn.ActionTypes) },
+		func() error { return kns.indexActionTypes(ctx, kn.ActionTypes) },
 		func() error { return kns.riskTypeS.InsertDatasetData(ctx, kn.RiskTypes) },
 		func() error { return kns.InsertDatasetData(ctx, kn) },
 	} {
@@ -418,7 +456,7 @@ func (kns *knowledgeNetworkService) RebuildBranchIndex(ctx context.Context, knID
 	}
 	stale := []string{}
 	for {
-		response, err := kns.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+		response, err := kns.vbs.QueryConceptDatasetData(ctx, params)
 		if err != nil {
 			return err
 		}
@@ -439,7 +477,7 @@ func (kns *knowledgeNetworkService) RebuildBranchIndex(ctx context.Context, knID
 		params = &interfaces.ResourceDataQueryParams{Paging: interfaces.ResourceDataPagingRequest{Cursor: *response.Paging.NextCursor}}
 	}
 	for _, docID := range stale {
-		if err := kns.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docID); err != nil {
+		if err := kns.vbs.DeleteConceptDatasetDocumentByID(ctx, docID); err != nil {
 			return err
 		}
 	}
@@ -454,15 +492,16 @@ var conceptModuleTypes = map[string]bool{
 	interfaces.MODULE_TYPE_RELATION_TYPE: true,
 	interfaces.MODULE_TYPE_ACTION_TYPE:   true,
 	interfaces.MODULE_TYPE_RISK_TYPE:     true,
+	interfaces.MODULE_TYPE_DATA_PROPERTY: true,
 }
 
 // DeleteBranchIndex deletes every concept index document of one branch.
 func (kns *knowledgeNetworkService) DeleteBranchIndex(ctx context.Context, knID, branch string) error {
 	docID := interfaces.GenerateConceptDocuemtnID(knID, interfaces.MODULE_TYPE_KN, knID, branch)
-	if err := kns.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docID); err != nil {
+	if err := kns.vbs.DeleteConceptDatasetDocumentByID(ctx, docID); err != nil {
 		return err
 	}
-	return kns.vbs.DeleteDatasetDocumentsByQuery(ctx, interfaces.BKN_DATASET_ID, map[string]any{
+	return kns.vbs.DeleteConceptDatasetDocumentsByQuery(ctx, map[string]any{
 		"operation": "and",
 		"sub_conditions": []map[string]any{
 			{"field": "kn_id", "operation": "==", "value": knID, "value_from": "const"},

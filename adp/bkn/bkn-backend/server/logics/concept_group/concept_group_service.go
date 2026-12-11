@@ -15,8 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
@@ -28,7 +28,6 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/action_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/batchindex"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/model_factory"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
@@ -138,7 +137,7 @@ func NewConceptGroupService(appSetting *common.AppSetting) interfaces.ConceptGro
 			nr:         logics.NewNetworkRelations(),
 			appSetting: appSetting,
 			ata:        logics.ATA,
-			ats:        action_type.NewActionTypeService(appSetting),
+			ats:        logics.ATS,
 			db:         logics.DB,
 			cga:        logics.CGA,
 			kna:        logics.KNA,
@@ -406,7 +405,7 @@ func (cgs *conceptGroupService) InsertDatasetDatas(ctx context.Context,
 			indexGroups[index].Vector = vector.Vector
 		}
 	}
-	documents := make([]vega_backend.DatasetDocument, 0, len(indexGroups))
+	documents := make([]interfaces.DatasetDocument, 0, len(indexGroups))
 	for _, conceptGroup := range indexGroups {
 		docID := interfaces.GenerateConceptDocuemtnID(conceptGroup.KNID,
 			interfaces.MODULE_TYPE_CONCEPT_GROUP, conceptGroup.CGID, conceptGroup.Branch)
@@ -416,7 +415,7 @@ func (cgs *conceptGroupService) InsertDatasetDatas(ctx context.Context,
 		}
 		documents = append(documents, document)
 	}
-	return vega_backend.WriteDatasetDocuments(ctx, cgs.vbs, interfaces.BKN_DATASET_ID, documents)
+	return cgs.vbs.WriteConceptDatasetDocuments(ctx, documents)
 }
 
 // Create concept groups.
@@ -582,6 +581,9 @@ func (cgs *conceptGroupService) CreateConceptGroup(ctx context.Context, tx *sql.
 		}
 
 		if len(conceptGroup.ActionTypes) > 0 {
+			if cgs.ats == nil {
+				return "", logics.DynamicModelEditionError(ctx)
+			}
 			_, err = cgs.ats.CreateActionTypes(ctx, tx, conceptGroup.ActionTypes, mode, strictMode)
 			if err != nil {
 				logger.Errorf("CreateActionTypes error: %s", err.Error())
@@ -635,6 +637,9 @@ func (cgs *conceptGroupService) CreateConceptGroup(ctx context.Context, tx *sql.
 		}
 
 		if len(conceptGroup.ActionTypes) > 0 {
+			if cgs.ats == nil {
+				return "", logics.DynamicModelEditionError(ctx)
+			}
 			_, err = cgs.ats.CreateActionTypes(ctx, tx, conceptGroup.ActionTypes, mode, strictMode)
 			if err != nil {
 				logger.Errorf("CreateActionTypes error: %s", err.Error())
@@ -755,6 +760,9 @@ func (cgs *conceptGroupService) validateConceptGroupDependencies(ctx context.Con
 				}
 			}
 			if len(cg.ActionTypes) > 0 {
+				if cgs.ats == nil {
+					return logics.DynamicModelEditionError(ctx)
+				}
 				if err := cgs.ats.ValidateActionTypes(ctx, knID, branch, cg.ActionTypes, strictMode, effectiveBatch, mode); err != nil {
 					return err
 				}
@@ -945,18 +953,20 @@ func (cgs *conceptGroupService) GetConceptGroupByID(ctx context.Context, knID st
 		}
 		conceptGroup.RelationTypes = relationTypes
 
-		actionTypes, _, err := cgs.ats.ListActionTypes(ctx, interfaces.ActionTypesQueryParams{
-			PaginationQueryParameters: interfaces.PaginationQueryParameters{
-				Limit: -1,
-			},
-			KNID:          conceptGroup.KNID,
-			Branch:        conceptGroup.Branch,
-			ObjectTypeIDs: otIDs,
-		})
-		if err != nil {
-			return nil, err
+		if cgs.ats != nil {
+			actionTypes, _, err := cgs.ats.ListActionTypes(ctx, interfaces.ActionTypesQueryParams{
+				PaginationQueryParameters: interfaces.PaginationQueryParameters{
+					Limit: -1,
+				},
+				KNID:          conceptGroup.KNID,
+				Branch:        conceptGroup.Branch,
+				ObjectTypeIDs: otIDs,
+			})
+			if err != nil {
+				return nil, err
+			}
+			conceptGroup.ActionTypes = actionTypes
 		}
-		conceptGroup.ActionTypes = actionTypes
 	}
 
 	span.SetStatus(codes.Ok, "")
@@ -1255,11 +1265,19 @@ func (cgs *conceptGroupService) DeleteConceptGroupByID(ctx context.Context, tx *
 
 	docid := interfaces.GenerateConceptDocuemtnID(knID,
 		interfaces.MODULE_TYPE_CONCEPT_GROUP, cgID, branch)
-	err = cgs.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docid)
+	err = cgs.vbs.DeleteConceptDatasetDocumentByID(ctx, docid)
 	if err != nil {
 		logger.Errorf("DeleteDatasetDocumentByID error: %s", err.Error())
 		span.SetStatus(codes.Error, "删除概念分组概念索引失败")
-		return err
+
+		// Vega returns ordinary errors. Normalize them to HTTPError before propagating.
+		// Otherwise handler type assertions panic before headers are written and the gateway reports 502.
+		var httpErr *httperrors.HTTPError
+		if errors.As(err, &httpErr) {
+			return httpErr
+		}
+		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_ConceptGroup_InternalError).WithErrorDetails(err.Error())
 	}
 	permission.TrackKNChildAuthorizationCleanup(ctx,
 		interfaces.RESOURCE_TYPE_CONCEPT_GROUP, knID, branch, []string{cgID})
@@ -1483,8 +1501,7 @@ func (cgs *conceptGroupService) InsertDatasetData(ctx context.Context, origConce
 	if err != nil {
 		return err
 	}
-	err = vega_backend.WriteDatasetDocuments(ctx, cgs.vbs, interfaces.BKN_DATASET_ID,
-		[]vega_backend.DatasetDocument{document})
+	err = cgs.vbs.WriteConceptDatasetDocuments(ctx, []interfaces.DatasetDocument{document})
 	if err != nil {
 		logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 		span.SetStatus(codes.Error, "概念分组概念索引写入失败")
@@ -1649,11 +1666,7 @@ func (cgs *conceptGroupService) addObjectTypesToConceptGroup(ctx context.Context
 	otCGIDs := make([]string, 0, len(groupsToAdd))
 	relations := make([]*interfaces.ConceptGroupRelation, 0, len(groupsToAdd))
 	for _, otID := range groupsToAdd {
-		generatedID, generateErr := uuid.NewV7()
-		if generateErr != nil {
-			return nil, fmt.Errorf("generate concept group relation UUIDv7: %w", generateErr)
-		}
-		cgRelationID := generatedID.String()
+		cgRelationID := uuid.NewV7().String()
 		relations = append(relations, &interfaces.ConceptGroupRelation{
 			ID:          cgRelationID,
 			KNID:        knID,

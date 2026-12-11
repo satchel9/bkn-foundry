@@ -54,7 +54,10 @@ paths:
         nothing in the network gets 403.
 
         Labels and relationship types accept either the id or the name of the object type or
-        relation type. Properties are addressed by property name; display names and logic
+        relation type. Relation types may share a name: written by name, a relationship type
+        resolves to the one that connects the two nodes' object types the way the arrow reads,
+        and when two of them do, the query is refused as ambiguous, so use the relation type's
+        id. Properties are addressed by property name; display names and logic
         properties are not accepted. A query that does not write its own LIMIT is capped at
         1000 rows, and a LIMIT above 10000 is refused rather than silently reduced.
 
@@ -76,8 +79,6 @@ paths:
           schema:
             type: string
             default: main
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/KnVersion"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/DraftRevision"
       requestBody:
         required: true
         content:
@@ -86,13 +87,6 @@ paths:
               $ref: "#/components/schemas/CypherQueryRequest"
       responses:
         "200":
-          headers:
-            X-Kn-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnVersion"
-            X-Kn-Running-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnRunningVersion"
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
           description: The query ran. Returns its columns and rows.
           content:
             application/json:
@@ -102,10 +96,16 @@ paths:
           description: |-
             The query is the caller's to fix. error_code distinguishes the reason:
             BknBackend.Cypher.SyntaxError (could not be parsed),
-            BknBackend.Cypher.Unsupported (valid openCypher outside the supported subset),
-            BknBackend.Cypher.InvalidQuery (does not match the knowledge network model),
+            BknBackend.Cypher.Unsupported (valid openCypher outside the supported subset, or a
+            condition on a property a dataset or index can return but not filter on),
+            BknBackend.Cypher.InvalidQuery (does not match the knowledge network model, or a
+            failed read named a property whose mapped field its data resource no longer has;
+            metadata.stale_mappings then lists each as {object_type_id, property}, to be mapped
+            again in its object type),
             BknBackend.Cypher.LimitExceeded (LIMIT above the ceiling),
-            BknBackend.Cypher.InvalidParameter (missing or oversized query),
+            BknBackend.Cypher.InvalidParameter (missing or oversized query, a condition the
+            data source of a dataset or index rejected, or a compiled statement the data source
+            rejected as a bad request; its message is not passed through, and retrying does not help),
             BknBackend.Cypher.ReadBudgetExceeded (the evidence a collect(...) query reads
             reaches 10000 rows; add conditions or lower LIMIT).
             error_details carries the compiler's message, with a line and column where the
@@ -155,10 +155,6 @@ paths:
             application/json:
               schema:
                 $ref: "../_shared/errors.yaml#/components/schemas/Error"
-        "409":
-          $ref: "../_shared/kn-version.yaml#/components/responses/ReadConflict"
-        "410":
-          $ref: "../_shared/kn-version.yaml#/components/responses/VersionPurged"
 components:
   securitySchemes:
     OAuth2:
@@ -203,7 +199,8 @@ components:
               type: string
           description: |-
             Properties a returned node carries besides its identity, keyed by the node's
-            variable. Each variable must be a node the query returns, and at most 128
+            variable or by the alias it is returned as (team for RETURN t AS team). Each key
+            must be a node the query returns, and at most 128
             properties may be named in all, across every variable; the properties are read
             under the same authorization as any other property the query names.
           example:
@@ -329,7 +326,13 @@ components:
             coalesce, the scalar functions, totals over groups, comparing two lists, passing nodes on and collect are
             refused with 400, and a read too large or too slow is refused too. Nodes,
             relationships and derived relationships are returned as on a SQL data source,
-            and UNION works, each part read on its own.
+            and UNION works, each part read on its own. A relation that links its ends
+            through a link table, as networks built from a knowledge base have, works in
+            MATCH; in OPTIONAL MATCH it is refused with 400 naming the relation type. A
+            property its resource can return but not filter on (filterable false on the
+            object type's data property, the default for a JSON field) may be returned, but a
+            WHERE or inline condition on it is refused with 400 naming the property, before
+            any data is read.
 
             In the semi-join form each row of the second stage is kept once if its value is
             among the first stage's, however often the first stage produced it; v may also be
@@ -381,7 +384,7 @@ components:
             has several (an object type without one is refused). count(r) counts relationship r:
             every row of a MATCH holds one, and in an OPTIONAL MATCH a row with no relationship found
             is not counted (the node that clause introduces needs a primary key); count(DISTINCT r)
-            counts each pair of objects once by both ends' primary keys, so both need one. Cypher has no GROUP BY, and writing one is a syntax error that says
+            counts each pair of objects once by both ends' primary keys (once per relation type when the relationship names several), so both need one. Cypher has no GROUP BY, and writing one is a syntax error that says
             so: aggregating anything groups by everything else the query returns. A grouped or DISTINCT result can only be sorted by a value it
             returns.
 
@@ -393,10 +396,19 @@ components:
             Unsupported. The first mention of a node names its object type; a later
             one may omit the label but must not contradict it.
 
-            A path may contain several relationships. Each names exactly one relation type and
+            A path may contain several relationships. Each names its relation type and
             may be written -[:R]->, <-[:R]- or undirected as -[:R]-; each node names exactly
             one object type and may carry an inline property map, which means the equalities
-            it stands for.
+            it stands for. A relationship may name several relation types separated by |, as in
+            -[:A|B]->, matching any of them: the query reads each relation type and puts the
+            rows they match together, so two nodes linked under both are two rows, and grouping,
+            aggregates, DISTINCT, ORDER BY, SKIP and LIMIT apply to all of the rows together. A
+            relationship variable is the relationship of the type that matched its row. A
+            listed relation type that cannot connect the two nodes the way the pattern reads it
+            matches nothing, and only none connecting is an error. In an OPTIONAL MATCH, a row
+            is kept with the optional side null only when none of them matches, and the node it
+            introduces needs a primary key. A query's relationships may make at most 20 choices
+            of relation types between them, an OPTIONAL MATCH's counting one more: none found. The exception: a relationship without a type, -[]- with no variable, is accepted only to count neighbours (degree), as in OPTIONAL MATCH (t)-[]-(y) RETURN t.id AS id, count(y) AS degree: it runs once per relation type that reaches t and adds the counts up; the neighbour may leave its label out and appears only in count(y) or count(y.property) (or count(*) under MATCH), never returned, filtered or counted DISTINCT; it sorts by returned columns only, cannot be combined with WITH or UNION, and reads at most 20 relation types.
 
             Cypher forbids one MATCH from traversing the same relationship twice, and that
             is enforced: within one MATCH, every pair of hops over one relation type must

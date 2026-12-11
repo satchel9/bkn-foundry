@@ -21,9 +21,10 @@ from app.test.test_public_execution import AUTH, BODY, URL, environment, parse_s
 
 
 class CanvasContext(BaseModel):
+    # A provider's context model accepts {}; this one refuses what it does not know.
     model_config = {"extra": "forbid"}
-    canvas_id: str
-    revision: int
+    canvas_id: str = ""
+    revision: int = 0
 
 
 def _tool(name, run):
@@ -87,26 +88,13 @@ def test_reference_names_a_registered_provider_and_its_tools():
 def test_load_tools_mounts_the_current_runs_tools_first():
     async def run():
         builtin_tools.set_current(_run())
-
-        async def toolbox(refs, account_id, account_type):
-            async def other(note: str = "") -> str:
-                return "toolbox"
-
-            return [StructuredTool.from_function(coroutine=other, name="canvas_state", description="x")]
-
-        original = tools_module._toolbox_tools
-        tools_module._toolbox_tools = toolbox
-        try:
-            loaded = await tools_module.load_tools(
-                [{"type": "builtin", "provider": "test_canvas", "tools": ["canvas_state"]}],
-                "user-1",
-                "user",
-            )
-        finally:
-            tools_module._toolbox_tools = original
-        # The subset is honoured and the builtin tool wins the name collision.
-        names = [t.name for t in loaded if t.name != "read_skill_file"]
-        assert names == ["canvas_state"]
+        loaded = await tools_module.load_tools(
+            [{"type": "builtin", "provider": "test_canvas", "tools": ["canvas_state"]}],
+            "user-1",
+            "user",
+        )
+        # The subset is honoured, and Community never adds a Skill reader.
+        assert [t.name for t in loaded] == ["canvas_state"]
         assert builtin_tools.is_builtin(loaded[0])
         assert await loaded[0].ainvoke({"note": ""}) == "canvas_state ok"
 
@@ -230,27 +218,29 @@ def test_invalid_fragment_fails_the_execution(monkeypatch):
     asyncio.run(run())
 
 
-def test_provider_context_is_required_validated_and_not_sent_elsewhere(monkeypatch):
+def test_provider_context_never_refuses_the_question(monkeypatch):
+    # Each of these used to answer 400 BknAgent.Execution.ContextInvalid or ContextMissing.
     async def run():
         async with environment(monkeypatch) as (client, factory, calls):
-            # An Agent without the provider must not receive canvas context.
+            # An Agent without the provider ignores canvas context.
             body = {**BODY, "context": {"kn_id": "network-1", "canvas": CANVAS}}
             response = await client.post(URL, json=body, headers=AUTH)
-            assert response.status_code == 400
-            assert response.json()["code"] == "BknAgent.Execution.ContextInvalid"
+            assert response.status_code == 200, response.text
+            assert parse_sse(response.text)[-1][1]["status"] == "succeeded"
+            assert len(calls) == 1
 
+            # An Agent with it reads a missing or invalid canvas as an empty one.
             await _use_builtin(factory, [{"type": "builtin", "provider": "test_canvas"}])
-            missing = await client.post(URL, json=BODY, headers=AUTH)
-            assert missing.status_code == 400
-            assert missing.json()["code"] == "BknAgent.Execution.ContextMissing"
-            wrong = await client.post(
-                URL,
-                json={**BODY, "context": {"kn_id": "network-1", "canvas": {"canvas_id": "c1"}}},
-                headers=AUTH,
-            )
-            assert wrong.status_code == 400
-            assert wrong.json()["code"] == "BknAgent.Execution.ContextInvalid"
-            assert calls == []
+            monkeypatch.setattr(executions, "stream_chat", _chat_calling("show_instances"))
+            for request_id, canvas in (("request-2", None), ("request-3", {"canvas_id": "c1", "unknown": 1})):
+                context = {"kn_id": "network-1", **({"canvas": canvas} if canvas else {})}
+                sent = {**BODY, "client_request_id": request_id, "context": context}
+                events = parse_sse((await client.post(URL, json=sent, headers=AUTH)).text)
+                assert events[-1][1]["status"] == "succeeded", events
+                assert dict(events)["result"]["content"]["canvas_result"] == {
+                    "canvas_id": "",
+                    "actions": ["show_instances"],
+                }
 
     asyncio.run(run())
 
@@ -286,76 +276,12 @@ def test_an_agent_mounts_one_builtin_provider(monkeypatch):
     asyncio.run(run())
 
 
-def test_graph_explorer_reads_the_canvas_and_validates_its_result():
-    from app.core import graph_explorer_tools as graph
-
-    canvas = graph.CanvasContext(
-        canvas_id="c1",
-        revision=4,
-        nodes=[
-            {"id": f"team-{i}", "object_type_id": "teams", "label": f"T{i}"} for i in range(3)
-        ]
-        + [{"id": "match-1", "object_type_id": "matches"}],
-        edges=[
-            {"id": "e1", "relation_type_id": "plays", "source": "team-0", "target": "match-1"}
-        ],
-        selected_ids=["team-1"],
-        view={"layout": "force"},
-        object_types=[{"id": "teams", "name": "球队"}],
-    )
-    run = builtin_tools.Run(
-        provider=builtin_tools.get("graph_explorer"),
-        kn_id="network-1",
-        context=canvas,
-        account_id="user-1",
-        account_type="user",
-    )
-    tools = {t.name: t for t in builtin_tools.get("graph_explorer").factory(run)}
-
-    async def read():
-        state = json.loads(
-            await tools["canvas_state"].ainvoke({"object_types": ["teams"], "offset": 1, "limit": 1})
-        )
-        assert state["total_nodes"] == 4
-        assert state["nodes"]["count"] == 3
-        assert [n["id"] for n in state["nodes"]["items"]] == ["team-1"]
-        assert state["nodes"]["next_offset"] == 2
-        assert state["edges"]["total"] == 1
-        view = json.loads(await tools["view_state"].ainvoke({}))
-        assert view["view"] == {"layout": "force"}
-        assert view["object_types"] == [{"id": "teams", "name": "球队"}]
-
-    asyncio.run(read())
-    result = builtin_tools.get("graph_explorer").result(run)
-    assert result["canvas_id"] == "c1" and result["base_revision"] == 4
-    assert result["actions"] == []
-
-    run.state["actions"] = [{"action_id": "a1", "type": "drop_everything"}]
-    with pytest.raises(ValueError, match="not allowed"):
-        builtin_tools.get("graph_explorer").result(run)
-    run.state["actions"] = []
-    run.state["edges"] = {
-        "e2": {"id": "e2", "relation_type_id": "plays", "source": "team-0", "target": "ghost"}
-    }
-    with pytest.raises(ValueError, match="endpoint"):
-        builtin_tools.get("graph_explorer").result(run)
-
-
-def test_graph_explorer_canvas_is_bounded_and_strict():
-    from app.core import graph_explorer_tools as graph
-
-    with pytest.raises(ValidationError):
-        graph.CanvasContext(canvas_id="c1", revision=1, unexpected=True)
-    with pytest.raises(ValidationError):
-        graph.CanvasContext(canvas_id="c1", revision=-1)
-
-
 def test_admin_lists_tools_by_source():
     from app.routers.agent_settings import _tool_sources
 
     sources = _tool_sources(
         [
-            {"type": "builtin", "provider": "graph_explorer"},
+            {"type": "builtin", "provider": "test_canvas"},
             {"type": "builtin", "provider": "test_canvas", "tools": ["show_instances"]},
             {"type": "context_loader", "allowed_tools": ["search_schema", "run_cypher"]},
             {"type": "context_loader"},
@@ -363,15 +289,12 @@ def test_admin_lists_tools_by_source():
             "not a reference",
         ]
     )
-    graph = sources[0].definitions
-    from app.core.graph_explorer_tools import TOOL_NAMES
-
-    assert [d["name"] for d in graph] == sorted(TOOL_NAMES)
-    canvas_state = next(d for d in graph if d["name"] == "canvas_state")
-    assert set(canvas_state["parameters"]["properties"]) == {"object_types", "offset", "limit"}
+    canvas = sources[0].definitions
+    assert [d["name"] for d in canvas] == ["canvas_state", "show_instances"]
+    assert set(canvas[0]["parameters"]["properties"]) == {"note"}
     assert [d["name"] for d in sources[1].definitions] == ["show_instances"]
     assert [s.model_dump(exclude_none=True, exclude={"definitions"}) for s in sources] == [
-        {"type": "builtin", "provider": "graph_explorer", "names": [d["name"] for d in graph]},
+        {"type": "builtin", "provider": "test_canvas", "names": ["canvas_state", "show_instances"]},
         {"type": "builtin", "provider": "test_canvas", "names": ["show_instances"]},
         {"type": "context_loader", "names": ["run_cypher", "search_schema"]},
         {"type": "context_loader"},

@@ -13,8 +13,8 @@ import (
 	"sync"
 
 	sq "github.com/Masterminds/squirrel"
-	"github.com/bytedance/sonic"
 	libdb "github.com/openbkn-ai/bkn-foundry/comm-go/db"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -58,14 +58,14 @@ func (a *actionScheduleAccess) CreateSchedule(ctx context.Context, tx *sql.Tx, s
 		attr.Key("db_url").String(libdb.GetDBUrl()),
 		attr.Key("db_type").String(libdb.GetDBType()))
 
-	instanceIdentitiesStr, err := sonic.MarshalString(schedule.InstanceIdentities)
+	instanceIdentitiesStr, err := jsoncodec.MarshalString(schedule.InstanceIdentities)
 	if err != nil {
 		logger.Errorf("Failed to marshal _instance_identities: %s", common.SafeErrorSummary(err))
 		span.SetStatus(codes.Error, "Marshal _instance_identities failed")
 		return err
 	}
 
-	dynamicParamsStr, err := sonic.MarshalString(schedule.DynamicParams)
+	dynamicParamsStr, err := jsoncodec.MarshalString(schedule.DynamicParams)
 	if err != nil {
 		logger.Errorf("Failed to marshal dynamic_params: %s", common.SafeErrorSummary(err))
 		span.SetStatus(codes.Error, "Marshal dynamic_params failed")
@@ -112,6 +112,10 @@ func (a *actionScheduleAccess) CreateSchedule(ctx context.Context, tx *sql.Tx, s
 		columns = append(columns, "f_execution_subject", "f_execution_subject_type")
 		values = append(values, schedule.ExecutionSubject.ID, schedule.ExecutionSubject.Type)
 	}
+	if schedule.Source != "" {
+		columns = append(columns, "f_source")
+		values = append(values, schedule.Source)
+	}
 	sqlStr, vals, err := sq.Insert(SCHEDULE_TABLE_NAME).Columns(columns...).Values(values...).ToSql()
 	if err != nil {
 		logger.Errorf("Failed to build insert sql: %s", common.SafeErrorSummary(err))
@@ -119,7 +123,7 @@ func (a *actionScheduleAccess) CreateSchedule(ctx context.Context, tx *sql.Tx, s
 		return err
 	}
 
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if tx != nil {
 		_, err = tx.ExecContext(ctx, sqlStr, vals...)
@@ -154,7 +158,7 @@ func (a *actionScheduleAccess) UpdateSchedule(ctx context.Context, tx *sql.Tx, s
 		builder = builder.Set("f_cron_expression", schedule.CronExpression)
 	}
 	if schedule.InstanceIdentities != nil {
-		instanceIdentitiesStr, err := sonic.MarshalString(schedule.InstanceIdentities)
+		instanceIdentitiesStr, err := jsoncodec.MarshalString(schedule.InstanceIdentities)
 		if err != nil {
 			logger.Errorf("Failed to marshal _instance_identities: %s", common.SafeErrorSummary(err))
 			span.SetStatus(codes.Error, "Marshal _instance_identities failed")
@@ -163,7 +167,7 @@ func (a *actionScheduleAccess) UpdateSchedule(ctx context.Context, tx *sql.Tx, s
 		builder = builder.Set("f_instance_identities", instanceIdentitiesStr)
 	}
 	if schedule.DynamicParams != nil {
-		dynamicParamsStr, err := sonic.MarshalString(schedule.DynamicParams)
+		dynamicParamsStr, err := jsoncodec.MarshalString(schedule.DynamicParams)
 		if err != nil {
 			logger.Errorf("Failed to marshal dynamic_params: %s", common.SafeErrorSummary(err))
 			span.SetStatus(codes.Error, "Marshal dynamic_params failed")
@@ -193,7 +197,7 @@ func (a *actionScheduleAccess) UpdateSchedule(ctx context.Context, tx *sql.Tx, s
 		return err
 	}
 
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if tx != nil {
 		_, err = tx.ExecContext(ctx, sqlStr, vals...)
@@ -248,7 +252,7 @@ func (a *actionScheduleAccess) DeleteSchedulesByKnID(ctx context.Context, tx *sq
 		span.SetStatus(codes.Error, "Build sql failed")
 		return err
 	}
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if _, err = tx.ExecContext(ctx, sqlStr, vals...); err != nil {
 		span.SetStatus(codes.Error, "Delete data error")
@@ -276,7 +280,7 @@ func (a *actionScheduleAccess) DeleteSchedules(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if tx != nil {
 		_, err = tx.ExecContext(ctx, sqlStr, vals...)
@@ -385,6 +389,9 @@ func (a *actionScheduleAccess) ListSchedules(ctx context.Context, query interfac
 	if query.Status != "" {
 		builder = builder.Where(sq.Eq{"f_status": query.Status})
 	}
+	if query.Source != "" {
+		builder = builder.Where(sq.Eq{"f_source": query.Source})
+	}
 
 	if query.Sort != "" {
 		orderBy, err := common.SafeOrderBy(query.Sort, query.Direction)
@@ -407,7 +414,7 @@ func (a *actionScheduleAccess) ListSchedules(ctx context.Context, query interfac
 		return nil, err
 	}
 
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := a.db.QueryContext(ctx, sqlStr, vals...)
 	if err != nil {
@@ -451,6 +458,9 @@ func (a *actionScheduleAccess) GetSchedulesTotal(ctx context.Context, queryParam
 	}
 	if queryParams.Status != "" {
 		query = query.Where(sq.Eq{"f_status": queryParams.Status})
+	}
+	if queryParams.Source != "" {
+		query = query.Where(sq.Eq{"f_source": queryParams.Source})
 	}
 
 	sqlStr, vals, err := query.ToSql()
@@ -608,7 +618,7 @@ func (a *actionScheduleAccess) buildSelectQuery() sq.SelectBuilder {
 		"f_updater_type",
 		"f_update_time",
 	}
-	columns = append(columns, "f_execution_subject", "f_execution_subject_type")
+	columns = append(columns, "f_execution_subject", "f_execution_subject_type", "f_source")
 	return sq.Select(columns...).From(SCHEDULE_TABLE_NAME)
 }
 
@@ -646,7 +656,7 @@ func (a *actionScheduleAccess) scanScheduleValue(scanner scheduleScanner) (*inte
 		&schedule.Updater.Type,
 		&schedule.UpdateTime,
 	}
-	destinations = append(destinations, &schedule.ExecutionSubject.ID, &schedule.ExecutionSubject.Type)
+	destinations = append(destinations, &schedule.ExecutionSubject.ID, &schedule.ExecutionSubject.Type, &schedule.Source)
 	err := scanner.Scan(destinations...)
 	if err != nil {
 		return nil, err
@@ -657,14 +667,14 @@ func (a *actionScheduleAccess) scanScheduleValue(scanner scheduleScanner) (*inte
 	}
 
 	if instanceIdentitiesStr != "" {
-		if err := sonic.UnmarshalString(instanceIdentitiesStr, &schedule.InstanceIdentities); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(instanceIdentitiesStr), &schedule.InstanceIdentities); err != nil {
 			logger.Warnf("Failed to unmarshal _instance_identities for schedule %s: %s", schedule.ID, common.SafeErrorSummary(err))
 			// Initialize to empty slice to avoid nil pointer issues
 			schedule.InstanceIdentities = []map[string]any{}
 		}
 	}
 	if dynamicParamsStr != "" {
-		if err := sonic.UnmarshalString(dynamicParamsStr, &schedule.DynamicParams); err != nil {
+		if err := jsoncodec.Unmarshal([]byte(dynamicParamsStr), &schedule.DynamicParams); err != nil {
 			logger.Warnf("Failed to unmarshal dynamic_params for schedule %s: %s", schedule.ID, common.SafeErrorSummary(err))
 			// Initialize to empty map to avoid nil pointer issues
 			schedule.DynamicParams = map[string]any{}

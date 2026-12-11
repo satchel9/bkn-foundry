@@ -14,7 +14,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/common"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
 
 type payloadArtifactScope struct {
@@ -54,7 +54,7 @@ func (evidencePayloadArtifactWriter) Put(ctx context.Context, mediaType string, 
 		return "", "", errors.New("payload artifact requires interaction identity")
 	}
 	var content any
-	if err := common.UnmarshalPreciseJSON(raw, &content); err != nil {
+	if err := jsoncodec.Unmarshal(raw, &content); err != nil {
 		return "", "", err
 	}
 	digest, err := hashArtifactContent(content)
@@ -64,13 +64,7 @@ func (evidencePayloadArtifactWriter) Put(ctx context.Context, mediaType string, 
 	idSeed := strings.Join([]string{scope.InteractionID, scope.OperationID, scope.Direction, digest}, "|")
 	idSum := sha256.Sum256([]byte(idSeed))
 	artifactID := "art_payload_" + hex.EncodeToString(idSum[:16])
-	artifactType := "data_result"
-	if scope.Direction == "input" {
-		artifactType = "query"
-	}
-	if scope.Direction == "error" || scope.Direction == "logic_result" {
-		artifactType = "logic_execution"
-	}
+	artifactType, _ := artifactTypeForDirection(scope.Direction)
 	artifact := map[string]any{
 		"artifact_id": artifactID, "artifact_type": artifactType,
 		"bkn.request.id": ec.requestID, "trace_id": ec.traceID,

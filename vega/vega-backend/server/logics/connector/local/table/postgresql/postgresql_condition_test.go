@@ -72,6 +72,14 @@ func toSQL(t *testing.T, connector *PostgresqlConnector, cond interfaces.FilterC
 
 // TestPostgresqlConnectorConvertFilterCondition 校验 LIKE 参数绑定仅转义模式字符，不额外转义 SQL 字面量。
 func TestPostgresqlConnectorConvertFilterCondition(t *testing.T) {
+	t.Run("singleton IN uses equality with the original integer", func(t *testing.T) {
+		value := json.Number("9007199254740993")
+		condition := mustNewCond(t, "age", "in", []any{value})
+		sql, args := toSQL(t, &PostgresqlConnector{}, condition)
+		assert.Equal(t, `("age" = $1)`, sql)
+		assert.Equal(t, []any{value.String()}, args)
+		assert.Equal(t, []any{value}, condition.(*filter_condition.InCond).Value)
+	})
 	t.Run("resource columns preserve full names with or without metadata", func(t *testing.T) {
 		for _, name := range []string{"tenant.id", " tenant.id ", "tenant.part.id", "tenant`id.part"} {
 			t.Run(name, func(t *testing.T) {
@@ -235,9 +243,15 @@ func TestPostgresqlConnectorConvertFilterCondition(t *testing.T) {
 func TestPostgresqlConnectorConvertFilterConditionLike(t *testing.T) {
 	field := &interfaces.Property{Name: "name", OriginalName: "name", Type: interfaces.DataType_String}
 	for _, operation := range []string{"like", "not_like"} {
-		for _, pattern := range []string{"", "%", "_", "%ali%", "ali%", "%ali", "中文_😀%", ".*", `a*b?c`, `50\%`, `a\_b`, `a\\b`, `a\nb`, "O'Reilly%_!"} {
+		for _, pattern := range []string{"", "   ", "%", "_", "%ali%", "ali%", "%ali", "中文_😀%", ".*", `a*b?c`, `50\%`, `a\_b`, `a\\b`, `a\nb`, "O'Reilly%_!"} {
 			t.Run(operation+"/"+pattern, func(t *testing.T) {
 				condition, err := filter_condition.NewFilterCondition(t.Context(), &interfaces.FilterCondCfg{Field: "name", Operation: operation, Value: pattern}, map[string]*interfaces.Property{"name": field})
+				if pattern == "" {
+					var invalid *interfaces.ConditionBuildError
+					require.ErrorAs(t, err, &invalid)
+					assert.Nil(t, condition)
+					return
+				}
 				require.NoError(t, err)
 				text, args := toSQL(t, &PostgresqlConnector{}, condition)
 				keyword := "LIKE"

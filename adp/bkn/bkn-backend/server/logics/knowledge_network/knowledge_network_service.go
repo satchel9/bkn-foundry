@@ -17,8 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
@@ -31,9 +31,7 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/action_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/batchindex"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/capability_binding"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/concept_group"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/model_factory"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
@@ -89,8 +87,8 @@ func NewKNService(appSetting *common.AppSetting) interfaces.KNServiceWithProxyMu
 			ata:        logics.ATA,
 			aoa:        logics.AOA,
 			cba:        logics.CBA,
-			cbs:        capability_binding.NewCapabilityBindingService(appSetting),
-			ats:        action_type.NewActionTypeService(appSetting),
+			cbs:        logics.CBS,
+			ats:        logics.ATS,
 			cga:        logics.CGA,
 			cgs:        concept_group.NewConceptGroupService(appSetting),
 			db:         logics.DB,
@@ -199,11 +197,7 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 	currentTime := time.Now().UnixMilli()
 	// Generate a distributed ID when the submitted model ID is empty.
 	if kn.KNID == "" {
-		generatedID, generateErr := uuid.NewV7()
-		if generateErr != nil {
-			return "", fmt.Errorf("generate knowledge network UUIDv7: %w", generateErr)
-		}
-		kn.KNID = generatedID.String()
+		kn.KNID = uuid.NewV7().String()
 	}
 	if kn.Branch == "" {
 		kn.Branch = interfaces.MAIN_BRANCH
@@ -211,6 +205,9 @@ func (kns *knowledgeNetworkService) CreateKN(ctx context.Context, kn *interfaces
 	// A network versioned from the start keeps what the request defines in its draft.
 	versioned := kn.Versioning != nil && kn.Versioning.Requested
 	if versioned {
+		if !logics.KNVersioningAvailable() {
+			return "", logics.KNVersionEditionError(ctx)
+		}
 		if kn.Branch != interfaces.MAIN_BRANCH && kn.Branch != interfaces.DRAFT_BRANCH {
 			return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_KNVersion_InvalidVersion).
 				WithErrorDetails("a versioned knowledge network is created on its main and draft branches")
@@ -516,6 +513,9 @@ func (kns *knowledgeNetworkService) ValidateKN(ctx context.Context, kn *interfac
 		}
 	}
 	if len(plan.ActionTypes) > 0 {
+		if kns.ats == nil {
+			return logics.DynamicModelEditionError(validateCtx)
+		}
 		if err := kns.ats.ValidateActionTypes(validateCtx, knID, branch, plan.ActionTypes, strictMode, batch, mode); err != nil {
 			return err
 		}
@@ -1028,6 +1028,9 @@ func (kns *knowledgeNetworkService) loadExportResources(ctx context.Context, kn 
 		},
 		func(ctx context.Context) error {
 			var err error
+			if kns.ats == nil {
+				return nil
+			}
 			actionTypes, _, err = kns.ats.ListActionTypes(ctx, interfaces.ActionTypesQueryParams{
 				PaginationQueryParameters: interfaces.PaginationQueryParameters{
 					Limit: -1,
@@ -1346,10 +1349,12 @@ func (kns *knowledgeNetworkService) GetStatByKN(ctx context.Context, kn *interfa
 			berrors.BknBackend_KnowledgeNetwork_InternalError_GetRelationTypesTotalFailed).WithErrorDetails(err.Error())
 	}
 
-	// Action type count.
+	// Action type count, without the recognition actions of event classes: the action type list
+	// leaves them out, and the event classes are counted on their own.
 	atCnt, err := kns.ata.GetActionTypesTotal(ctx, interfaces.ActionTypesQueryParams{
-		KNID:   kn.KNID,
-		Branch: kn.Branch,
+		KNID:                 kn.KNID,
+		Branch:               kn.Branch,
+		ExcludeOperationKind: interfaces.ActionOperationEvent,
 	})
 	if err != nil {
 		logger.Errorf("GetActionTypesTotal in knowledge network[%s] error: %s", kn.KNID, err.Error())
@@ -1406,7 +1411,10 @@ func (kns *knowledgeNetworkService) GetStatByKN(ctx context.Context, kn *interfa
 
 	// Capability binding counts. One grouped query covers every stored type; the service also
 	// splits function bindings into functions and APIs, which needs the owning box's kind.
-	capabilityTotals, err := kns.cbs.GetCapabilityTotalsByType(ctx, kn.KNID, kn.Branch)
+	var capabilityTotals map[string]int
+	if kns.cbs != nil {
+		capabilityTotals, err = kns.cbs.GetCapabilityTotalsByType(ctx, kn.KNID, kn.Branch)
+	}
 	if err != nil {
 		logger.Errorf("GetBindingsTotalByType in knowledge network[%s] error: %s", kn.KNID, err.Error())
 		span.SetStatus(codes.Error, fmt.Sprintf("GetBindingsTotalByType in knowledge network[%s], error: %v", kn.KNID, err))
@@ -1428,6 +1436,21 @@ func (kns *knowledgeNetworkService) GetStatByKN(ctx context.Context, kn *interfa
 		APIsTotal:      capabilityTotals[interfaces.CAPABILITY_TYPE_API],
 		MCPToolsTotal:  capabilityTotals[interfaces.CAPABILITY_TYPE_MCP_TOOL],
 	}
+
+	// Event classes are object types too; the workspace lists them on a page of their own.
+	eventClassCnt, err := kns.ota.GetObjectTypesTotal(ctx, interfaces.ObjectTypesQueryParams{
+		KNID:   kn.KNID,
+		Branch: kn.Branch,
+		Kind:   interfaces.ObjectTypeKindEvent,
+	})
+	if err != nil {
+		logger.Errorf("Count the event classes in knowledge network[%s] error: %s", kn.KNID, err.Error())
+		span.SetStatus(codes.Error, fmt.Sprintf("Count the event classes in knowledge network[%s], error: %v", kn.KNID, err))
+
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+			berrors.BknBackend_KnowledgeNetwork_InternalError_GetObjectTypesTotalFailed).WithErrorDetails(err.Error())
+	}
+	statistics.EventClassesTotal = &eventClassCnt
 
 	span.SetStatus(codes.Ok, "")
 	return statistics, nil
@@ -1513,6 +1536,7 @@ func (kns *knowledgeNetworkService) UpdateKN(ctx context.Context, tx *sql.Tx, kn
 			WithErrorDetails(err.Error())
 	}
 
+	kns.keepCreationInfo(ctx, kn)
 	err = kns.InsertDatasetData(ctx, kn)
 	if err != nil {
 		logger.Errorf("InsertDatasetData error: %s", err.Error())
@@ -1667,7 +1691,21 @@ func (kns *knowledgeNetworkService) deleteKNBranch(ctx context.Context, tx *sql.
 	}
 
 	// Delete all action types before the object types they can reference.
-	err := kns.ats.DeleteActionTypesByKnID(ctx, tx, knID, branch)
+	var err error
+	if kns.ats != nil {
+		err = kns.ats.DeleteActionTypesByKnID(ctx, tx, knID, branch)
+	} else if kns.ata != nil {
+		var ids []string
+		ids, err = kns.ata.GetActionTypeIDsByKnID(ctx, knID, branch)
+		if err == nil {
+			_, err = kns.ata.DeleteActionTypesByKnID(ctx, tx, knID, branch)
+		}
+		if err == nil {
+			permission.TrackKNChildAuthorizationCleanup(ctx, interfaces.RESOURCE_TYPE_ACTION_TYPE, knID, branch, ids)
+		} else {
+			err = httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_ActionType_InternalError).WithErrorDetails(err.Error())
+		}
+	}
 	if err != nil {
 		logger.Errorf("DeleteActionTypesByKnID error: %s", err.Error())
 		return err
@@ -1712,7 +1750,15 @@ func (kns *knowledgeNetworkService) deleteKNBranch(ctx context.Context, tx *sql.
 	// Delete the capability bindings of the business knowledge network. A knowledge network ID
 	// can be supplied by the caller, so leaving the rows behind would let a network recreated
 	// under the same ID inherit Skills and functions its owner never mounted.
-	err = kns.cbs.DeleteCapabilitiesByKnID(ctx, tx, knID, branch)
+	if kns.cbs != nil {
+		err = kns.cbs.DeleteCapabilitiesByKnID(ctx, tx, knID, branch)
+	} else if kns.cba != nil {
+		_, err = kns.cba.DeleteBindingsByKnID(ctx, tx, knID, branch)
+		if err != nil {
+			err = httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
+				berrors.BknBackend_CapabilityBinding_InternalError_DeleteBindingsFailed).WithErrorDetails(err.Error())
+		}
+	}
 	if err != nil {
 		logger.Errorf("DeleteCapabilitiesByKnID error: %s", err.Error())
 		return err
@@ -1720,7 +1766,7 @@ func (kns *knowledgeNetworkService) deleteKNBranch(ctx context.Context, tx *sql.
 
 	docid := interfaces.GenerateConceptDocuemtnID(knID,
 		interfaces.MODULE_TYPE_KN, knID, branch)
-	err = kns.vbs.DeleteDatasetDocumentByID(ctx, interfaces.BKN_DATASET_ID, docid)
+	err = kns.vbs.DeleteConceptDatasetDocumentByID(ctx, docid)
 	if err != nil {
 		logger.Errorf("DeleteDatasetDocumentByID error: %s", err.Error())
 		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -1735,7 +1781,7 @@ func (kns *knowledgeNetworkService) deleteKNBranch(ctx context.Context, tx *sql.
 			{"field": "branch", "operation": "==", "value": branch, "value_from": "const"},
 		},
 	}
-	err = kns.vbs.DeleteDatasetDocumentsByQuery(ctx, interfaces.BKN_DATASET_ID, filterCondition)
+	err = kns.vbs.DeleteConceptDatasetDocumentsByQuery(ctx, filterCondition)
 	if err != nil {
 		logger.Errorf("DeleteDatasetDocumentsByQuery error: %s", err.Error())
 		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -1980,6 +2026,21 @@ func (kns *knowledgeNetworkService) rewriteOtherBranchDocuments(ctx context.Cont
 	}
 }
 
+// keepCreationInfo gives kn the creator and create time stored on its branch. An update does not
+// change them and its request does not carry them, so the branch's concept document, built from
+// the request, would otherwise lose them (#3433). The other branches' documents are built from
+// their stored rows and keep them already.
+func (kns *knowledgeNetworkService) keepCreationInfo(ctx context.Context, kn *interfaces.KN) {
+	row, err := kns.kna.GetKNByID(ctx, kn.KNID, kn.Branch)
+	if err != nil {
+		otellog.LogError(ctx, fmt.Sprintf("Read the creation info of the network on %s failed", kn.Branch), err)
+		return
+	}
+	if row != nil {
+		kn.Creator, kn.CreateTime = row.Creator, row.CreateTime
+	}
+}
+
 // sameBasicInfo reports whether row already has the basic information of kn that the network's
 // concept document carries.
 func sameBasicInfo(row, kn *interfaces.KN) bool {
@@ -2065,8 +2126,7 @@ func (kns *knowledgeNetworkService) writeNetworkDocument(ctx context.Context, kn
 	if err != nil {
 		return err
 	}
-	err = vega_backend.WriteDatasetDocuments(ctx, kns.vbs, interfaces.BKN_DATASET_ID,
-		[]vega_backend.DatasetDocument{document})
+	err = kns.vbs.WriteConceptDatasetDocuments(ctx, []interfaces.DatasetDocument{document})
 	if err != nil {
 		logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 		return err

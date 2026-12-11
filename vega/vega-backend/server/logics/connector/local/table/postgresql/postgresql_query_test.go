@@ -65,7 +65,7 @@ func TestPostgresqlConnectorExecuteQuery(t *testing.T) {
 		result, err := connector.ExecuteQuery(t.Context(), resource, &interfaces.ResourceDataQueryParams{ActualFilterCond: cond, Sort: []*interfaces.SortField{{Field: "amount", Direction: interfaces.ASC_DIRECTION}}, Paging: interfaces.PagingRequest{Limit: 10}, NeedTotal: true})
 		require.NoError(t, err)
 		assert.Equal(t, []map[string]any{{"amount": "92233720368547758.07"}, {"amount": "-92233720368547758.08"}, {"amount": "0.00"}, {"amount": nil}}, result.Entries)
-		assert.Equal(t, int64(4), result.TotalCount)
+		assert.Equal(t, new(int64(4)), result.TotalCount)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -368,7 +368,7 @@ func TestPostgresqlConnectorExecuteQuery(t *testing.T) {
 	}{
 		{name: "select references removed column"},
 		{name: "row iteration returns unknown column", rowError: true},
-		{name: "count query returns unknown column", needTotal: true},
+		{name: "count failure leaves total absent after rows were read", needTotal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
@@ -388,6 +388,14 @@ func TestPostgresqlConnectorExecuteQuery(t *testing.T) {
 			}
 
 			result, err := connector.ExecuteQuery(context.Background(), resource, params)
+
+			if tc.needTotal {
+				require.NoError(t, err)
+				require.Equal(t, []map[string]any{{"missing": "value"}}, result.Entries)
+				assert.Nil(t, result.TotalCount)
+				require.NoError(t, mock.ExpectationsWereMet())
+				return
+			}
 
 			assert.Nil(t, result)
 			var invalid *interfaces.SourceQueryInvalidParameterError
@@ -445,9 +453,9 @@ func TestPostgresqlConnectorExecuteQuery(t *testing.T) {
 				result, err := connector.ExecuteQuery(context.Background(), resource, params)
 				require.NoError(t, err)
 				assert.Empty(t, result.Entries)
-				wantTotal := int64(0)
+				var wantTotal *int64
 				if needTotal {
-					wantTotal = tc.total
+					wantTotal = &tc.total
 				}
 				assert.Equal(t, wantTotal, result.TotalCount)
 				require.NoError(t, mock.ExpectationsWereMet())
@@ -526,13 +534,15 @@ func TestPostgresqlConnectorExecuteQueryQuotesCalendarIntervalIdentifiers(t *tes
 	}
 	expectedQuery := `SELECT TO_CHAR(DATE_TRUNC('day', "createdAt"), 'YYYY-MM-DD') AS "createdAt", COUNT("id") AS "__value" FROM "public"."events" GROUP BY TO_CHAR(DATE_TRUNC('day', "createdAt"), 'YYYY-MM-DD') ORDER BY "createdAt" ASC NULLS FIRST LIMIT 20`
 	mock.ExpectQuery(expectedQuery).WithoutArgs().
-		WillReturnRows(sqlmock.NewRows([]string{"createdAt", "__value"}).AddRow("2024-01-01", 1))
+		WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+			sqlmock.NewColumn("createdAt").OfType("TEXT", ""), sqlmock.NewColumn("__value").OfType("INT8", int64(0)),
+		).AddRow("2024-01-01", 1))
 
 	mock.ExpectQuery(`SELECT COUNT(*) FROM (SELECT TO_CHAR(DATE_TRUNC('day', "createdAt"), 'YYYY-MM-DD') AS "createdAt", COUNT("id") AS "__value" FROM "public"."events" GROUP BY TO_CHAR(DATE_TRUNC('day', "createdAt"), 'YYYY-MM-DD')) AS "_resource_total"`).WithoutArgs().WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	result, err := connector.ExecuteQuery(context.Background(), resource, params)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"createdAt", "__value"}, result.Columns)
-	assert.Equal(t, int64(1), result.TotalCount)
+	assert.Equal(t, []interfaces.ColumnInfo{{Name: "createdAt", Type: interfaces.DataType_Text, NativeType: "TEXT"}, {Name: "__value", Type: interfaces.DataType_Integer, NativeType: "INT8"}}, result.Columns)
+	assert.Equal(t, new(int64(1)), result.TotalCount)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -557,11 +567,13 @@ func TestPostgresqlConnectorExecuteQueryAliasesGroupByFields(t *testing.T) {
 	expectedQuery := "SELECT \"group_key\" AS \"groupKey\", COUNT(\"id\") AS \"__value\" " +
 		"FROM \"public\".\"events\" GROUP BY \"group_key\" ORDER BY \"groupKey\" ASC NULLS FIRST LIMIT 20"
 	mock.ExpectQuery(expectedQuery).
-		WillReturnRows(sqlmock.NewRows([]string{"groupKey", "__value"}).AddRow("priority", 1))
+		WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+			sqlmock.NewColumn("groupKey").OfType("TEXT", ""), sqlmock.NewColumn("__value").OfType("INT8", int64(0)),
+		).AddRow("priority", 1))
 
 	result, err := connector.ExecuteQuery(context.Background(), resource, params)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"groupKey", "__value"}, result.Columns)
+	assert.Equal(t, []interfaces.ColumnInfo{{Name: "groupKey", Type: interfaces.DataType_Text, NativeType: "TEXT"}, {Name: "__value", Type: interfaces.DataType_Integer, NativeType: "INT8"}}, result.Columns)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -688,6 +700,32 @@ func TestPostgresqlConnectorConnectionString(t *testing.T) {
 
 // TestPostgresqlConnectorExecuteSQLBuilder 验证真正执行 $n 参数、二进制内容及源错误分类。
 func TestPostgresqlConnectorExecuteSQLBuilder(t *testing.T) {
+	t.Run("computed timestamps retain their native types", func(t *testing.T) {
+		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		connector := &PostgresqlConnector{db: db, connected: true}
+		query := sb.Select(
+			&sb.Alias{Expr: &sb.Function{Name: "COALESCE", Args: []sb.SqlNode{&sb.Column{Name: "local_ts"}}}, Name: "local_value"},
+			&sb.Alias{Expr: &sb.Function{Name: "COALESCE", Args: []sb.SqlNode{&sb.Column{Name: "instant"}}}, Name: "zoned_value"},
+		).From(&sb.Table{SourceIdentifier: "events"})
+		stamp := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+		mock.ExpectQuery(`SELECT COALESCE("local_ts") AS "local_value", COALESCE("instant") AS "zoned_value" FROM events`).
+			WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+				sqlmock.NewColumn("local_value").OfType("TIMESTAMP", time.Time{}),
+				sqlmock.NewColumn("zoned_value").OfType("TIMESTAMPTZ", time.Time{}),
+			).AddRow(stamp, stamp)).RowsWillBeClosed()
+
+		result, err := connector.ExecuteSQLBuilder(t.Context(), query)
+		require.NoError(t, err)
+		assert.Equal(t, []interfaces.ColumnInfo{
+			{Name: "local_value", Type: interfaces.DataType_Timestamp, NativeType: "TIMESTAMP"},
+			{Name: "zoned_value", Type: interfaces.DataType_Timestamp, NativeType: "TIMESTAMPTZ"},
+		}, result.Columns)
+		assert.Equal(t, []map[string]any{{"local_value": stamp, "zoned_value": stamp}}, result.Entries)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("SQL money source projections return decimal text and preserve nulls", func(t *testing.T) {
 		db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 		require.NoError(t, err)
@@ -697,7 +735,7 @@ func TestPostgresqlConnectorExecuteSQLBuilder(t *testing.T) {
 		mock.ExpectQuery(`SELECT * FROM (SELECT CAST("amount" AS NUMERIC) AS "amount" FROM "public"."payments") AS "payments"`).WillReturnRows(sqlmock.NewRowsWithColumnDefinition(sqlmock.NewColumn("amount").OfType("NUMERIC", "")).AddRow([]byte("92233720368547758.07")).AddRow([]byte("-0.001")).AddRow(nil)).RowsWillBeClosed()
 		result, err := connector.ExecuteSQLBuilder(t.Context(), query)
 		require.NoError(t, err)
-		assert.Equal(t, []interfaces.ColumnInfo{{Name: "amount", Type: interfaces.DataType_Decimal}}, result.Columns)
+		assert.Equal(t, []interfaces.ColumnInfo{{Name: "amount", Type: interfaces.DataType_Decimal, NativeType: "NUMERIC"}}, result.Columns)
 		assert.Equal(t, []map[string]any{{"amount": "92233720368547758.07"}, {"amount": "-0.001"}, {"amount": nil}}, result.Entries)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
@@ -749,6 +787,48 @@ func TestPostgresqlConnectorExecuteSQLBuilder(t *testing.T) {
 	}
 }
 
+func TestPostgresqlConnectorOpenTableRead(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		mock.ExpectClose()
+		assert.NoError(t, db.Close())
+	})
+	connector := &PostgresqlConnector{db: db, connected: true}
+	resource := &interfaces.Resource{
+		SourceIdentifier: "events",
+		SchemaDefinition: []*interfaces.Property{
+			{Name: "created", Type: interfaces.DataType_Datetime, OriginalType: "timestamptz"},
+			{Name: "payload", Type: interfaces.DataType_Binary, OriginalType: "bytea"},
+		},
+	}
+	timestamp := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.FixedZone("source", 8*60*60))
+	payload := []byte{0, 255}
+	mock.ExpectBegin()
+	rows := sqlmock.NewRows([]string{"created", "payload"}).AddRow(timestamp, payload).AddRow(timestamp, payload)
+	mock.ExpectQuery("SELECT").WillReturnRows(rows).RowsWillBeClosed()
+	mock.ExpectRollback()
+
+	mode := interfaces.BinaryModeContent
+	session, err := connector.OpenTableRead(t.Context(), resource, &interfaces.ResourceDataQueryParams{BinaryMode: &mode})
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+	page, err := session.ReadPage(t.Context(), 1)
+	require.NoError(t, err)
+	want := []map[string]any{{"created": timestamp.Local(), "payload": payload}}
+	assert.Equal(t, want, page.Entries)
+	assert.True(t, page.HasMore)
+
+	mode = interfaces.BinaryModeMetadata
+	resource.SchemaDefinition[0].OriginalType = "timestamp"
+	last, err := session.ReadPage(t.Context(), 1)
+	require.NoError(t, err)
+	assert.Equal(t, want, last.Entries)
+	assert.False(t, last.HasMore)
+	require.NoError(t, session.Close())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // TestPostgresqlConnectorOpenSQLBuilder 检查 Rows 转交、重复列关闭及取消前不创建连接。
 func TestPostgresqlConnectorOpenSQLBuilder(t *testing.T) {
 	t.Run("duplicate names close Rows before returning error", func(t *testing.T) {
@@ -787,4 +867,19 @@ func TestPostgresqlConnectorOpenSQLBuilder(t *testing.T) {
 		var invalid *interfaces.ConditionBuildError
 		require.ErrorAs(t, err, &invalid)
 	})
+}
+
+func TestClassifyQueryErrorUnknownColumnName(t *testing.T) {
+	for message, want := range map[string]string{
+		`column "native_name" does not exist`:  "native_name",
+		`column t0.native_name does not exist`: "native_name",
+		"private source column details":        "",
+	} {
+		err := (&PostgresqlConnector{}).ClassifyQueryError(&pq.Error{Code: "42703", Message: message})
+		var invalid *interfaces.SourceQueryInvalidParameterError
+		require.ErrorAs(t, err, &invalid)
+		assert.Equal(t, want, invalid.DriverColumn, message)
+		detail, _ := interfaces.RequestSideQueryError(err)
+		assert.Equal(t, "query references an unknown column", detail)
+	}
 }

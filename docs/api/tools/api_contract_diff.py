@@ -10,7 +10,7 @@ api_contract_diff.py —— 对比"服务实际返回"与"OpenAPI 设计文档",
 ----
   # 走集群内部面(免 token),经 ssh + kubectl exec 发请求
   ./api_contract_diff.py --spec-dir docs/api \
-      --exec-mode kubectl --ssh parallels@10.211.55.4 \
+      --exec-mode kubectl --ssh <user>@<host> \
       --namespace openbkn --exec-pod deploy/bkn-agent \
       --face in --out report.md
 
@@ -38,7 +38,7 @@ OpenAPI 操作上,与端点同源、随 PR 一起评审:
       query: {kn_id: "{kn_id}"} # 可选,额外 query 参数
       provides: {kn_id: entries[0].id}   # 从本次响应里取值,供后续批次使用
 
-有副作用的端点(execute_action 之类)不写这段标注即可,工具不会碰它们。
+有副作用的端点(创建、更新、删除之类)不写这段标注即可,工具不会碰它们。
 
 退出码:0 无缺口;1 有缺口;2 执行错误。
 """
@@ -441,7 +441,7 @@ def with_required_query(op, query=None):
 # catalogs / resources / build-tasks 上都出现,不区分作用域就会拿 catalog 的
 # id 去查 resource,必然 404。
 DISCOVERY = [
-    # kn_id 是跨服务通用的(bkn-backend 与 ontology-query 都用),作用域放到 /api/
+    # kn_id 在 /api/bkn-backend/ 与 /api/ontology-query/ 两组路由上通用,作用域放到 /api/
     ("/api/bkn-backend/{v}/knowledge-networks", ["kn_id"], "/api/"),
     ("/api/vega-backend/{v}/catalogs", ["id"], "/api/vega-backend/{v}/catalogs"),
     ("/api/vega-backend/{v}/resources", ["id"], "/api/vega-backend/{v}/resources"),
@@ -459,14 +459,8 @@ SUB_DISCOVERY = [
     # 在文档里都用 rt_id/rt_ids,不隔离就会拿关系类 id 去查风险类。
     (_KN + "/object-types", ["ot_id", "ot_ids", "ob_id", "ob_ids"], _KN + "/object-types"),
     (_KN + "/relation-types", ["rt_id", "rt_ids"], _KN + "/relation-types"),
-    (_KN + "/action-types", ["at_id", "at_ids"], _KN + "/action-types"),
     (_KN + "/concept-groups", ["group_id", "cg_id"], _KN + "/concept-groups"),
-    (_KN + "/object-metrics", ["metric_id", "metric_ids"], _KN + "/object-metrics"),
-    (_KN + "/action-schedules", ["schedule_id", "schedule_ids"], _KN + "/action-schedules"),
     (_KN + "/risk-types", ["rt_id", "rt_ids"], _KN + "/risk-types"),
-    # ontology-query 的执行/日志 id 只能从 action-logs 列表里取
-    ("/api/ontology-query/{v}/knowledge-networks/{kn}/action-logs",
-     ["log_id", "execution_id"], "/api/ontology-query/"),
 ]
 
 
@@ -696,7 +690,8 @@ def fill_path(url, found, params=None):
 
 DEFAULT_HOSTS = {
     "/api/bkn-backend/": "http://bkn-backend-svc:13014",
-    "/api/ontology-query/": "http://ontology-query-svc:13018",
+    # 查询路由也由 bkn-backend 提供。
+    "/api/ontology-query/": "http://bkn-backend-svc:13014",
     "/api/vega-backend/": "http://vega-backend-svc:13014",
     "/api/mf-model-manager/": "http://mf-model-manager:9898",
     "/api/bkn-agent/": "http://bkn-agent:30800",
@@ -704,7 +699,6 @@ DEFAULT_HOSTS = {
     # 本工具只发 GET，因此实际会全部跳过；这条映射是为 GET /mcp/info 及后续可能新增的
     # GET 端点预留，不代表 context-loader 已被覆盖。
     "/api/agent-retrieval/": "http://agent-retrieval:30779",
-    "/api/agent-operator-integration/": "http://agent-operator-integration:9000",
 }
 
 
@@ -714,7 +708,7 @@ def main():
     ap.add_argument("--face", choices=["ex", "in"], default="in",
                     help="ex=外部面(需 token);in=内部面(免 token)")
     ap.add_argument("--exec-mode", choices=["kubectl", "direct"], default="kubectl")
-    ap.add_argument("--ssh", default=None, help="如 parallels@10.211.55.4")
+    ap.add_argument("--ssh", default=None, help="如 <user>@<host>;不给则在本机执行 kubectl")
     ap.add_argument("--namespace", default="openbkn")
     ap.add_argument("--exec-pod", default="deploy/bkn-agent")
     ap.add_argument("--token", default=None)

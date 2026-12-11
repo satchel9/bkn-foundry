@@ -16,8 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 
@@ -461,6 +461,11 @@ func (kns *knowledgeNetworkService) preflightProxyDelta(ctx context.Context, pro
 			selection.skip(source, proxySkipReasonUnsupported)
 		}
 	}
+	if kns.grantPlatformKept(ctx, proxyID, checked, result.DeniedSources) {
+		if result, err = kns.mpa.CheckGrantDelta(ctx, proxyID, delegatorID, checked, delta.removals); err != nil {
+			return nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "proxy permission delta preflight failed")
+		}
+	}
 	missing := make([]missingProxyPermission, 0, len(result.DeniedSources))
 	for _, source := range result.DeniedSources {
 		if interfaces.IsBestEffortProxyGrantSource(source) {
@@ -524,9 +529,16 @@ func (kns *knowledgeNetworkService) stageProxyDelta(ctx context.Context, tx *sql
 	}
 	delta := plan.delta
 	event := &interfaces.KNProxyOutboxEvent{
-		ID: uuid.NewString(), KNID: plan.mapping.KNID, ProxyAccountID: plan.mapping.ProxyAccountID,
-		GrantorID: plan.delegatorID, BaseVersion: delta.baseVersion, TargetVersion: delta.targetVersion,
-		Bindings: delta.bindings, DesiredSources: delta.desired, Upserts: delta.upserts, Removals: delta.removals,
+		ID:                    uuid.NewV7().String(),
+		KNID:                  plan.mapping.KNID,
+		ProxyAccountID:        plan.mapping.ProxyAccountID,
+		GrantorID:             plan.delegatorID,
+		BaseVersion:           delta.baseVersion,
+		TargetVersion:         delta.targetVersion,
+		Bindings:              delta.bindings,
+		DesiredSources:        delta.desired,
+		Upserts:               delta.upserts,
+		Removals:              delta.removals,
 		AuthorizationCleanups: plan.authorizationCleanups,
 	}
 	generation, err := kns.kpoa.StageDelta(ctx, tx, event, plan.lockOwner,

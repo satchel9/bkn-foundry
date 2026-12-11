@@ -77,6 +77,8 @@ func NewCypherQueryService(appSetting *common.AppSetting) interfaces.CypherQuery
 			proxies: proxies,
 			vba:     logics.VBA,
 		}
+		// The object type service runs a logic property's statement with explain when it saves it.
+		object_type.RegisterCypherQueryService(cypherQueryServiceInst)
 	})
 	return cypherQueryServiceInst
 }
@@ -172,7 +174,7 @@ func (s *cypherQueryService) Query(ctx context.Context, query interfaces.CypherQ
 	}
 	result, err := s.run(ctx, query, compiled)
 	if err != nil {
-		return nil, err
+		return nil, s.explainSourceFailure(ctx, compiled, err)
 	}
 	// A query that wrote no LIMIT and filled the default may have more rows;
 	// saying so keeps a caller from taking the page for the whole answer.
@@ -189,6 +191,9 @@ func (s *cypherQueryService) Query(ctx context.Context, query interfaces.CypherQ
 func (s *cypherQueryService) run(ctx context.Context, query interfaces.CypherQuery,
 	compiled *compiledQuery) (*interfaces.CypherQueryResult, error) {
 	span := trace.SpanFromContext(ctx)
+	if compiled.parts != nil && compiled.plan.Union.Sum != nil {
+		return s.querySum(ctx, query, compiled)
+	}
 	if compiled.parts != nil {
 		return s.queryUnion(ctx, query, compiled)
 	}
@@ -375,6 +380,14 @@ func (s *cypherQueryService) compile(ctx context.Context, query interfaces.Cyphe
 	// error or suggestion can mention it.
 	if err := s.loadPropertyLevels(ctx, query.KNID, schema, analyzed); err != nil {
 		return nil, err
+	}
+	// A neighbour a relationship without a type reaches has no label of its
+	// own; the object types it may be are loaded too, so a property the
+	// caller may not see counts as one they do not have.
+	for _, objectType := range untypedNeighbourTypes(analyzed, schema) {
+		if _, err := s.objectTypeLevels(ctx, query.KNID, schema, objectType); err != nil {
+			return nil, err
+		}
 	}
 
 	plan, err := Compile(analyzed, schema, CompileOptions{
@@ -665,16 +678,14 @@ type proxyExecution struct {
 // query span which identity the answer came from, and why the proxy was not
 // tried when a refusal was left standing.
 //
-// Both runs go to the same vega-backend raw query route, which checks
-// view_detail on each resource the statement references against whoever the
-// request names. Any other failure of the caller's run is returned as it is;
-// only a refusal is something another identity could answer.
+// Vega checks query_data on every referenced resource under the identity
+// selected by its caller or proxy route.
 func (s *cypherQueryService) execute(ctx context.Context, query interfaces.CypherQuery, plan *Plan,
 	request interfaces.RawQueryRequest) (*interfaces.RawQueryResponse, error) {
 	span := trace.SpanFromContext(ctx)
 	callerRequest := request
 	started := time.Now()
-	response, err := s.vba.RawQuery(ctx, &callerRequest)
+	response, err := s.vba.RawQuery(ctx, &callerRequest, false)
 	if err == nil || !vegaRefused(err) {
 		span.SetAttributes(attribute.String(spanAttrExecutionPath, executionPathCaller))
 		logExecutionFailure(query.KNID, plan, request, time.Since(started), err)
@@ -689,14 +700,17 @@ func (s *cypherQueryService) execute(ctx context.Context, query interfaces.Cyphe
 		)
 		return nil, err
 	}
+	proxyCtx := interfaces.WithProxyAccount(ctx, proxy.account)
+
 	caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
 	logger.Infof("Cypher query on knowledge network %s runs under the knowledge network proxy: "+
 		"caller %s, proxy account %s, resources %s",
 		query.KNID, caller.ID, proxy.account.ID, strings.Join(proxy.resourceIDs, ","))
 	span.SetAttributes(attribute.String(spanAttrExecutionPath, executionPathProxy))
+
 	proxyRequest := request
 	started = time.Now()
-	response, err = s.vba.RawQueryAs(ctx, proxy.account, &proxyRequest)
+	response, err = s.vba.RawQuery(proxyCtx, &proxyRequest, true)
 	logExecutionFailure(query.KNID, plan, request, time.Since(started), err)
 	return response, err
 }
@@ -780,15 +794,13 @@ func (s *cypherQueryService) runBindJoin(ctx context.Context, query interfaces.C
 		}
 		return err
 	}
-	readAs := func(account interfaces.AccountInfo) dataReader {
-		return func(ctx context.Context, resourceID string,
-			params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
-			return s.vba.QueryResourceDataAs(ctx, account, resourceID, params)
+	caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
+	read := func(isProxyReq bool) dataReader {
+		return func(ctx context.Context, resourceID string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+			return s.vba.QueryResourceData(ctx, resourceID, params, isProxyReq)
 		}
 	}
-
-	caller, _ := ctx.Value(interfaces.ACCOUNT_INFO_KEY).(interfaces.AccountInfo)
-	columns, entries, err := runBindJoin(ctx, plan, compiled.schema, readAs(caller),
+	columns, entries, err := runBindJoin(ctx, plan, compiled.schema, read(false),
 		defaultBindJoinLimits, interfaces.CYPHER_DEFAULT_LIMIT)
 	if err == nil || !vegaRefused(err) {
 		span.SetAttributes(attribute.String(spanAttrExecutionPath, executionPathCaller))
@@ -803,11 +815,14 @@ func (s *cypherQueryService) runBindJoin(ctx context.Context, query interfaces.C
 		)
 		return nil, nil, err
 	}
+	proxyCtx := interfaces.WithProxyAccount(ctx, proxy.account)
+
 	logger.Infof("Cypher query on knowledge network %s runs under the knowledge network proxy: "+
 		"caller %s, proxy account %s, resources %s",
 		query.KNID, caller.ID, proxy.account.ID, strings.Join(proxy.resourceIDs, ","))
 	span.SetAttributes(attribute.String(spanAttrExecutionPath, executionPathProxy))
-	columns, entries, err = runBindJoin(ctx, plan, compiled.schema, readAs(proxy.account),
+
+	columns, entries, err = runBindJoin(proxyCtx, plan, compiled.schema, read(true),
 		defaultBindJoinLimits, interfaces.CYPHER_DEFAULT_LIMIT)
 	return columns, entries, timedOut(err)
 }
@@ -986,7 +1001,10 @@ func (s *cypherQueryService) resolveProxy(ctx context.Context, query interfaces.
 		return nil, fallbackProxyUnavailable
 	}
 	return &proxyExecution{
-		account:     interfaces.AccountInfo{ID: mapping.ProxyAccountID, Type: mapping.ProxyAccountType},
+		account: interfaces.AccountInfo{
+			ID:   mapping.ProxyAccountID,
+			Type: mapping.ProxyAccountType,
+		},
 		resourceIDs: planResourceIDs(plan),
 	}, ""
 }
@@ -1094,21 +1112,10 @@ func proxyErrorCode(err error) string {
 	return "proxy resolution failed"
 }
 
-// executionError turns a failed run into what the caller sees. The statement
-// names physical tables and columns and the dependency's message may quote it,
-// so only a code travels back: forbidden when vega-backend refused a resource
-// the statement reads, so a missing grant reads as one, and a query failure
-// for anything else.
 // resourceSource is where one resource lives: its category and its catalog.
 type resourceSource struct {
 	category string
 	catalog  string
-}
-
-// nonSQLCategories are the resource categories vega-backend cannot read as
-// SQL; a table or a logical view is read through a SQL connector.
-var nonSQLCategories = map[string]bool{
-	"dataset": true, "index": true, "file": true, "fileset": true, "api": true, "metric": true, "topic": true,
 }
 
 // outsideSQL reports a plan whose resources are known not to be readable as
@@ -1126,7 +1133,7 @@ func (s *cypherQueryService) outsideSQL(ctx context.Context, plan *Plan) bool {
 		}
 	}
 	if len(missing) > 0 {
-		resources, err := s.vba.GetResourcesByIDs(ctx, missing)
+		resources, err := s.vba.GetResourcesByIDs(ctx, missing, false)
 		if err != nil {
 			logger.Infof("Cypher could not look up where %d resources live; trying SQL: %s",
 				len(missing), common.SafeErrorSummary(err))
@@ -1144,7 +1151,7 @@ func (s *cypherQueryService) outsideSQL(ctx context.Context, plan *Plan) bool {
 			continue
 		}
 		source := value.(resourceSource)
-		if nonSQLCategories[source.category] {
+		if logics.NonSQLResourceCategories[source.category] {
 			return true
 		}
 		catalogs[source.catalog] = true
@@ -1180,6 +1187,20 @@ func unsupportedSource(err error) bool {
 // graph values -- is refused, saying why.
 func (s *cypherQueryService) queryOutsideSQL(ctx context.Context, query interfaces.CypherQuery,
 	compiled *compiledQuery) (*interfaces.CypherQueryResult, error) {
+	if relation := optionalBacking(compiled.plan); relation != "" {
+		// The general refusal lists OPTIONAL MATCH as available, which it is
+		// but over this relation; name the relation instead.
+		if relationType := compiled.schema.relationTypesByID[relation]; relationType != nil && relationType.RTName != "" {
+			relation = relationType.RTName
+		}
+		localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx),
+			"BknBackend.Cypher.InvalidParameter.Detail.NonSQLSourceOptionalLink", map[string]any{"relation": relation})
+		if renderErr != nil {
+			logger.Errorf("localized message rendering failed: %v", renderErr)
+		}
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Cypher_Unsupported).
+			WithErrorDetails(localizedText)
+	}
 	if compiled.plan.SQLOnly || !graphOutsideSQL(compiled.graph) {
 		localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.Cypher.InvalidParameter.Detail.NonSQLSource", nil)
 		if renderErr != nil {
@@ -1199,7 +1220,11 @@ func (s *cypherQueryService) queryOutsideSQL(ctx context.Context, query interfac
 		// them, so the executor runs nothing it does not already run.
 		plan = compiled.graph.flat
 	}
-	columns, entries, err := s.runBindJoin(ctx, query, compiled, plan, false)
+	// Every condition the executor pushes is checked against the resources' own
+	// schemas first, so one on a field they cannot filter on is refused by name.
+	checked := *compiled
+	checked.schema = compiled.schema.withUnfilterable(s.unfilterableColumns(ctx, plan))
+	columns, entries, err := s.runBindJoin(ctx, query, &checked, plan, false)
 	if errors.Is(err, errQueryOutOfTime) {
 		return nil, queryTimeoutError(ctx)
 	}
@@ -1231,6 +1256,12 @@ func graphOutsideSQL(read *graphRead) bool {
 	return read == nil || (!read.evidence && read.flat != nil && !read.flat.SQLOnly)
 }
 
+// executionError turns a failed run into what the caller sees. The statement
+// names physical tables and columns and the dependency's message may quote it,
+// so only a code travels back: forbidden when vega-backend refused a resource
+// the statement reads, so a missing grant reads as one; a parameter error when
+// the data source refused the read as a bad request, since running it again
+// cannot succeed; and a query failure for anything else.
 func executionError(ctx context.Context, err error) error {
 	if vegaRefused(err) {
 		return httperrors.NewHTTPError(ctx, http.StatusForbidden, berrors.BknBackend_Cypher_Forbidden)
@@ -1238,7 +1269,65 @@ func executionError(ctx context.Context, err error) error {
 	if dependencyTimedOut(err) {
 		return queryTimeoutError(ctx)
 	}
+	var unfilterable *UnfilterableConditionError
+	if errors.As(err, &unfilterable) {
+		localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx),
+			"BknBackend.Cypher.InvalidParameter.Detail.UnfilterableProperty",
+			map[string]any{"property": unfilterable.Property, "objectType": unfilterable.ObjectType})
+		if renderErr != nil {
+			logger.Errorf("localized message rendering failed: %v", renderErr)
+		}
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Cypher_Unsupported).
+			WithErrorDetails(localizedText)
+	}
+	if conditionRejected(err) {
+		// The read carried only what the statement wrote, so the data source
+		// refusing it is the statement's to change, not a failure to retry.
+		// Its message may quote the caller's values, so it does not travel.
+		localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx),
+			"BknBackend.Cypher.InvalidParameter.Detail.ConditionRejected", nil)
+		if renderErr != nil {
+			logger.Errorf("localized message rendering failed: %v", renderErr)
+		}
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Cypher_InvalidParameter).
+			WithErrorDetails(localizedText)
+	}
+	if statementRejected(err) {
+		// The compiled statement only names what the model maps, so the data
+		// source refusing it as a bad request -- a column it does not have is
+		// the usual cause -- says the model and the source no longer agree.
+		// Retrying cannot help; the mapping or the resource's fields must change.
+		localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx),
+			"BknBackend.Cypher.InvalidParameter.Detail.StatementRejected", nil)
+		if renderErr != nil {
+			logger.Errorf("localized message rendering failed: %v", renderErr)
+		}
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Cypher_InvalidParameter).
+			WithErrorDetails(localizedText)
+	}
 	return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_Cypher_QueryFailed)
+}
+
+// conditionRejected reports the resource data API refusing a read as a bad
+// request: a condition on a field it cannot filter on is the usual cause.
+func conditionRejected(err error) bool {
+	var parameterErr *interfaces.VegaResourceQueryParameterError
+	if errors.As(err, &parameterErr) {
+		return true
+	}
+	var dependencyErr *interfaces.DependencyError
+	return errors.As(err, &dependencyErr) && dependencyErr.Dependency == "vega" &&
+		dependencyErr.Operation == "resource_data" && dependencyErr.HTTPStatus == http.StatusBadRequest
+}
+
+// statementRejected reports vega-backend refusing a compiled SQL statement as
+// a bad request. A statement it cannot run as SQL because of where its
+// resources live is answered elsewhere before a failure is reported.
+func statementRejected(err error) bool {
+	var dependencyErr *interfaces.DependencyError
+	return errors.As(err, &dependencyErr) && dependencyErr.Dependency == "vega" &&
+		dependencyErr.Operation == "raw_query" && dependencyErr.HTTPStatus == http.StatusBadRequest &&
+		dependencyErr.Kind != interfaces.DependencyUnsupportedSource
 }
 
 // pageSize is how many rows to ask vega-backend for. The statement's own LIMIT
@@ -1361,5 +1450,111 @@ func (s *cypherQueryService) queryUnion(ctx context.Context, query interfaces.Cy
 			result.Entries = append(result.Entries, entry)
 		}
 	}
+	return result, nil
+}
+
+// querySum runs a count split by relation type (UnionSum): each part as the
+// query it would be on its own, then one row per group with its counts added
+// up, sorted, skipped and cut as the query asked.
+func (s *cypherQueryService) querySum(ctx context.Context, query interfaces.CypherQuery,
+	compiled *compiledQuery) (*interfaces.CypherQueryResult, error) {
+	sum := compiled.plan.Union.Sum
+	result := &interfaces.CypherQueryResult{
+		Entries:           []map[string]any{},
+		TraceDescriptor:   compiled.traceDescriptor,
+		PermissionImpacts: compiled.permissionImpacts,
+	}
+	columns := make([]string, 0, len(compiled.parts[0].plan.Select))
+	for _, column := range compiled.parts[0].plan.Select {
+		columns = append(columns, column.Alias)
+	}
+	groups := map[string]map[string]any{}
+	totals := map[string][]number{}
+	var order []string
+	for i, part := range compiled.parts {
+		got, err := s.run(ctx, query, part)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			result.Columns, result.ValueTypes = got.Columns, got.ValueTypes
+		}
+		if sum.Empty {
+			return result, nil
+		}
+		if got.Limited || len(got.Entries) >= interfaces.CYPHER_MAX_LIMIT {
+			// A part cut short would leave its counts out of the sum.
+			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_Cypher_InvalidQuery).
+				WithErrorDetails(fmt.Sprintf("counting over every relation type reads every group of the first MATCH, "+
+					"and one relation type returned %d or more; narrow the MATCH", interfaces.CYPHER_MAX_LIMIT))
+		}
+		for _, entry := range got.Entries {
+			keys := make([]any, len(sum.Keys))
+			for j, column := range sum.Keys {
+				keys[j] = entry[columns[column]]
+			}
+			key := canonicalTuple(keys)
+			if _, seen := groups[key]; !seen {
+				groups[key] = entry
+				totals[key] = make([]number, len(sum.Counts))
+				for j := range sum.Counts {
+					totals[key][j] = number{integer: true}
+				}
+				order = append(order, key)
+			}
+			for j, column := range sum.Counts {
+				count, ok := asNumber(entry[columns[column]])
+				if !ok {
+					continue
+				}
+				totals[key][j] = number{integer: true, i: totals[key][j].i + int64(count.float())}
+			}
+		}
+	}
+	rows := make([]map[string]any, 0, len(order))
+	for _, key := range order {
+		row := groups[key]
+		for j, column := range sum.Counts {
+			row[columns[column]] = totals[key][j].value()
+		}
+		rows = append(rows, row)
+	}
+	sort.SliceStable(rows, func(a, b int) bool {
+		for _, key := range sum.OrderBy {
+			name := columns[key.Column]
+			cmp, ok := compareValues(rows[a][name], rows[b][name])
+			if !ok {
+				// NULL sorts last ascending and first descending, as in Cypher.
+				aNull, bNull := rows[a][name] == nil, rows[b][name] == nil
+				if aNull == bNull {
+					continue
+				}
+				return bNull != key.Descending
+			}
+			if cmp == 0 {
+				continue
+			}
+			return (cmp < 0) != key.Descending
+		}
+		return false
+	})
+	if sum.Skip != nil {
+		if *sum.Skip >= int64(len(rows)) {
+			rows = rows[:0]
+		} else {
+			rows = rows[*sum.Skip:]
+		}
+	}
+	limit := int64(interfaces.CYPHER_DEFAULT_LIMIT)
+	if sum.Limit != nil {
+		limit = *sum.Limit
+	}
+	if int64(len(rows)) > limit {
+		rows = rows[:limit]
+		if sum.Limit == nil {
+			result.Limited = true
+		}
+	}
+	result.Entries = rows
 	return result, nil
 }

@@ -69,14 +69,8 @@ EE 不再包含独立初始化命令或建表 Job。
 | --- | --- | --- |
 | `bkn-backend` | `openbkn` | `adp/bkn/bkn-backend` |
 | `bkn-backend-trace-outbox` | `openbkn` | `adp/bkn/bkn-backend` |
-| `ontology-query-trace-outbox` | `openbkn` | `adp/bkn/ontology-query` |
-| `bkn-project` | `openbkn` | `adp/bkn/bkn-project` |
+| `ontology-query-trace-outbox` | `openbkn` | `adp/bkn/bkn-backend` (legacy table) |
 | `vega-backend` | `openbkn` | `vega/vega-backend` |
-| `agent-operator-integration` | `openbkn` | `adp/execution-factory/operator-integration` |
 | `mf-model-manager` | `openbkn` | `infra/mf-model-manager` |
 | `bkn-agent` | `openbkn` | `infra/bkn-agent` |
 | `oss-gateway-backend` | `openbkn` | `infra/oss-gateway-backend` |
-| `sandbox` | `openbkn` | `infra/sandbox` |
-
-`sandbox_control_plane` 使用独立的 Python 迁移器（单个 `.py` 文件，不遵循
-`<database-type>/<version>/init.sql` 布局），不由 data-migrator 管理。

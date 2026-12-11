@@ -207,6 +207,8 @@ func TestUpdateObjectTypeKeepsStoredDeclarations(t *testing.T) {
 	ps := bmock.NewMockPermissionService(mockCtrl)
 	cga := bmock.NewMockConceptGroupAccess(mockCtrl)
 	vbs := bmock.NewMockVegaBackendService(mockCtrl)
+	// Property documents are replaced with the object type documents; property_index_test.go covers them.
+	vbs.EXPECT().DeleteConceptDatasetDocumentsByQuery(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	db, smock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)
 	service := &objectTypeService{appSetting: &common.AppSetting{}, db: db, ota: ota, ps: ps, cga: cga, vbs: vbs}
@@ -221,7 +223,8 @@ func TestUpdateObjectTypeKeepsStoredDeclarations(t *testing.T) {
 			return nil
 		})
 	cga.EXPECT().GetConceptGroupsByOTIDs(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string][]*interfaces.ConceptGroup{}, nil)
-	vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+	vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
+	allowPropertyDocuments(vbs)
 	smock.ExpectBegin()
 	smock.ExpectCommit()
 
@@ -344,6 +347,8 @@ func TestUpdateObjectTypeKeepsStoredAliases(t *testing.T) {
 		ps := bmock.NewMockPermissionService(mockCtrl)
 		cga := bmock.NewMockConceptGroupAccess(mockCtrl)
 		vbs := bmock.NewMockVegaBackendService(mockCtrl)
+		// Property documents are replaced with the object type documents; property_index_test.go covers them.
+		vbs.EXPECT().DeleteConceptDatasetDocumentsByQuery(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		db, smock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 		require.NoError(t, err)
 		service := &objectTypeService{appSetting: &common.AppSetting{}, db: db, ota: ota, ps: ps, cga: cga, vbs: vbs}
@@ -358,7 +363,8 @@ func TestUpdateObjectTypeKeepsStoredAliases(t *testing.T) {
 				return nil
 			})
 		cga.EXPECT().GetConceptGroupsByOTIDs(gomock.Any(), gomock.Any(), gomock.Any()).Return(map[string][]*interfaces.ConceptGroup{}, nil)
-		vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+		vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
+		allowPropertyDocuments(vbs)
 		smock.ExpectBegin()
 		smock.ExpectCommit()
 		if aliasesJSON == "" {
@@ -443,6 +449,8 @@ func TestObjectTypeVectorTextCarriesAliases(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mfs := bmock.NewMockModelFactoryService(ctrl)
 	vbs := bmock.NewMockVegaBackendService(ctrl)
+	// Property documents are replaced with the object type documents; property_index_test.go covers them.
+	vbs.EXPECT().DeleteConceptDatasetDocumentsByQuery(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	ots := &objectTypeService{
 		appSetting: &common.AppSetting{ServerSetting: common.ServerSetting{DefaultSmallModelEnabled: true}},
 		mfs:        mfs, vbs: vbs,
@@ -457,7 +465,7 @@ func TestObjectTypeVectorTextCarriesAliases(t *testing.T) {
 		"订单\n交易\n客户订单\nraw",
 		"订单\n订货单\nPO\n交易\n客户订单\nraw",
 	}).Return([]*cond.VectorResp{{Vector: []float32{1}}, {Vector: []float32{1}}}, nil)
-	vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	require.NoError(t, ots.InsertDatasetData(ctx, []*interfaces.ObjectType{plain, &aliased}))
 }
 

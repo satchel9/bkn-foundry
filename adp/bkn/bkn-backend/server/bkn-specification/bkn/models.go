@@ -132,6 +132,10 @@ type BknObjectTypeFrontmatter struct {
 
 	// Lifecycle is the 3.0 lifecycle (SPECIFICATION.md §4.3); nil is active.
 	Lifecycle *Lifecycle `yaml:"lifecycle,omitempty"`
+
+	// Kinds lists the platform behaviours of the object type, each configured by the section of
+	// the same name (3.0, SPECIFICATION.md §6.9); empty for a plain object type.
+	Kinds []string `yaml:"kinds,omitempty"`
 }
 
 // Lifecycle says whether a definition is still in use (SPECIFICATION.md §4.3). A definition without
@@ -156,6 +160,9 @@ type BknObjectType struct {
 	DataProperties  []*DataProperty
 	LogicProperties []*LogicProperty
 
+	// Event is the ### Event section of an event class, whose kinds list event (3.0, §6.9).
+	Event *ObjectTypeEvent
+
 	// Keys section
 	PrimaryKeys    []string
 	DisplayKey     string
@@ -168,12 +175,16 @@ type BknObjectType struct {
 
 // ResourceInfo represents a data source reference.
 //
-// A logic property source is a tool addressed by BoxID + ToolID and may pick one
-// field out of the tool result with ResultPath.
+// A logic property source is one read-only Cypher statement (Type cypher, Statement). The tool
+// source (BoxID, ToolID, ResultPath) is retired; it is parsed only so that it can be refused with
+// a clear message.
 type ResourceInfo struct {
 	Type string
 	ID   string
 	Name string
+
+	// Statement is the Cypher statement of a cypher logic property, read from the **Statement** block.
+	Statement string
 
 	BoxID      string
 	ToolID     string
@@ -420,6 +431,8 @@ type ImpactContractItem struct {
 type Schedule struct {
 	Type       string // FIX_RATE, CRON, etc.
 	Expression string
+	// Timezone is the IANA zone the schedule runs in (2.1): a recognition action needs it.
+	Timezone string
 }
 
 // ActionSource represents action source.
@@ -514,4 +527,8 @@ type ActionOperationConfig struct {
 	RelationOperation    string         `yaml:"relation_operation,omitempty"`
 	AnchorRole           string         `yaml:"anchor_role,omitempty"`
 	OtherObjectCondition *ActionCondCfg `yaml:"other_object_condition,omitempty"`
+	// EventClass and Targets belong to a recognition action, operation type event (2.1,
+	// recognition_action.go).
+	EventClass string              `yaml:"event_class,omitempty"`
+	Targets    *ActionEventTargets `yaml:"targets,omitempty"`
 }

@@ -27,6 +27,7 @@ const (
 
 	ResourceLocalIndexStatusUnavailable string = "unavailable"
 	ResourceLocalIndexStatusAvailable   string = "available"
+	ResourceLocalIndexStatusReadOnly    string = "readonly"
 	ResourceLocalIndexStatusStale       string = "stale"
 
 	DiscoverStatusNew       string = "new"
@@ -116,8 +117,12 @@ type Resource struct {
 	LogicDefinitionStr string `json:"-"`
 
 	// Fields specific to the logical view
-	LogicalType           string `json:"logical_type,omitempty"`            // Logical types: derived(derived), composite(composite)
-	LogicalViewDefinition any    `json:"logical_view_definition,omitempty"` // Definition shape depends on logical_type
+	LogicalType           string           `json:"logical_type,omitempty"`
+	LogicalViewDefinition any              `json:"logical_view_definition,omitempty"` // Definition shape depends on logical_type
+	SourceResources       []ResourceSource `json:"source_resources,omitempty"`
+
+	APIEffectType string         `json:"api_effect_type,omitempty"`
+	APIDefinition *APIDefinition `json:"api_definition,omitempty"`
 
 	Creator    AccountInfo `json:"creator"`
 	CreateTime int64       `json:"create_time"`
@@ -125,6 +130,12 @@ type Resource struct {
 	UpdateTime int64       `json:"update_time"`
 
 	Operations []string `json:"operations"`
+}
+
+// ResourceSource is a direct source displayed in a logical view's detail.
+type ResourceSource struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 // ResourceSummary contains the fields returned by resource list queries.
@@ -152,8 +163,9 @@ type ResourceSummary struct {
 	LocalIndexName   string `json:"index_name,omitempty"`
 	SyncMark         string `json:"-"`
 
-	LogicType   string `json:"-"` // Raw database value, mapped by the service.
-	LogicalType string `json:"logical_type,omitempty"`
+	LogicType     string `json:"-"` // Raw database value, mapped by the service.
+	LogicalType   string `json:"logical_type,omitempty"`
+	APIEffectType string `json:"api_effect_type,omitempty"`
 
 	Creator    AccountInfo `json:"creator"`
 	CreateTime int64       `json:"create_time"`
@@ -216,7 +228,7 @@ type ResourcesQueryParams struct {
 	IncludeBuiltin bool
 }
 
-// ResourceCreateRequest represents create resource request.
+// ResourceRequest 定义公开创建和更新的资源元数据，不包含服务端管理的生命周期状态。
 type ResourceRequest struct {
 	ID          string   `json:"id,omitempty"`
 	CatalogID   string   `json:"catalog_id"`
@@ -227,8 +239,7 @@ type ResourceRequest struct {
 	Category string `json:"category"`
 	Builtin  *bool  `json:"built_in,omitempty"`
 
-	Enabled bool   `json:"enabled"`
-	Status  string `json:"status"`
+	Enabled bool `json:"enabled"`
 
 	Schema           string         `json:"schema,omitempty"`            // The schema to which it belongs is written by the discovery process
 	SourceIdentifier string         `json:"source_identifier"`           // Source identifier (original table name/path)
@@ -240,5 +251,21 @@ type ResourceRequest struct {
 	LogicalType           string `json:"logical_type,omitempty"`            // Required for logical views; selects the definition shape
 	LogicalViewDefinition any    `json:"logical_view_definition,omitempty"` // Definition shape depends on logical_type
 
+	APIEffectType string                 `json:"api_effect_type,omitempty"`
+	APIDefinition *APIDefinition         `json:"api_definition,omitempty"`
+	Validation    *APIResourceValidation `json:"validation,omitempty"`
+
 	ExpectedUpdateTime int64 `json:"expected_update_time,omitempty"`
+}
+
+// ResourcePreview 返回草稿的字段和有界样例；零行时仍包含字段信息。
+type ResourcePreview struct {
+	SchemaDefinition []*Property      `json:"schema_definition"`
+	Entries          []map[string]any `json:"entries"`
+}
+
+// APIResourceValidation 是本次 API Resource 保存前验证的调用参数，不随资源定义保存。
+type APIResourceValidation struct {
+	FilterCondition any           `json:"filter_condition,omitempty"`
+	Paging          PagingRequest `json:"paging,omitempty"`
 }

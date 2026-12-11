@@ -152,6 +152,52 @@ func Test_relationTypeService_GetRelationTypeIDsByKnID(t *testing.T) {
 	})
 }
 
+// GetAllRelationTypesByKnID reads one network branch whole and asks bkn-safe
+// nothing: the service is built without a permission service, so any check
+// would panic. The Cypher compiler applies query_data itself (#3410).
+func Test_relationTypeService_GetAllRelationTypesByKnID(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	rta := bmock.NewMockRelationTypeAccess(ctrl)
+	service := &relationTypeService{appSetting: &common.AppSetting{}, rta: rta}
+
+	t.Run("whole set of the requested branch", func(t *testing.T) {
+		want := []*interfaces.RelationType{{RelationTypeWithKeyField: interfaces.RelationTypeWithKeyField{RTID: "rt1"}}}
+		rta.EXPECT().ListRelationTypes(gomock.Any(), interfaces.RelationTypesQueryParams{
+			PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1},
+			KNID:                      "kn1",
+			Branch:                    "dev",
+		}).Return(want, nil)
+
+		got, err := service.GetAllRelationTypesByKnID(ctx, "kn1", "dev")
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("empty branch reads main", func(t *testing.T) {
+		rta.EXPECT().ListRelationTypes(gomock.Any(), interfaces.RelationTypesQueryParams{
+			PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1},
+			KNID:                      "kn1",
+			Branch:                    interfaces.MAIN_BRANCH,
+		}).Return([]*interfaces.RelationType{}, nil)
+
+		got, err := service.GetAllRelationTypesByKnID(ctx, "kn1", "")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("storage error", func(t *testing.T) {
+		rta.EXPECT().ListRelationTypes(gomock.Any(), gomock.Any()).Return(nil, errors.New("db down"))
+
+		got, err := service.GetAllRelationTypesByKnID(ctx, "kn1", "main")
+		assert.Nil(t, got)
+		var httpErr *httperrors.HTTPError
+		require.ErrorAs(t, err, &httpErr)
+		assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
+		assert.Equal(t, berrors.BknBackend_RelationType_InternalError, httpErr.ErrorCode)
+	})
+}
+
 func Test_relationTypeService_GetRelationTypesByIDs(t *testing.T) {
 	Convey("Test GetRelationTypesByIDs\n", t, func() {
 		ctx := context.Background()
@@ -710,7 +756,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			ots.EXPECT().CheckObjectTypeExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", true, nil).AnyTimes()
 			rta.EXPECT().CheckRelationTypeExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil).AnyTimes()
 			rta.EXPECT().CreateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Normal, true)
@@ -729,7 +775,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			rta.EXPECT().GetRelationTypeIDsByIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH,
 				[]string{"rt1", "rt2"}).Return(nil, nil)
 			rta.EXPECT().CreateRelationTypes(gomock.Any(), gomock.Any(), relationTypes).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(2)).Return(nil)
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Normal, true)
@@ -801,7 +847,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			rta.EXPECT().CreateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Ignore, true)
@@ -829,7 +875,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			rta.EXPECT().GetRelationTypesByIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"rt1"}).
 				Return([]*interfaces.RelationType{{RelationTypeWithKeyField: interfaces.RelationTypeWithKeyField{RTID: "rt1"}}}, nil)
 			rta.EXPECT().UpdateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Overwrite, true)
@@ -849,7 +895,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			rta.EXPECT().GetRelationTypesByIDs(gomock.Any(), "kn1", interfaces.MAIN_BRANCH, []string{"rt1", "rt2"}).
 				Return(nil, nil)
 			rta.EXPECT().UpdateRelationTypes(gomock.Any(), gomock.Any(), relationTypes).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(2)).Return(nil)
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Overwrite, true)
@@ -877,7 +923,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			rta.EXPECT().CreateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Overwrite, true)
@@ -904,7 +950,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			rta.EXPECT().CreateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Normal, true)
@@ -976,7 +1022,7 @@ func Test_relationTypeService_CreateRelationTypes(t *testing.T) {
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			rta.EXPECT().CheckRelationTypeExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", false, nil)
 			rta.EXPECT().CreateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 			smock.ExpectRollback()
 
 			result, err := service.CreateRelationTypes(ctx, nil, relationTypes, interfaces.ImportMode_Normal, true)
@@ -1038,7 +1084,7 @@ func Test_relationTypeService_UpdateRelationType(t *testing.T) {
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			ots.EXPECT().CheckObjectTypeExistByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return("", true, nil).AnyTimes()
 			rta.EXPECT().UpdateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 			smock.ExpectCommit()
 
 			err := service.UpdateRelationType(ctx, nil, relationType, true)
@@ -1140,7 +1186,7 @@ func Test_relationTypeService_UpdateRelationType(t *testing.T) {
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			ots.EXPECT().GetObjectTypeByID(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.ObjectType{}, nil).AnyTimes()
 			rta.EXPECT().UpdateRelationType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 			smock.ExpectRollback()
 
 			err := service.UpdateRelationType(ctx, nil, relationType, false)
@@ -1187,7 +1233,7 @@ func Test_relationTypeService_DeleteRelationTypesByIDs(t *testing.T) {
 			rta.EXPECT().GetRelationTypesByIDs(gomock.Any(), knID, branch, rtIDs).Return(relationTypes, nil)
 			smock.ExpectBegin()
 			rta.EXPECT().DeleteRelationTypesByIDs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(2), nil)
-			vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			smock.ExpectCommit()
 
 			err := service.DeleteRelationTypesByIDs(ctx, nil, knID, branch, rtIDs)
@@ -1249,11 +1295,29 @@ func Test_relationTypeService_DeleteRelationTypesByIDs(t *testing.T) {
 			smock.ExpectBegin()
 			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			rta.EXPECT().DeleteRelationTypesByIDs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1), nil)
-			vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 			smock.ExpectRollback()
 
 			err := service.DeleteRelationTypesByIDs(ctx, nil, knID, branch, rtIDs)
 			So(err, ShouldNotBeNil)
+		})
+
+		Convey("Returns an HTTPError when Vega answers the concept document delete with a plain error\n", func() {
+			knID := "kn1"
+			branch := interfaces.MAIN_BRANCH
+			rtIDs := []string{"rt1"}
+
+			smock.ExpectBegin()
+			ps.EXPECT().CheckPermission(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			rta.EXPECT().DeleteRelationTypesByIDs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1), nil)
+			vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(errors.New("DeleteDatasetDocumentByID returned HTTP 500"))
+			smock.ExpectRollback()
+
+			err := service.DeleteRelationTypesByIDs(ctx, nil, knID, branch, rtIDs)
+			httpErr, ok := err.(*httperrors.HTTPError)
+			So(ok, ShouldBeTrue)
+			So(httpErr.HTTPCode, ShouldEqual, http.StatusInternalServerError)
+			So(httpErr.BaseError.ErrorCode, ShouldEqual, berrors.BknBackend_RelationType_InternalError)
 		})
 	})
 }
@@ -1295,7 +1359,7 @@ func Test_relationTypeService_InsertDatasetData(t *testing.T) {
 				},
 			}
 
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 
 			err := service.InsertDatasetData(ctx, relationTypes)
 			So(err, ShouldBeNil)
@@ -1313,7 +1377,7 @@ func Test_relationTypeService_InsertDatasetData(t *testing.T) {
 				},
 			}
 
-			vbs.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 
 			err := service.InsertDatasetData(ctx, relationTypes)
 			So(err, ShouldNotBeNil)
@@ -1357,7 +1421,7 @@ func Test_relationTypeService_InsertDatasetData(t *testing.T) {
 
 			mfs.EXPECT().GetDefaultModel(gomock.Any()).Return(&interfaces.SmallModel{ModelID: "model1"}, nil)
 			mfs.EXPECT().GetVector(gomock.Any(), gomock.Any(), gomock.Any()).Return(vectors, nil)
-			vbaWithVector.EXPECT().WriteDatasetDocument(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+			vbaWithVector.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 
 			err := serviceWithVector.InsertDatasetData(ctx, relationTypes)
 			So(err, ShouldBeNil)
@@ -1480,23 +1544,23 @@ func Test_relationTypeService_GetTotal(t *testing.T) {
 				"value_from": "const",
 			}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
-				TotalCount: 10,
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+				TotalCount: new(int64(10)),
 			}, nil)
 
 			total, err := service.GetTotal(ctx, filterCondition)
 			So(err, ShouldBeNil)
-			So(total, ShouldEqual, 10)
+			So(total, ShouldResemble, new(int64(10)))
 		})
 
 		Convey("Failed when QueryResourceData fails\n", func() {
 			filterCondition := map[string]any{}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 
 			total, err := service.GetTotal(ctx, filterCondition)
 			So(err, ShouldNotBeNil)
-			So(total, ShouldEqual, 0)
+			So(total, ShouldBeNil)
 		})
 	})
 }
@@ -1525,13 +1589,13 @@ func Test_relationTypeService_GetTotalWithLargeRTIDs(t *testing.T) {
 			rtIDs := []string{"rt1", "rt2", "rt3"}
 
 			// Mock GetTotalWithRTIDs calls
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
-				TotalCount: 5,
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+				TotalCount: new(int64(5)),
 			}, nil).Times(1)
 
 			total, err := service.GetTotalWithLargeRTIDs(ctx, filterCondition, rtIDs)
 			So(err, ShouldBeNil)
-			So(total, ShouldEqual, 5)
+			So(total, ShouldResemble, new(int64(5)))
 		})
 
 		Convey("Success with empty RTIDs\n", func() {
@@ -1540,18 +1604,18 @@ func Test_relationTypeService_GetTotalWithLargeRTIDs(t *testing.T) {
 
 			total, err := service.GetTotalWithLargeRTIDs(ctx, filterCondition, rtIDs)
 			So(err, ShouldBeNil)
-			So(total, ShouldEqual, 0)
+			So(total, ShouldResemble, new(int64(0)))
 		})
 
 		Convey("Failed when GetTotalWithRTIDs returns error\n", func() {
 			filterCondition := map[string]any{}
 			rtIDs := []string{"rt1"}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 
 			total, err := service.GetTotalWithLargeRTIDs(ctx, filterCondition, rtIDs)
 			So(err, ShouldNotBeNil)
-			So(total, ShouldEqual, 0)
+			So(total, ShouldBeNil)
 		})
 	})
 }
@@ -1579,24 +1643,24 @@ func Test_relationTypeService_GetTotalWithRTIDs(t *testing.T) {
 			}
 			rtIDs := []string{"rt1", "rt2"}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
-				TotalCount: 2,
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+				TotalCount: new(int64(2)),
 			}, nil)
 
 			total, err := service.GetTotalWithRTIDs(ctx, filterCondition, rtIDs)
 			So(err, ShouldBeNil)
-			So(total, ShouldEqual, 2)
+			So(total, ShouldResemble, new(int64(2)))
 		})
 
 		Convey("Failed when GetTotal returns error\n", func() {
 			filterCondition := map[string]any{}
 			rtIDs := []string{"rt1"}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 
 			total, err := service.GetTotalWithRTIDs(ctx, filterCondition, rtIDs)
 			So(err, ShouldNotBeNil)
-			So(total, ShouldEqual, 0)
+			So(total, ShouldBeNil)
 		})
 	})
 }
@@ -1641,9 +1705,9 @@ func Test_relationTypeService_SearchRelationTypes(t *testing.T) {
 				Limit:  10,
 			}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
 				Entries:    []map[string]any{},
-				TotalCount: 0,
+				TotalCount: new(int64(0)),
 			}, nil)
 
 			result, err := service.SearchRelationTypes(ctx, query)
@@ -1673,9 +1737,9 @@ func Test_relationTypeService_SearchRelationTypes(t *testing.T) {
 
 			cga.EXPECT().GetConceptGroupsTotal(gomock.Any(), gomock.Any()).Return(1, nil)
 			cga.EXPECT().GetRelationTypeIDsFromConceptGroupRelation(gomock.Any(), gomock.Any()).Return([]string{"rt1"}, nil)
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
 				Entries:    []map[string]any{},
-				TotalCount: 0,
+				TotalCount: new(int64(0)),
 			}, nil)
 
 			result, err := service.SearchRelationTypes(ctx, query)
@@ -1694,8 +1758,8 @@ func Test_relationTypeService_SearchRelationTypes(t *testing.T) {
 			cga.EXPECT().GetRelationTypeIDsFromConceptGroupRelation(gomock.Any(), gomock.Any()).Return([]string{"keep-1", "keep-2"}, nil)
 			nextCursor := "cursor-1"
 			gomock.InOrder(
-				vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+				vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 						So(params.Paging, ShouldResemble, interfaces.ResourceDataPagingRequest{Mode: "cursor", Limit: 2})
 						So(params.Sort, ShouldResemble, []*interfaces.SortParams{{Field: "id", Direction: "asc"}})
 						return &interfaces.DatasetQueryResponse{Entries: []map[string]any{
@@ -1703,8 +1767,8 @@ func Test_relationTypeService_SearchRelationTypes(t *testing.T) {
 							{"id": "keep-1", "name": "keep-1"},
 						}, Paging: &interfaces.ResourceDataPagingResult{NextCursor: &nextCursor}}, nil
 					}),
-				vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+				vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 						So(params.Paging, ShouldResemble, interfaces.ResourceDataPagingRequest{Cursor: nextCursor})
 						return &interfaces.DatasetQueryResponse{Entries: []map[string]any{{"id": "keep-2", "name": "keep-2"}}}, nil
 					}),
@@ -1771,9 +1835,9 @@ func Test_relationTypeService_SearchRelationTypes(t *testing.T) {
 				Limit:  10,
 			}
 
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
 				Entries:    []map[string]any{},
-				TotalCount: 0,
+				TotalCount: new(int64(0)),
 			}, nil)
 
 			result, err := service.SearchRelationTypes(ctx, query)
@@ -2063,7 +2127,7 @@ func TestRelationTypeStrictBackingResourceDependencyErrorMapping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			vbs := bmock.NewMockVegaBackendService(ctrl)
-			vbs.EXPECT().GetResourceSchema(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA).
+			vbs.EXPECT().GetResourceSchema(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA, tc.controlled).
 				Return(nil, interfaces.NewDependencyError("vega", "get_resource_schema", tc.kind, 0))
 			service := &relationTypeService{vbs: vbs}
 			ctx := context.Background()
@@ -2099,10 +2163,9 @@ func TestRelationTypeStrictBackingResourceDependencyErrorMapping(t *testing.T) {
 func TestRelationTypeStrictLookupUsesBindingScopedDelegator(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	vbs := bmock.NewMockVegaBackendService(ctrl)
-	vbs.EXPECT().GetResourceSchema(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA).
-		DoAndReturn(func(ctx context.Context, _, _ string) (*interfaces.VegaResource, error) {
-			account, ok := interfaces.VerifiedDependencyAccount(ctx, "resource", "resource-1",
-				interfaces.OPERATION_TYPE_QUERY_DATA)
+	vbs.EXPECT().GetResourceSchema(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA, true).
+		DoAndReturn(func(ctx context.Context, _, _ string, _ bool) (*interfaces.VegaResource, error) {
+			account, ok := interfaces.ProxyAccountFromContext(ctx)
 			require.True(t, ok)
 			assert.Equal(t, "relation-grantor", account.ID)
 			return &interfaces.VegaResource{ID: "resource-1", Name: "orders"}, nil
@@ -2265,7 +2328,7 @@ func Test_relationTypeService_SearchRelationTypes_extraCases(t *testing.T) {
 
 		Convey("Failed when QueryResourceData returns error\n", func() {
 			query := &interfaces.ConceptsQuery{KNID: "kn1", Branch: interfaces.MAIN_BRANCH, Limit: 10}
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(nil, httperrors.NewHTTPError(ctx, 500, berrors.BknBackend_RelationType_InternalError))
 			result, err := service.SearchRelationTypes(ctx, query)
 			So(err, ShouldNotBeNil)
 			So(len(result.Entries), ShouldEqual, 0)
@@ -2293,16 +2356,16 @@ func Test_relationTypeService_SearchRelationTypes_extraCases(t *testing.T) {
 				NeedTotal: true,
 			}
 			// NeedTotal block: QueryResourceData with Limit=1, NeedTotal=true
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
-				Entries: []map[string]any{}, TotalCount: 5,
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+				Entries: []map[string]any{}, TotalCount: new(int64(5)),
 			}, nil)
 			// Main loop: QueryResourceData returns empty → break
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
 				Entries: []map[string]any{},
 			}, nil)
 			result, err := service.SearchRelationTypes(ctx, query)
 			So(err, ShouldBeNil)
-			So(result.TotalCount, ShouldEqual, 5)
+			So(result.TotalCount, ShouldResemble, new(int64(5)))
 		})
 
 		Convey("Success returning actual relation type entries\n", func() {
@@ -2312,7 +2375,7 @@ func Test_relationTypeService_SearchRelationTypes_extraCases(t *testing.T) {
 				"rt_name": "relation1",
 				"_score":  float64(0.95),
 			}
-			vbs.EXPECT().QueryResourceData(gomock.Any(), gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).Return(&interfaces.DatasetQueryResponse{
 				Entries: []map[string]any{entry},
 			}, nil)
 			result, err := service.SearchRelationTypes(ctx, query)

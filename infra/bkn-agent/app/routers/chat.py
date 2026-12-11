@@ -1,13 +1,14 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import dao
 from app.auth import Account, get_account
+from app.core import llm
 from app.core.graph import stream_chat
 from app.db import get_session
 from app.errors import bad_request, not_found
 from app.models import ChatRequest
+from app.public_auth import get_served_agent
 
 router = APIRouter()
 
@@ -28,18 +29,28 @@ _SSE_DOC = (
 )
 async def chat(
     req: ChatRequest,
+    head_request: Request,
     account: Account = Depends(get_account),
     session: AsyncSession = Depends(get_session),
 ):
-    agent = await dao.get_agent(session, req.agent_id)
+    agent = await get_served_agent(session, req.agent_id)
     if not agent:
         raise not_found("agent", req.agent_id)
     if agent.mode != "chat":
         raise bad_request("BknAgent.Chat.ModeMismatch", agent_id=req.agent_id, mode=agent.mode)
 
-    events = await stream_chat(session, agent, req, account.account_id, account.account_type)
+    # x-bkn-agent-thinking-mode turns the model's reasoning on or off for this turn, as for tasks: a
+    # caller with a small output budget turns it off so reasoning cannot spend the whole budget. The
+    # chat model is built both while the stream is set up and while it runs, so both see it.
+    thinking_mode = head_request.headers.get("x-bkn-agent-thinking-mode", "")
+    thinking_token = llm.set_thinking_mode(thinking_mode)
+    try:
+        events = await stream_chat(session, agent, req, account.account_id, account.account_type)
+    finally:
+        llm.reset_thinking_mode(thinking_token)
     return StreamingResponse(
-        events,
+        llm.with_thinking_mode(events, thinking_mode),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+

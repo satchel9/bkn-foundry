@@ -25,12 +25,6 @@ check_chart() {
   done
 }
 
-check_chart adp/bkn/ontology-query/helm/ontology-query \
-  --set bknTrace.evidencePublisher.enabled=true \
-  --set bknTrace.evidencePublisher.brokers=kafka:9092 \
-  --set bknTrace.evidencePublisher.usernameSecretName=kafka-auth \
-  --set bknTrace.evidencePublisher.passwordSecretName=kafka-auth
-
 check_chart adp/bkn/bkn-backend/helm/bkn-backend \
   --set bknTrace.evidencePublisher.enabled=true \
   --set bknTrace.evidencePublisher.brokers=kafka:9092 \
@@ -48,7 +42,3 @@ check_chart adp/context-loader/agent-retrieval/helm/agent-retrieval \
 
 check_chart infra/bkn-agent/charts \
   --set observability.evidencePublisher.enabled=true
-
-check_chart adp/execution-factory/operator-integration/helm/agent-operator-integration \
-  --set observability.evidence.publisher.brokers=kafka:9092 \
-  --set observability.evidence.publisher.credentials_secret_name=kafka-auth

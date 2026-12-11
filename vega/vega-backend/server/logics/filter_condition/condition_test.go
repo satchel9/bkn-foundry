@@ -42,6 +42,43 @@ func constCfg(name, op string, value any) *interfaces.FilterCondCfg {
 	}
 }
 
+func TestOptimizeSingleValueIn(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		operation string
+		valueFrom string
+		value     any
+		wantEqual bool
+		wantValue any
+	}{
+		{name: "implicit constant", operation: OperationIn, value: []any{false}, wantEqual: true, wantValue: false},
+		{name: "explicit constant", operation: OperationIn, valueFrom: interfaces.ValueFrom_Const,
+			value: []any{json.Number("9007199254740993")}, wantEqual: true, wantValue: json.Number("9007199254740993")},
+		{name: "zero", operation: OperationIn, value: []any{int64(0)}, wantEqual: true, wantValue: int64(0)},
+		{name: "empty string", operation: OperationIn, value: []any{""}, wantEqual: true, wantValue: ""},
+		{name: "no values", operation: OperationIn, value: []any{}},
+		{name: "more than one value", operation: OperationIn, value: []any{1, 1}},
+		{name: "malformed set", operation: OperationIn, value: 1},
+		{name: "nil member", operation: OperationIn, value: []any{nil}},
+		{name: "nested member", operation: OperationIn, value: []any{[]any{1}}},
+		{name: "object member", operation: OperationIn, value: []any{map[string]any{"value": 1}}},
+		{name: "nonconstant source", operation: OperationIn, valueFrom: interfaces.ValueFrom_Field, value: []any{1}},
+		{name: "negated", operation: OperationNotIn, value: []any{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOperation, gotValue := OptimizeSingleValueIn(tc.operation, tc.valueFrom, tc.value)
+			if tc.wantEqual {
+				assert.Equal(t, OperationEqual, gotOperation)
+				assert.Equal(t, tc.wantValue, gotValue)
+				assert.Equal(t, []any{tc.wantValue}, tc.value)
+			} else {
+				assert.Equal(t, tc.operation, gotOperation)
+				assert.Equal(t, tc.value, gotValue)
+			}
+		})
+	}
+}
+
 func TestNormalizeValueFrom(t *testing.T) {
 	require.NoError(t, NormalizeValueFrom(nil))
 	require.NoError(t, NormalizeValueFrom(&interfaces.FilterCondCfg{}))
@@ -167,6 +204,79 @@ func TestResolveFulltextWildcardFields(t *testing.T) {
 }
 
 func TestNewFilterCondition(t *testing.T) {
+	t.Run("检索条件拒绝空字符串且保留非空模式", func(t *testing.T) {
+		for _, operation := range []string{OperationLike, OperationNotLike, OperationRegex, OperationPrefix,
+			OperationNotPrefix, OperationMatch, OperationMatchPhrase, OperationMultiMatch} {
+			t.Run(operation, func(t *testing.T) {
+				t.Run("直接构造操作符也拒绝空串", func(t *testing.T) {
+					cfg := constCfg("name", operation, "")
+					cfg.RemainCfg = map[string]any{"fields": []any{"name"}}
+					condition, err := OperationMap[operation].New(t.Context(), cfg, testFieldsMap())
+					var invalid *interfaces.ConditionBuildError
+					require.ErrorAs(t, err, &invalid)
+					assert.ErrorContains(t, err, operation)
+					assert.Nil(t, condition)
+					assert.Equal(t, "", cfg.Value)
+				})
+				for _, nested := range []bool{false, true} {
+					cfg := constCfg("name", operation, "")
+					cfg.RemainCfg = map[string]any{"fields": []any{"name"}}
+					root := cfg
+					if nested {
+						root = &interfaces.FilterCondCfg{Operation: OperationAnd, SubConds: []*interfaces.FilterCondCfg{{
+							Operation: OperationOr, SubConds: []*interfaces.FilterCondCfg{cfg},
+						}}}
+					}
+					condition, err := NewFilterCondition(t.Context(), root, testFieldsMap())
+					var invalid *interfaces.ConditionBuildError
+					require.ErrorAs(t, err, &invalid)
+					assert.ErrorContains(t, err, operation)
+					assert.Nil(t, condition)
+					assert.Equal(t, "", cfg.Value)
+				}
+				for _, value := range []string{"   ", "%", "_", ".*", "foo", "苹果😀"} {
+					cfg := constCfg("name", operation, value)
+					cfg.RemainCfg = map[string]any{"fields": []any{"name"}}
+					condition, err := NewFilterCondition(t.Context(), cfg, testFieldsMap())
+					require.NoError(t, err)
+					require.NotNil(t, condition)
+					assert.Equal(t, operation, condition.GetOperation())
+					assert.Equal(t, value, cfg.Value)
+					condition, err = OperationMap[operation].New(t.Context(), cfg, testFieldsMap())
+					require.NoError(t, err)
+					require.NotNil(t, condition)
+					assert.Equal(t, operation, condition.GetOperation())
+					assert.Equal(t, value, cfg.Value)
+				}
+			})
+		}
+	})
+	t.Run("精确比较及集合成员保留空字符串", func(t *testing.T) {
+		for _, operation := range []string{OperationEqual, OperationEqual2, OperationNotEqual, OperationNotEqual2,
+			OperationIn, OperationNotIn, OperationContain, OperationNotContain} {
+			var value any = ""
+			if operation == OperationIn || operation == OperationNotIn || operation == OperationContain || operation == OperationNotContain {
+				value = []any{""}
+			}
+			cfg := constCfg("name", operation, value)
+			condition, err := NewFilterCondition(t.Context(), cfg, testFieldsMap())
+			require.NoError(t, err)
+			assert.NotNil(t, condition)
+			assert.Equal(t, value, cfg.Value)
+		}
+	})
+	t.Run("全文条件的非字符串值保持既有行为", func(t *testing.T) {
+		for _, operation := range []string{OperationMatch, OperationMatchPhrase, OperationMultiMatch} {
+			for _, value := range []any{0, false} {
+				cfg := constCfg("name", operation, value)
+				cfg.RemainCfg = map[string]any{"fields": []any{"name"}}
+				condition, err := NewFilterCondition(t.Context(), cfg, testFieldsMap())
+				require.NoError(t, err)
+				assert.NotNil(t, condition)
+				assert.Equal(t, value, cfg.Value)
+			}
+		}
+	})
 	t.Run("Feature 只使用实际物理目标的过滤开关", func(t *testing.T) {
 		for _, operation := range []string{OperationMatch, OperationMatchPhrase, OperationMultiMatch, OperationEqual, OperationEqual2, OperationLike, OperationKnnVector} {
 			t.Run(operation, func(t *testing.T) {
@@ -777,7 +887,7 @@ func TestInCond(t *testing.T) {
 func TestLikeCond(t *testing.T) {
 	t.Run("SQL LIKE 模式保持原值并拒绝孤立转义", func(t *testing.T) {
 		for _, operation := range []string{OperationLike, OperationNotLike} {
-			for _, pattern := range []string{"", "%", "_", "%ali%", "ali%", "%ali", "object_type", "中文_😀%", ".*", `a*b?c`, `50\%`, `a\_b`, `a\\b`, `a\nb`} {
+			for _, pattern := range []string{"   ", "%", "_", "%ali%", "ali%", "%ali", "object_type", "中文_😀%", ".*", `a*b?c`, `50\%`, `a\_b`, `a\\b`, `a\nb`} {
 				t.Run(operation+"/"+pattern, func(t *testing.T) {
 					cfg := constCfg("name", operation, pattern)
 					condition, err := NewFilterCondition(t.Context(), cfg, testFieldsMap())
@@ -1149,7 +1259,7 @@ func TestNullCondValid(t *testing.T) {
 func TestBooleanPredicateFieldTypes(t *testing.T) {
 	fields := map[string]*interfaces.Property{
 		"native_boolean":     {Name: "native_boolean", Type: interfaces.DataType_Boolean},
-		"oracle_flag":        {Name: "oracle_flag", Type: interfaces.DataType_Decimal, OriginalType: "number"},
+		"decimal_flag":       {Name: "decimal_flag", Type: interfaces.DataType_Decimal, OriginalType: "number"},
 		"mariadb_flag":       {Name: "mariadb_flag", Type: interfaces.DataType_Integer, OriginalType: "tinyint(1)"},
 		"number_two":         {Name: "number_two", Type: interfaces.DataType_Decimal, OriginalType: "number"},
 		"fractional_number":  {Name: "fractional_number", Type: interfaces.DataType_Decimal, OriginalType: "number"},
@@ -1163,7 +1273,7 @@ func TestBooleanPredicateFieldTypes(t *testing.T) {
 
 	for _, operation := range []string{OperationTrue, OperationFalse} {
 		t.Run(operation, func(t *testing.T) {
-			for _, field := range []string{"native_boolean", "oracle_flag", "mariadb_flag", "number_two", "fractional_number", "unqualified_number", "integer", "tinyint_two", "unsigned_integer"} {
+			for _, field := range []string{"native_boolean", "decimal_flag", "mariadb_flag", "number_two", "fractional_number", "unqualified_number", "integer", "tinyint_two", "unsigned_integer"} {
 				condition, err := NewFilterCondition(context.Background(), &interfaces.FilterCondCfg{Field: field, Operation: operation}, fields)
 				require.NoError(t, err)
 				require.NotNil(t, condition)

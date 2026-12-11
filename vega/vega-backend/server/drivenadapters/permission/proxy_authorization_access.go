@@ -13,8 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/bytedance/sonic"
-
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
@@ -61,17 +60,8 @@ func (a *proxyAuthorizationAccess) GetManagedProxy(ctx context.Context, proxyID 
 		return nil, fmt.Errorf("bkn-safe managed proxy response is too large")
 	}
 	var account interfaces.ManagedProxyAccount
-	if err := sonic.Unmarshal(data, &account); err != nil {
+	if err := jsoncodec.Unmarshal(data, &account); err != nil {
 		return nil, err
 	}
 	return &account, nil
-}
-
-func (a *proxyAuthorizationAccess) CheckPermission(
-	ctx context.Context, proxyID, resourceType, resourceID, operation string,
-) (bool, error) {
-	if a == nil || a.safe == nil || a.safe.baseURL == "" {
-		return false, fmt.Errorf("BKN_SAFE_URL is not configured")
-	}
-	return a.safe.checkOne(ctx, proxyID, resourceType, resourceID, operation)
 }

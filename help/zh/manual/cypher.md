@@ -45,7 +45,7 @@ openbkn context tool-call <kn_id> run_cypher --args '{"query":"MATCH (g:goals) R
 | --- | --- |
 | `query` | Cypher 文本，最长 8192 字符 |
 | `parameters` | `$name` 的取值。参数只能是值，不能是标签、关系或属性名；null 只能用于 `$name IS NULL` 判空（见下文「可选条件」）。参数名区分大小写，也可以是关键字，如 `$end`、`$limit` |
-| `object_properties` | 返回节点时，每个节点变量额外带回哪些属性，例如 `{"t": ["team_name"]}`。变量必须是查询里返回的节点，属性总数最多 128 个，授权规则与查询中其他属性相同 |
+| `object_properties` | 返回节点时，每个节点额外带回哪些属性，例如 `{"t": ["team_name"]}`。键是节点变量（`(t:team)` 里的 `t`），也可以是节点返回时的别名（`RETURN t AS team` 时写 `team`）；必须是查询里返回的节点，属性总数最多 128 个，授权规则与查询中其他属性相同 |
 | `explain` | 为 `true` 时只返回执行计划、不读数据，见下文「先用 explain 校验」 |
 
 分支用查询参数 `branch` 指定，默认 `main`。
@@ -72,7 +72,8 @@ openbkn context tool-call <kn_id> run_cypher --args '{"query":"MATCH (g:goals) R
 ## 🧭 名字怎么写
 
 - **标签**写对象类的 id 或名称，**关系类型**写关系类的 id 或名称，两者都从 `search_schema`、`get_object_types`、`get_relation_types` 的返回里取。
-- **属性**写逻辑属性名。显示名、物理列名都不认。逻辑属性（由函数或指标计算的属性）不能在 Cypher 里用，要用 `get_logic_properties_values` 单独读取。
+- 对象类名称在网络里不会重复，关系类则可以同名，比如「销售订单 → 客户」和「发票 → 客户」都叫「客户」。按名称写时取连接这两端对象类、且符合箭头方向的那一个；同名又都连得上时报歧义，改用关系类 id。所以 `(o:销售订单)-[:客户]->(c:客户)` 和 `(i:发票)-[:客户]->(c:客户)` 各走各的关系类；两端相同的两个同名关系类，或无向的 `-[:R]-` 正反两个方向各有一个同名关系类，会报歧义，后一种也可以写明箭头方向。一个都连不上时，报错会列出这个名称下的所有关系类和它们的两端。
+- **属性**写逻辑属性名。显示名、物理列名都不认。逻辑属性本身就是存在对象类上的一条只读 Cypher 语句（见下文），不能在别的查询里当属性引用，要用 `get_logic_properties_values` 单独读取。
 - 名字里有空格或特殊字符时，用反引号括起来：`` (p:`产品BOM`) ``。
 
 ---
@@ -85,7 +86,16 @@ WHERE t.team_name = 'Brazil'
 RETURN count(*) AS goals
 ```
 
-- 一条路径可以有多跳；关系可以写成 `-[:R]->`、`<-[:R]-`，或无向的 `-[:R]-`。每条关系必须写明且只写一个关系类，每个节点第一次出现时必须写明且只写一个对象类。
+- 一条路径可以有多跳；关系可以写成 `-[:R]->`、`<-[:R]-`，或无向的 `-[:R]-`。每条关系必须写明关系类，每个节点第一次出现时必须写明且只写一个对象类。
+- **一条关系可以写多个关系类**，用 `|` 写多个，如 `-[:rel_matches_home_team|rel_matches_away_team]->`，匹配其中任一：按每个关系类各查一遍，再把各自匹配到的行合在一起，两端同时有两种关系算两行；分组、聚合、DISTINCT、ORDER BY、SKIP、LIMIT 都作用在合起来的整体上。关系变量（如 `r`）返回的是这一行实际匹配上的那种关系。列出的关系类里，连不上这两端（或方向不符）的不参与匹配，一个都连不上才报错；同一个关系类写两遍只算一次。一条查询里各关系的关系类组合最多 20 种（OPTIONAL MATCH 里的这种关系还要多算一种「都没匹配上」）。
+
+```cypher
+MATCH (m:matches)-[:rel_matches_home_team|rel_matches_away_team]->(t:teams {team_code: 'PRT'})
+RETURN m.tournament_id AS cup, count(m) AS played
+ORDER BY cup DESC LIMIT 3
+```
+
+- 例外：不写关系类的 `-[]-`（不能带变量）只能用来数邻居（度数），如 `OPTIONAL MATCH (t)-[]-(y) RETURN t.id AS id, count(y) AS degree`：按能连到 t 的每个关系类各查一次再把计数相加；邻居可不写标签，只能出现在 `count(y)` 或 `count(y.属性)` 里（MATCH 下还可用 `count(*)`），不能被返回、过滤或用 DISTINCT 计数；排序只能按返回的列，不能与 WITH、UNION 同用，最多读 20 个关系类。
 - 节点可以带内联属性 `(t:teams {team_name: 'Brazil'})`，等价于 WHERE 里的相等条件。
 - **同名变量指同一个节点**。可以用逗号写多条路径，也可以写多个 MATCH，它们描述的是同一个形状；两条路径共享一个变量就是在这个节点处相交，不共享变量则两两组合。只要有两部分既没连起来、又都没有任何条件限制（结果是两张表所有行的两两组合），查询就会被拒（`Unsupported`）；用关系类或 `a.code = b.code` 这类相等条件连起来，或者给其中一边加条件，比如 `(c:Customer {code: 'A'})`。
 - **比较两组对象**（例如两个产品共用哪些物料）不需要 WITH，让两条路径共享节点即可：
@@ -113,6 +123,8 @@ ORDER BY goals, team LIMIT 5
 - OPTIONAL MATCH 不能是查询的第一个读取子句，前面必须有 MATCH；
 - 一个 OPTIONAL MATCH 只写一条关系，只引入一个新节点，挂在前面已经找到的节点上；
 - 它引入的节点，不能再被后面的 MATCH 或查询的 WHERE 要求，否则保留下来的行又会被删掉。
+
+关系写多个关系类时（`OPTIONAL MATCH (t)<-[:rel_matches_home_team|rel_matches_away_team]-(m:matches)`），只要有一个关系类匹配上，就不会多出空值行；一个都没匹配上，才保留一行、可选侧为 null。这时新节点的对象类要有主键。
 
 ---
 
@@ -152,7 +164,7 @@ ORDER BY goals DESC LIMIT 10
 
 - **属性**，可以用 `AS` 起别名；不起别名时，列名就是写下的原文，如 `t.team_name`。
 - **`DISTINCT`** 去重。
-- **聚合**：`count`、`sum`、`avg`、`min`、`max`，以及各自的 `DISTINCT` 形式和 `count(*)`。`count(n)` 统计找到节点 n 的行数；`count(DISTINCT n)` 按主键统计不同对象的个数，主键有多个属性时按它们的组合区分，对象类没有主键时不能用。`count(r)` 统计关系 r 的条数：MATCH 里每行都有一条，等同 `count(*)`；OPTIONAL MATCH 里没找到关系的行不计（这时它引入的节点所属对象类须有主键）。`count(DISTINCT r)` 按两端对象的主键组合去重，同一对对象只算一条，两端对象类都须有主键。
+- **聚合**：`count`、`sum`、`avg`、`min`、`max`，以及各自的 `DISTINCT` 形式和 `count(*)`。`count(n)` 统计找到节点 n 的行数；`count(DISTINCT n)` 按主键统计不同对象的个数，主键有多个属性时按它们的组合区分，对象类没有主键时不能用。`count(r)` 统计关系 r 的条数：MATCH 里每行都有一条，等同 `count(*)`；OPTIONAL MATCH 里没找到关系的行不计（这时它引入的节点所属对象类须有主键）。`count(DISTINCT r)` 按两端对象的主键组合去重，同一对对象只算一条（关系写了多个关系类时按关系类分开算），两端对象类都须有主键。
 - **没有 GROUP BY**：只要返回了聚合，就按 RETURN 里其余各列分组。写 GROUP BY 会报语法错误。
 - **算术** `+ - * / %`，可以加括号，如 `count(*) * 2`、`sum(o.price * o.qty)`、`count(o.x) * 1.0 / count(*)`。
   - 两个整数相除会被拒绝：Cypher 会丢掉余数，而各个 SQL 库的做法不一致。要小数结果，把一边乘 `1.0`。
@@ -249,6 +261,7 @@ RETURN t.team_name AS team, n ORDER BY n DESC
 
 - WITH 里的值要用 `AS` 命名。节点可以直接传下去（`WITH t`），按对象的主键分组，所以同名的两个对象不会被合并。传下去的节点可以在 RETURN 里直接返回，例如 `WITH p, t, count(g) AS n WHERE n > 1 RETURN p AS source, 'SCORED_FOR' AS relationType, t AS target, n`（见「虚拟边与证据」）。
 - WITH 的 WHERE 里，只涉及分组键的条件在分组之前过滤，涉及聚合的条件对每个分组判断。
+- `min`、`max` 的结果与原属性同类型，日期或字符串的 `min`、`max` 也能比较，日期按时间先后比较：`WITH o, max(s.ship_date) AS last WHERE last > o.due_date`。`sum`、`avg` 只能用于数字。
 - **可以连写多个 WITH 接力计算**。只有第一个 WITH 能聚合，后面的 WITH 用前面的名字算新值，并各自加条件：
 
 ```cypher
@@ -413,6 +426,8 @@ RETURN h AS source, '主场结果' AS relationType,
 | 写法 | 数据集和索引上 |
 | --- | --- |
 | MATCH、多跳关系、OPTIONAL MATCH | 支持 |
+| 一条关系写多个关系类 `-[:A|B]->` | 支持 |
+| 经关联表（link table）连接两端的关系，知识库构建的网络里常见 | MATCH 里支持；OPTIONAL MATCH 里不支持，会被拒并点名这个关系类 |
 | WHERE 条件（比较、IN、字符串匹配、IS NULL、算术） | 支持 |
 | RETURN 属性、聚合（count、sum、avg、min、max）、ORDER BY / SKIP / LIMIT | 支持 |
 | WITH 先聚合再过滤、按上一段的值过滤（半连接） | 支持 |
@@ -422,8 +437,27 @@ RETURN h AS source, '主场结果' AS relationType,
 | `collect` | 不支持 |
 
 - 用到不支持的写法时返回 400，说明哪些写法不能用。explain 只做编译，看不出对象类存放在哪里，所以这类拒绝要到执行时才会出现。
+- 数据源可以让一个字段只能返回、不能过滤，比如知识库里的 JSON 字段，对象类详情和 search_schema 里标为 `filterable: false`。在 WHERE 或内联属性里按它过滤会返回 400 `Unsupported` 并指出属性名，查询不会读数据；返回它、按其他属性过滤都不受影响，需要比对它的值时先取回再比对。
 - 数据要逐表读出再关联，比 SQL 慢；要读的数据超过上限或超时会返回 400 `ReadBudgetExceeded`，请加条件缩小范围。
 - 这里只有关系类能按键关联。两个节点只靠 `a.code = b.code` 这类相等条件连起来时，两边会先全部读出、两两组合，再按条件过滤，很容易超过上限；能用关系类就用关系类。explain 不会对这种情况给出提醒。
+
+---
+
+## 🧮 逻辑属性就是 Cypher
+
+逻辑属性是对象类上的一条只读 Cypher 语句，所有版本都可用，求值不经过执行工厂。JSON 写作 `type: "cypher"` 加 `data_source: {"type": "cypher", "statement": "..."}`；`.bkn` 文件里 Source 表的 `Source Type` 写 `cypher`，再用 `**Statement**` 标签后跟一个 `cypher` 代码块。
+
+- 语句从当前实例按主键起算：用 `value_from: property` 绑定 `$id`，复合主键则每个键一个参数。
+- 其余 `$名称` 由 `parameters` 提供（`property`、`input` 或 `const`）；每个参数都要被用到，每个 `$名称` 都要有绑定。
+- 只返回一列、至多一行，且是标量。没有行得到空值，多于一行报错。
+- 权限跟着知识网络授权走，与 run_cypher 一致：调用人需要有对象类与属性的知识网络权限；底层资源没有直接授权给调用人时，由知识网络代理读取。
+- 已退役的 `tool` 来源在保存和导入时被拒绝。
+
+```cypher
+MATCH (o:order {order_no: $id})-[:order_has_item]->(i:order_item)
+WHERE i.status = $status
+RETURN sum(i.amount) AS total
+```
 
 ---
 
@@ -460,14 +494,16 @@ RETURN h AS source, '主场结果' AS relationType,
 | HTTP | error_code | 含义 |
 | --- | --- | --- |
 | 400 | `BknBackend.Cypher.SyntaxError` | 无法解析 |
-| 400 | `BknBackend.Cypher.Unsupported` | 合法的 openCypher，但不在支持的子集内；或模式里有两部分既没连起来、又都没有条件 |
-| 400 | `BknBackend.Cypher.InvalidQuery` | 与模型不匹配：未知标签或属性、类型不符等 |
+| 400 | `BknBackend.Cypher.Unsupported` | 合法的 openCypher，但不在支持的子集内；或模式里有两部分既没连起来、又都没有条件；或在数据集、索引上按不能过滤的属性过滤 |
+| 400 | `BknBackend.Cypher.InvalidQuery` | 与模型不匹配：未知标签或属性、类型不符等；或查询读到的属性映射的字段已不在数据资源中（`metadata.stale_mappings` 列出这些属性，需在对象类中重新映射） |
 | 400 | `BknBackend.Cypher.LimitExceeded` | `LIMIT` 超过 10000 |
-| 400 | `BknBackend.Cypher.InvalidParameter` | 查询为空或过长、参数不合法 |
+| 400 | `BknBackend.Cypher.InvalidParameter` | 查询为空或过长、参数不合法；或数据集、索引的数据源拒绝了查询里的条件；或数据源拒绝了编译出的语句 |
 | 400 | `BknBackend.Cypher.ReadBudgetExceeded` | `collect` 读取的证据达到 10000 行；或数据集、索引上的查询要读的数据超过上限或超时 |
 | 403 | `BknBackend.Cypher.PropertyForbidden` | 写到了脱敏或仅结构的属性 |
 | 403 | `BknBackend.Cypher.Forbidden` | 数据源拒绝了查询读取的资源，知识网络的代理账号也不可用 |
 | 500 | `BknBackend.Cypher.QueryFailed` | 编译出的语句执行失败 |
+
+Context Loader 原样返回这些错误（HTTP 状态、`error_code`、`description`、`error_details`、`metadata`），REST 与 MCP 一致。只有连不上、超时，或响应不是标准错误体时，才是 `agentRetrieval.<状态>.CommonExternalServerError`。
 
 `error_details` 是编译器给出的说明，带有出错构造所在的行号和列号，通常还附有改写建议。
 

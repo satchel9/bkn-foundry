@@ -108,16 +108,13 @@ hydra:
 	if cfg.License.ServerURL != "https://license.openbkn.ai" {
 		t.Fatalf("license server_url = %q", cfg.License.ServerURL)
 	}
-	if cfg.Upstreams.ExecutionFactory.BaseURL != "http://agent-operator-integration:9000" {
-		t.Fatalf("execution factory base_url = %q", cfg.Upstreams.ExecutionFactory.BaseURL)
-	}
 	if cfg.Upstreams.BKNAgent.BaseURL != "http://bkn-agent:30800" {
 		t.Fatalf("bkn agent base_url = %q", cfg.Upstreams.BKNAgent.BaseURL)
 	}
 	if cfg.Upstreams.VegaBackend.BaseURL != "http://vega-backend-svc:13014" {
 		t.Fatalf("vega backend base_url = %q", cfg.Upstreams.VegaBackend.BaseURL)
 	}
-	if cfg.Upstreams.OntologyQuery.BaseURL != "http://ontology-query-svc:13018" {
+	if cfg.Upstreams.OntologyQuery.BaseURL != "http://bkn-backend-svc:13014" {
 		t.Fatalf("ontology query base_url = %q", cfg.Upstreams.OntologyQuery.BaseURL)
 	}
 }

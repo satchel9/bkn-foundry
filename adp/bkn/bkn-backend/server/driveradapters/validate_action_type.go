@@ -17,6 +17,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 
+	bknsdk "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/bkn-specification/bkn"
 	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
@@ -110,8 +111,9 @@ func ValidateActionType(ctx context.Context, actionType *interfaces.ActionType, 
 
 	// Validate conditions and parameters according to the object type binding.
 	if actionType.ObjectTypeID == "" && strictMode {
-		// Conditions must be empty when no object type is bound.
-		if actionType.Condition != nil {
+		// Tool actions stay unbound; their optional condition must declare the
+		// object type it guards instead of relying on the action binding.
+		if actionType.Condition != nil && actionType.Condition.ObjectTypeID == "" {
 			localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ActionType.InvalidParameter.Detail.ConditionRequiresObjectType", nil)
 			if renderErr != nil {
 				logger.Errorf("localized message rendering failed: %v", renderErr)
@@ -446,6 +448,15 @@ func validateActionConditionWithPath(ctx context.Context, cfg *interfaces.Action
 		}
 	}
 
+	if cfg.ValueFrom == bknsdk.ValueFromCheckTime || cfg.ValueFrom == bknsdk.ValueFromCheckDate {
+		// The check time or date of a record-event action type compares with one value.
+		switch cfg.Operation {
+		case cond.OperationEq, cond.OperationNotEq, cond.OperationGt, cond.OperationGte, cond.OperationLt, cond.OperationLte:
+			return nil
+		}
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
+			WithErrorDetails(fmt.Sprintf("%s compares with ==, !=, >, >=, < or <=, not %s", cfg.ValueFrom, cfg.Operation))
+	}
 	if cfg.ValueFrom == "property" || cfg.ValueFrom == "input" {
 		if _, noValue := cond.NotRequiredValueOperationMap[cfg.Operation]; noValue {
 			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).WithErrorDetails("this condition operator does not accept a value reference")
@@ -514,7 +525,7 @@ func validateActionConditionWithPath(ctx context.Context, cfg *interfaces.Action
 		// These operators are already covered by NotRequiredValueOperationMap.
 
 	case cond.OperationLike, cond.OperationNotLike, cond.OperationPrefix, cond.OperationNotPrefix, cond.OperationRegex:
-		// like, not_like, prefix, not_prefix, and regex require a single string value.
+		// Search conditions require a single nonempty constant string.
 		_, ok := cfg.Value.([]any)
 		if ok {
 			localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ActionType.InvalidParameter.Detail.ConditionSingleStringValueRequired", map[string]any{"operation": cfg.Operation})
@@ -524,7 +535,7 @@ func validateActionConditionWithPath(ctx context.Context, cfg *interfaces.Action
 			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
 				WithErrorDetails(localizedText)
 		}
-		_, ok = cfg.Value.(string)
+		value, ok := cfg.Value.(string)
 		if !ok {
 			localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ActionType.InvalidParameter.Detail.ConditionStringValueRequired", map[string]any{"operation": cfg.Operation})
 			if renderErr != nil {
@@ -533,9 +544,13 @@ func validateActionConditionWithPath(ctx context.Context, cfg *interfaces.Action
 			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
 				WithErrorDetails(localizedText)
 		}
+		if (cfg.ValueFrom == "" || cfg.ValueFrom == cond.ValueFrom_Const) && value == "" {
+			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
+				WithErrorDetails(fmt.Sprintf("%s: condition %s requires a nonempty string value", path, cfg.Operation))
+		}
 		if (cfg.Operation == cond.OperationLike || cfg.Operation == cond.OperationNotLike) &&
 			(cfg.ValueFrom == "" || cfg.ValueFrom == cond.ValueFrom_Const) {
-			if err := cond.ValidateLikePattern(cfg.Operation, cfg.Value.(string)); err != nil {
+			if err := cond.ValidateLikePattern(cfg.Operation, value); err != nil {
 				return httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ActionType_InvalidParameter).
 					WithErrorDetails(err.Error())
 			}

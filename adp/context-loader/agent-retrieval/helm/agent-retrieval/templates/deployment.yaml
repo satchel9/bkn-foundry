@@ -81,10 +81,6 @@ spec:
               - name: TZ
                 value: {{ .Values.env.timezone }}
             {{- end}}
-            {{- if .Values.skill }}
-              - name: EXECUTE_SKILL_ENABLED
-                value: {{ .Values.skill.executeEnabled | default false | quote }}
-            {{- end}}
             {{- if .Values.depServices.rds.type}}
               - name: DB_TYPE
                 value: {{ .Values.depServices.rds.type | quote }}
@@ -93,8 +89,20 @@ spec:
               - name: CONTEXT_LOADER_RESOURCE_FILTER_CHUNK_SIZE
                 value: {{ .Values.auth.resourceFilterChunkSize | default 200 | quote }}
             {{- end}}
-              - name: PTC_SANDBOX_MCP_URL
-                value: {{ printf "http://%s.%s.svc.cluster.local:%v/api/agent-retrieval/v1/mcp/" .Release.Name .Values.namespace .Values.service.sandboxPort | quote }}
+            {{- with .Values.outboundTLS }}
+              - name: OUTBOUND_TLS_INSECURE_SKIP_VERIFY
+                value: {{ ternary "true" "false" (ne .insecureSkipVerify false) | quote }}
+              {{- if .caSecretName }}
+              - name: OUTBOUND_TLS_CA_FILE
+                value: {{ printf "/sysvol/tls-ca/%s" (.caSecretKey | default "ca.crt") | quote }}
+              {{- end }}
+            {{- end }}
+            {{- range .Values.extraEnv }}
+              - {{ toYaml . | nindent 16 | trim }}
+            {{- end }}
+            {{- range .Values.extraEnvOverlay }}
+              - {{ tpl (toYaml .) $ | nindent 16 | trim }}
+            {{- end }}
               - name: BKN_TRACE_CORE_URL
                 value: {{ required "observability.lifecycle.core_url is required" .Values.observability.lifecycle.core_url | quote }}
               - name: BKN_TRACE_INTERACTION_FINISH_TIMEOUT_MS
@@ -157,8 +165,10 @@ spec:
           ports:
             - name: public-port
               containerPort: {{ .Values.service.port }}
-            - name: sandbox-port
-              containerPort: {{ .Values.service.sandboxPort }}
+          {{- range .Values.service.extraPorts }}
+            - name: ext-{{ .name }}
+              containerPort: {{ int .port }}
+          {{- end }}
           {{- if ne .Values.runMode "dev"}}
           readinessProbe:
             httpGet:
@@ -182,6 +192,11 @@ spec:
               mountPath: /sysvol/config/
             - name: {{ .Release.Name }}-secret
               mountPath: /sysvol/secret/
+            {{- if (dig "caSecretName" "" (.Values.outboundTLS | default dict)) }}
+            - name: {{ .Release.Name }}-tls-ca
+              mountPath: /sysvol/tls-ca/
+              readOnly: true
+            {{- end }}
             {{- if eq .Values.runMode "dev" }}
             - name: home-path
               mountPath: /root
@@ -202,6 +217,11 @@ spec:
         - name: {{ .Release.Name }}-secret
           secret:
             secretName: {{ .Release.Name }}
+        {{- with (dig "caSecretName" "" (.Values.outboundTLS | default dict)) }}
+        - name: {{ $.Release.Name }}-tls-ca
+          secret:
+            secretName: {{ . }}
+        {{- end }}
         {{ if eq .Values.runMode "dev" }}
         - name: home-path
           hostPath:

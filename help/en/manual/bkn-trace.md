@@ -301,7 +301,7 @@ means the publisher could not accept the result event; `queue_full` means its qu
 was full. The call can still be `completed` while its result evidence is missing.
 An omitted `drop_reason` means no applicable publish failure was recorded.
 
-When the ontology-query evidence publisher is explicitly enabled, invalid startup
+When the bkn-backend evidence publisher is explicitly enabled, invalid startup
 configuration stops the service and identifies the failing setting. Temporary
 policy, heartbeat or ACK failures use the existing background retries; logs identify
 the producer and failed step, suppress repeated identical errors, and report recovery.
@@ -324,7 +324,7 @@ openbkn agent trace conv-xyz789 --pretty
 | --- | --- |
 | `agent` | Top-level agent turn (root span) |
 | `retrieval` | Context retrieval from BKN / knowledge network |
-| `tool` | Tool invocation via Execution Factory |
+| `tool` | Tool invocation (emitted only when the Professional edition's Execution Factory is installed) |
 | `llm` | LLM inference call (prompt → completion) |
 | `memory` | Memory read/write operations |
 | `policy` | Policy evaluation (permission checks, guardrails) |

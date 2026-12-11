@@ -25,8 +25,8 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/auth"
-	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/kn_version"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 )
 
@@ -44,6 +44,7 @@ func RegisterObjectMetricRoutes(
 		appSetting: appSetting,
 		as:         auth.NewAuthService(appSetting),
 		oms:        service,
+		kvs:        logics.KNVS,
 	}
 	public := engine.Group("/api/bkn-backend/v1")
 	internal := engine.Group("/api/bkn-backend/in/v1")
@@ -102,21 +103,10 @@ func objectMetricContext(c *gin.Context, vis hydra.Visitor) context.Context {
 	return context.WithValue(c.Request.Context(), interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: vis.ID, Type: string(vis.Type)})
 }
 
-// useKNVersionService shares the version service of the main handler. It is looked up on first
-// use because the paid routes are installed before that handler exists.
-func (r *restHandler) useKNVersionService() {
-	r.kvsOnce.Do(func() {
-		if r.kvs == nil {
-			r.kvs = kn_version.Current()
-		}
-	})
-}
-
 // objectMetricWrite resolves the branch of a metric write like any definition write: a versioned
 // network writes its draft and needs the preconditions of the method (428 without them), and
 // kn_version is refused. The returned context carries the preconditions for the write transaction.
 func (r *restHandler) objectMetricWrite(c *gin.Context, vis hydra.Visitor) (context.Context, string, bool) {
-	r.useKNVersionService()
 	ctx := objectMetricContext(c, vis)
 	branch, ok := r.writeBranch(&ctx, c, c.Param("kn_id"))
 	return ctx, branch, ok
@@ -291,7 +281,6 @@ func (r *restHandler) getObjectMetric(c *gin.Context, vis hydra.Visitor) {
 	if !ok {
 		return
 	}
-	r.useKNVersionService()
 	ctx := objectMetricContext(c, vis)
 	branch, ok := r.readBranch(&ctx, c, c.Param("kn_id"))
 	if !ok {
@@ -337,7 +326,6 @@ func (r *restHandler) listObjectMetrics(c *gin.Context, vis hydra.Visitor, inclu
 	}
 	ctx := objectMetricContext(c, vis)
 	branch := c.DefaultQuery("branch", interfaces.MAIN_BRANCH)
-	r.useKNVersionService()
 	if includeOwnerNames { // the public list resolves kn_version; the internal one reads the branch it is given
 		var ok bool
 		if branch, ok = r.readBranch(&ctx, c, c.Param("kn_id")); !ok {
@@ -376,8 +364,14 @@ func (r *restHandler) checkObjectMetricVersionDeletion(c *gin.Context, vis hydra
 	if !ok {
 		return
 	}
-	check, err := r.oms.CheckVersionDeletion(objectMetricContext(c, vis), c.Param("kn_id"),
-		c.DefaultQuery("branch", interfaces.MAIN_BRANCH), c.Param("metric_id"), version)
+	// A read like any other: kn_version selects the network version checked, while version is
+	// the metric's own version.
+	ctx := objectMetricContext(c, vis)
+	branch, ok := r.readBranch(&ctx, c, c.Param("kn_id"))
+	if !ok {
+		return
+	}
+	check, err := r.oms.CheckVersionDeletion(ctx, c.Param("kn_id"), branch, c.Param("metric_id"), version)
 	if err != nil {
 		replyObjectMetricError(c, err)
 		return
@@ -418,8 +412,6 @@ func (r *restHandler) ListObjectMetricVersionsByEx(c *gin.Context) {
 }
 
 func (r *restHandler) listObjectMetricVersions(c *gin.Context, vis hydra.Visitor) {
-	r.useKNVersionService()
-	r.useKNVersionService()
 	ctx := objectMetricContext(c, vis)
 	branch, ok := r.readBranch(&ctx, c, c.Param("kn_id"))
 	if !ok {
@@ -507,8 +499,11 @@ func (r *restHandler) PreviewObjectMetricByEx(c *gin.Context) {
 }
 
 // GetObjectMetricExecutionContextByIn returns the immutable metric dependency
-// closure to ontology-query. The caller identity is propagated through the
-// internal account headers and the service still performs KN authorization.
+// closure to a 0.2.x ontology-query. The query routes read it in process now; the
+// route stays only for the upgrade window, while the old ontology-query release
+// still serves until the installer retires it, and can go in the next release.
+// The caller identity is propagated through the internal account headers and the
+// service still performs KN authorization.
 func (r *restHandler) GetObjectMetricExecutionContextByIn(c *gin.Context) {
 	version, ok := parseObjectMetricVersion(c)
 	if !ok {

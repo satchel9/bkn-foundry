@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/stretchr/testify/assert"
@@ -26,8 +27,15 @@ import (
 	mock_interfaces "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/index/opensearch"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/rate"
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
+
+func newQueryResourceServiceMock(ctrl *gomock.Controller, resourceID string, queries int) *mock_interfaces.MockResourceService {
+	resources := mock_interfaces.NewMockResourceService(ctrl)
+	resources.EXPECT().CheckResourcePermission(gomock.Any(), resourceID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil).Times(queries)
+	return resources
+}
 
 // These fixtures exercise query orchestration, not connector schema projection.
 // Cases that verify projected capabilities provide explicit manager responses.
@@ -137,6 +145,7 @@ func TestMapQueryError(t *testing.T) {
 			}
 		})
 	}
+
 }
 
 func TestQuerySourcePageVectorConditionErrorProvenance(t *testing.T) {
@@ -184,7 +193,7 @@ func TestQuerySourcePageVectorConditionErrorProvenance(t *testing.T) {
 			}
 			rowsResult, err := rds.QuerySourcePage(context.Background(), resource, params)
 			var rows []map[string]any
-			var total int64
+			var total *int64
 			if rowsResult != nil {
 				rows = rowsResult.Entries
 				total = rowsResult.TotalCount
@@ -304,7 +313,7 @@ func TestQuerySourcePageSearchPrerequisitesPrecedeOutputFields(t *testing.T) {
 					models := mock_interfaces.NewMockModelFactoryService(ctrl)
 					rowsResult, err := (&resourceDataService{cs: catalogs, mfs: models, lim: newResourceDataLocalIndexManagerMock(ctrl)}).QuerySourcePage(context.Background(), resource, params)
 					var rows []map[string]any
-					var total int64
+					var total *int64
 					if rowsResult != nil {
 						rows = rowsResult.Entries
 						total = rowsResult.TotalCount
@@ -341,7 +350,7 @@ func TestQuerySourcePageInvalidOutputFields(t *testing.T) {
 				params := &interfaces.ResourceDataQueryParams{OutputFields: fields}
 				page, err := rds.QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if page != nil {
 					rows = page.Entries
 					total = page.TotalCount
@@ -388,7 +397,7 @@ func TestQuerySourcePageClassifiesOutputFieldErrors(t *testing.T) {
 			if tc.stored {
 				page, err := rds.QuerySourcePage(t.Context(), resource, &interfaces.ResourceDataQueryParams{})
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if page != nil {
 					rows = page.Entries
 					total = page.TotalCount
@@ -399,7 +408,8 @@ func TestQuerySourcePageClassifiesOutputFieldErrors(t *testing.T) {
 				assert.Nil(t, rows)
 				assert.Zero(t, total)
 			} else {
-				result, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+				rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 1)
+				result, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 				var httpErr *httperrors.HTTPError
 				require.ErrorAs(t, err, &httpErr)
 				assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
@@ -432,7 +442,7 @@ func TestQuerySourcePageClassifiesOutputFieldErrors(t *testing.T) {
 
 		rowsResult5, err := service.QuerySourcePage(context.Background(), resource, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult5 != nil {
 			rows = rowsResult5.Entries
 			total = rowsResult5.TotalCount
@@ -462,17 +472,17 @@ func TestQuerySourcePagePreservesUnavailableIndexOutput(t *testing.T) {
 				if len(selected) == 0 || slices.Contains(selected, "id") {
 					stored["id"] = 1
 				}
-				index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{stored}, TotalCount: int64(1)}, nil)
+				index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{stored}, TotalCount: new(int64(1))}, nil)
 				rowsResult, err := (&resourceDataService{cs: catalogs, lim: index}).QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if rowsResult != nil {
 					rows = rowsResult.Entries
 					total = rowsResult.TotalCount
 				}
 				require.NoError(t, err)
 				require.Len(t, rows, 1)
-				assert.Equal(t, int64(1), total)
+				assert.Equal(t, new(int64(1)), total)
 				if len(selected) == 0 || slices.Contains(selected, "value") {
 					assert.Equal(t, interfaces.ResourceValue{Mode: interfaces.ResourceValueModeUnavailable}, rows[0]["value"])
 				} else {
@@ -500,7 +510,7 @@ func TestQuerySourcePageProjectsAggregateOutput(t *testing.T) {
 					resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
 					index := newResourceDataLocalIndexManagerMock(ctrl)
 					rds.lim = index
-					index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: original, TotalCount: int64(42)}, nil)
+					index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: original, TotalCount: new(int64(42))}, nil)
 				} else {
 					factory := mock_interfaces.NewMockConnectorFactory(ctrl)
 					connector := mock_interfaces.NewMockTableConnector(ctrl)
@@ -508,18 +518,18 @@ func TestQuerySourcePageProjectsAggregateOutput(t *testing.T) {
 					factory.EXPECT().CreateConnectorInstance(gomock.Any(), "mariadb", gomock.Any()).Return(connector, nil)
 					connector.EXPECT().Connect(gomock.Any()).Return(nil)
 					connector.EXPECT().Close(gomock.Any()).Return(nil)
-					connector.EXPECT().ExecuteQuery(gomock.Any(), resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: original, TotalCount: 42}, nil)
+					connector.EXPECT().ExecuteQuery(gomock.Any(), resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: original, TotalCount: new(int64(42))}, nil)
 				}
 				rowsResult, err := rds.QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if rowsResult != nil {
 					rows = rowsResult.Entries
 					total = rowsResult.TotalCount
 				}
 				require.NoError(t, err)
 				require.Len(t, rows, 2)
-				assert.Equal(t, int64(42), total)
+				assert.Equal(t, new(int64(42)), total)
 				fields := selected
 				if len(fields) == 0 {
 					fields = []string{"region", "total"}
@@ -634,6 +644,296 @@ func TestEnsureResourceQueryableDoesNotExposeStatusMessage(t *testing.T) {
 	assert.NotContains(t, httpErr.ErrorDetails, "syntax error at or near LATERAL")
 }
 
+func TestResourceDataServiceQueryWithPagingAPI(t *testing.T) {
+	for _, scenario := range []string{
+		"single", "configured single", "sort ignored", "invalid cursor keep alive",
+		"requested total", "output fields", "unknown output field", "app proxy unknown output field",
+		"app proxy", "denied resource", "cursor without paging rule", "cursor token", "invalid paging mode",
+		"extension failure", "unavailable", "cancelled context",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rs := mock_interfaces.NewMockResourceService(ctrl)
+			cs := mock_interfaces.NewMockCatalogService(ctrl)
+			cf := mock_interfaces.NewMockConnectorFactory(ctrl)
+			service := &resourceDataService{rs: rs, cs: cs, cf: cf}
+			previous := resourcelogic.GetAPIResourceService()
+			resourcelogic.SetAPIResourceService(nil)
+			t.Cleanup(func() { resourcelogic.SetAPIResourceService(previous) })
+			candidate := &interfaces.Resource{ID: "api", CatalogID: "catalog", Category: interfaces.ResourceCategoryAPI, APIEffectType: interfaces.APIEffectRead, Enabled: true, Status: interfaces.ResourceStatusActive,
+				SchemaDefinition: []*interfaces.Property{{Name: "id", OriginalName: "source_id", Type: interfaces.DataType_Integer}},
+				APIDefinition:    &interfaces.APIDefinition{Variables: map[string]interfaces.CatalogVariable{"credential": {Value: "ENC:stored-fixture", Sensitive: true}}}, LogicDefinitionStr: "stored-definition"}
+			params := &interfaces.ResourceDataQueryParams{NeedTotal: scenario == "requested total", BinaryMode: new(interfaces.BinaryModeMetadata)}
+			if scenario == "configured single" || scenario == "invalid cursor keep alive" {
+				candidate.APIDefinition.PagingRule = &interfaces.APIPagingRule{Mode: "page", DefaultLimit: 1, MaxLimit: 1}
+			}
+			if scenario == "invalid cursor keep alive" {
+				params.Paging.Mode = interfaces.PagingModeCursor
+				params.Paging.KeepAliveSec = -1
+			}
+			if scenario == "sort ignored" {
+				params.Sort = []*interfaces.SortField{{Field: "id", Direction: interfaces.ASC_DIRECTION}}
+			}
+			unknownOutputField := scenario == "unknown output field" || scenario == "app proxy unknown output field"
+			if unknownOutputField || scenario == "denied resource" {
+				params.OutputFields = []string{"id", "source_id"}
+			} else if scenario == "output fields" {
+				params.OutputFields = []string{"id"}
+			}
+			ctx, cancel := context.WithDeadline(t.Context(), time.Date(2100, time.January, 1, 0, 0, 0, 0, time.UTC))
+			defer cancel()
+			if scenario == "cancelled context" {
+				cancel()
+			}
+			var expectedErr error
+			if scenario == "denied resource" {
+				expectedErr = httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden)
+			}
+			if scenario == "app proxy" || scenario == "app proxy unknown output field" {
+				ctx = interfaces.WithProxyAccount(ctx, interfaces.AccountInfo{ID: "proxy", Type: "app"})
+			}
+			if scenario == "cursor token" {
+				ctx = resourceDataCursorTestContext(ctx)
+			}
+			rs.EXPECT().CheckResourcePermission(ctx, candidate.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(expectedErr)
+			switch scenario {
+			case "cursor without paging rule":
+				params.Paging.Mode = interfaces.PagingModeCursor
+			case "cursor token":
+				params.Paging.Cursor = "opaque"
+			case "invalid paging mode":
+				params.Paging.Mode = "invalid"
+			}
+			cs.EXPECT().InternalGetByID(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			cf.EXPECT().CreateConnectorInstance(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			if scenario != "unavailable" {
+				extension := mock_interfaces.NewMockAPIResourceService(ctrl)
+				resourcelogic.SetAPIResourceService(extension)
+				if unknownOutputField || scenario == "denied resource" || scenario == "invalid cursor keep alive" ||
+					scenario == "cursor token" || scenario == "invalid paging mode" {
+					extension.EXPECT().Query(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+				} else {
+					if scenario == "extension failure" {
+						expectedErr = httperrors.NewHTTPError(ctx, http.StatusBadGateway, verrors.VegaBackend_Query_ExecuteFailed).WithMetadata(map[string]any{"stage": "response", "upstream_status": 401})
+					}
+					if scenario == "cancelled context" {
+						expectedErr = httperrors.NewHTTPError(ctx, http.StatusGatewayTimeout, verrors.VegaBackend_Query_ExecuteFailed)
+					}
+					request := params
+					if scenario == "cursor without paging rule" {
+						single := *params
+						single.Paging.Mode = interfaces.PagingModeSingle
+						request = &single
+					}
+					extension.EXPECT().Query(gomock.Any(), candidate, request).DoAndReturn(func(received context.Context, resource *interfaces.Resource, query *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+						assert.Same(t, candidate, resource)
+						if scenario != "cursor without paging rule" {
+							assert.Same(t, params, query)
+						}
+						expectedDeadline, expectedOK := ctx.Deadline()
+						deadline, ok := received.Deadline()
+						assert.Equal(t, expectedOK, ok)
+						assert.Equal(t, expectedDeadline, deadline)
+						assert.Equal(t, ctx.Done(), received.Done())
+						assert.Equal(t, "ENC:stored-fixture", resource.APIDefinition.Variables["credential"].Value)
+						assert.Zero(t, query.Paging.Limit, "Resource-specific defaults belong to the extension")
+						if expectedErr != nil {
+							return nil, expectedErr
+						}
+						return &interfaces.ResourceDataQueryResult{
+							Entries: []map[string]any{{"id": 1}}, TotalCount: new(int64(8)), IsSorted: scenario == "sort ignored",
+						}, nil
+					})
+				}
+			}
+			result, err := service.QueryWithPaging(ctx, candidate, params)
+			switch scenario {
+			case "single", "configured single", "sort ignored", "requested total", "output fields", "app proxy", "cursor without paging rule":
+				require.NoError(t, err)
+				assert.Equal(t, []map[string]any{{"id": 1}}, result.Entries)
+				assert.Equal(t, interfaces.ResourceQuerySourceSource, result.QuerySource)
+				assert.False(t, result.IsApproximate)
+				assert.False(t, result.IsSorted)
+				if scenario == "requested total" {
+					assert.Equal(t, new(int64(8)), result.TotalCount)
+				} else {
+					assert.Nil(t, result.TotalCount)
+				}
+				assert.Equal(t, &interfaces.PagingResponse{}, result.Paging)
+				if scenario == "cursor without paging rule" {
+					assert.Equal(t, interfaces.PagingModeCursor, params.Paging.Mode)
+				}
+			case "denied resource", "extension failure", "cancelled context":
+				assert.Nil(t, result)
+				assert.Same(t, expectedErr, err)
+			case "unknown output field", "app proxy unknown output field":
+				assert.Nil(t, result)
+				var failure *httperrors.HTTPError
+				require.ErrorAs(t, err, &failure)
+				assert.Equal(t, http.StatusBadRequest, failure.HTTPCode)
+				assert.Equal(t, verrors.VegaBackend_Query_InvalidParameter_OutputField, failure.ErrorCode)
+				assert.Contains(t, failure.ErrorDetails, "source_id")
+			case "invalid paging mode", "invalid cursor keep alive":
+				assert.Nil(t, result)
+				var failure *httperrors.HTTPError
+				require.ErrorAs(t, err, &failure)
+				assert.Equal(t, http.StatusBadRequest, failure.HTTPCode)
+				assert.Equal(t, verrors.VegaBackend_Query_InvalidParameter, failure.ErrorCode)
+			case "cursor token":
+				assert.Nil(t, result)
+				var failure *httperrors.HTTPError
+				require.ErrorAs(t, err, &failure)
+				assert.Equal(t, http.StatusNotFound, failure.HTTPCode)
+			default:
+				assert.Nil(t, result)
+				var failure *httperrors.HTTPError
+				require.ErrorAs(t, err, &failure)
+				status := http.StatusBadRequest
+				if scenario == "unavailable" {
+					status = http.StatusNotImplemented
+				}
+				assert.Equal(t, status, failure.HTTPCode)
+			}
+			assert.Equal(t, "stored-definition", candidate.LogicDefinitionStr)
+			assert.Equal(t, "ENC:stored-fixture", candidate.APIDefinition.Variables["credential"].Value)
+		})
+	}
+}
+
+func TestResourceDataServiceQueryAPICursor(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	rs := mock_interfaces.NewMockResourceService(ctrl)
+	service := &resourceDataService{rs: rs}
+	previous := resourcelogic.GetAPIResourceService()
+	extension := mock_interfaces.NewMockAPIResourceService(ctrl)
+	resourcelogic.SetAPIResourceService(extension)
+	t.Cleanup(func() { resourcelogic.SetAPIResourceService(previous) })
+	resource := &interfaces.Resource{
+		ID: "api", CatalogID: "catalog", Category: interfaces.ResourceCategoryAPI,
+		APIEffectType: interfaces.APIEffectRead, Enabled: true, Status: interfaces.ResourceStatusActive,
+		SchemaDefinition: []*interfaces.Property{{Name: "id"}},
+		APIDefinition: &interfaces.APIDefinition{PagingRule: &interfaces.APIPagingRule{
+			Mode: "page", DefaultLimit: 2, MaxLimit: 2,
+		}},
+	}
+	ctx := context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: "caller"})
+	sort := []*interfaces.SortField{{Field: "id", Direction: interfaces.ASC_DIRECTION}}
+	params := &interfaces.ResourceDataQueryParams{
+		Paging:    interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, KeepAliveSec: 60},
+		NeedTotal: true, OutputFields: []string{"id"}, Sort: sort,
+	}
+	initial := &interfaces.ResourceDataQueryParams{
+		Paging:    interfaces.PagingRequest{Mode: interfaces.PagingModeSingle, Limit: 2},
+		NeedTotal: true, OutputFields: []string{"id"}, Sort: sort,
+	}
+	continuation := &interfaces.ResourceDataQueryParams{
+		Paging:       interfaces.PagingRequest{Mode: interfaces.PagingModeSingle, Offset: 2, Limit: 2},
+		OutputFields: []string{"id"}, Sort: sort,
+	}
+	gomock.InOrder(
+		rs.EXPECT().CheckResourcePermission(ctx, resource.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil),
+		extension.EXPECT().Query(gomock.Any(), resource, initial).
+			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 1}, {"id": 2}}, TotalCount: new(int64(3))}, nil),
+		rs.EXPECT().CheckResourcePermission(ctx, resource.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil),
+		extension.EXPECT().Query(gomock.Any(), resource, continuation).
+			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 3}}}, nil),
+	)
+	first, err := service.QueryWithPaging(ctx, resource, params)
+	require.NoError(t, err)
+	require.NotNil(t, first.Paging.NextCursor)
+	assert.False(t, first.IsSorted)
+	assert.Zero(t, params.Paging.Limit)
+	assert.Equal(t, interfaces.PagingModeCursor, params.Paging.Mode)
+
+	second, err := service.QueryWithPaging(ctx, resource, &interfaces.ResourceDataQueryParams{
+		Paging: interfaces.PagingRequest{Cursor: *first.Paging.NextCursor},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{"id": 3}}, second.Entries)
+	assert.Equal(t, new(int64(3)), second.TotalCount)
+	assert.False(t, second.IsSorted)
+	assert.Nil(t, second.Paging.NextCursor)
+}
+
+func TestResourceDataServiceQueryWithPagingSharedConcurrency(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		apiErr error
+	}{
+		{name: "successful API query"},
+		{name: "failed API query", apiErr: httperrors.NewHTTPError(context.Background(), http.StatusBadGateway, verrors.VegaBackend_Query_ExecuteFailed)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			catalogs := mock_interfaces.NewMockCatalogService(ctrl)
+			datasets := mock_interfaces.NewMockDatasetService(ctrl)
+			extension := mock_interfaces.NewMockAPIResourceService(ctrl)
+			previous := resourcelogic.GetAPIResourceService()
+			resourcelogic.SetAPIResourceService(extension)
+			t.Cleanup(func() { resourcelogic.SetAPIResourceService(previous) })
+
+			limiter := rate.NewConcurrencyLimiter(rate.ConcurrencyConfig{
+				Enabled: true,
+				Global:  rate.GlobalConcurrencyConfig{MaxConcurrentQueries: 1},
+			})
+			schema := []*interfaces.Property{{Name: "id", OriginalName: "id", Type: interfaces.DataType_Integer}}
+			api := &interfaces.Resource{ID: "api", CatalogID: "api-catalog", Category: interfaces.ResourceCategoryAPI, Enabled: true, SchemaDefinition: schema}
+			dataset := &interfaces.Resource{ID: "dataset", CatalogID: "dataset-catalog", Category: interfaces.ResourceCategoryDataset, Enabled: true, SchemaDefinition: schema}
+			resources := newQueryResourceServiceMock(ctrl, api.ID, 2)
+			resources.EXPECT().CheckResourcePermission(gomock.Any(), dataset.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil).Times(2)
+			service := &resourceDataService{
+				rs: resources, cs: catalogs, ds: datasets, lim: newResourceDataLocalIndexManagerMock(ctrl), cl: limiter,
+			}
+			ctx := interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"})
+			rows := []map[string]any{{"id": 1}}
+			catalogs.EXPECT().InternalGetByID(gomock.Any(), dataset.CatalogID, true).
+				Return(&interfaces.Catalog{Enabled: true, ConnectorCfg: interfaces.ConnectorConfig{"concurrent": int64(1)}}, nil).Times(2)
+
+			// 数据集占用额度时，API 调用必须在委托扩展前返回。
+			datasets.EXPECT().ListDocuments(gomock.Any(), dataset, gomock.Any()).DoAndReturn(
+				func(context.Context, *interfaces.Resource, *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+					page, err := service.QueryWithPaging(ctx, api, &interfaces.ResourceDataQueryParams{})
+					assert.Nil(t, page)
+					var failure *httperrors.HTTPError
+					require.ErrorAs(t, err, &failure)
+					assert.Equal(t, http.StatusTooManyRequests, failure.HTTPCode)
+					assert.Equal(t, verrors.VegaBackend_Query_ConcurrencyLimitExceeded, failure.ErrorCode)
+					return &interfaces.ResourceDataQueryResult{Entries: rows}, nil
+				},
+			)
+			page, err := service.QueryWithPaging(ctx, dataset, &interfaces.ResourceDataQueryParams{})
+			require.NoError(t, err)
+			assert.Equal(t, rows, page.Entries)
+
+			extension.EXPECT().Query(gomock.Any(), api, gomock.Any()).DoAndReturn(
+				func(context.Context, *interfaces.Resource, *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+					page, err := service.QueryWithPaging(ctx, dataset, &interfaces.ResourceDataQueryParams{})
+					assert.Nil(t, page)
+					var failure *httperrors.HTTPError
+					require.ErrorAs(t, err, &failure)
+					assert.Equal(t, http.StatusTooManyRequests, failure.HTTPCode)
+					assert.Equal(t, verrors.VegaBackend_Query_ConcurrencyLimitExceeded, failure.ErrorCode)
+					if tc.apiErr != nil {
+						return nil, tc.apiErr
+					}
+					return &interfaces.ResourceDataQueryResult{Entries: rows}, nil
+				},
+			)
+			page, err = service.QueryWithPaging(ctx, api, &interfaces.ResourceDataQueryParams{})
+			if tc.apiErr != nil {
+				require.ErrorIs(t, err, tc.apiErr)
+				assert.Nil(t, page)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, rows, page.Entries)
+			}
+			release, err := limiter.Acquire(rate.AcquireParams{})
+			require.NoError(t, err)
+			release()
+		})
+	}
+}
+
 func TestResourceDataServiceQueryWithPagingRejectsUnavailableTableMetadata(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	rs := mock_interfaces.NewMockResourceService(ctrl)
@@ -659,36 +959,242 @@ func TestResourceDataServiceQueryWithPagingRejectsUnavailableTableMetadata(t *te
 	}
 }
 
-func TestResourceDataServiceQueryWithPagingRequiresQueryDataPermission(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	rs := mock_interfaces.NewMockResourceService(ctrl)
-	rds := &resourceDataService{rs: rs}
-	denied := httperrors.NewHTTPError(context.Background(), http.StatusForbidden, httperrors.PublicError_Forbidden)
-	rs.EXPECT().CheckResourcePermission(gomock.Any(), "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA).Return(denied)
+func TestResourceDataServiceQueryByID(t *testing.T) {
+	caller := interfaces.AccountInfo{ID: "caller", Type: interfaces.ACCESSOR_TYPE_USER}
+	proxy := interfaces.AccountInfo{ID: "app-proxy", Type: interfaces.ProxyAccountTypeApp}
+	ctx := context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, caller)
+	ctx = interfaces.WithProxyAccount(ctx, proxy)
+	const resourceID = "view-1"
 
-	_, err := rds.QueryWithPaging(context.Background(), &interfaces.Resource{ID: "resource-1"},
-		&interfaces.ResourceDataQueryParams{})
+	t.Run("checks permission once before loading metadata and querying", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		rs := mock_interfaces.NewMockResourceService(ctrl)
+		views := mock_interfaces.NewMockLogicalViewService(ctrl)
+		registerMockLogicalViewService(t, views)
+		service := &resourceDataService{rs: rs}
+		view := &interfaces.Resource{
+			ID: resourceID, Name: "example", Category: interfaces.ResourceCategoryLogicalView, Enabled: true,
+			Status: interfaces.ResourceStatusDeprecated, SchemaDefinition: []*interfaces.Property{{Name: "id"}},
+		}
+		params := &interfaces.ResourceDataQueryParams{}
+		gomock.InOrder(
+			rs.EXPECT().CheckResourcePermission(ctx, resourceID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil),
+			rs.EXPECT().InternalGetByID(ctx, nil, resourceID).Return(view, nil),
+			views.EXPECT().QueryWithPaging(gomock.Any(), view, params).
+				Return(&interfaces.ResourceDataQueryResult{
+					Entries: []map[string]any{{"id": "row-1"}}, Warnings: []string{"query warning"},
+				}, nil),
+		)
 
-	require.ErrorIs(t, err, denied)
+		result, category, err := service.QueryByID(ctx, resourceID, params)
+		require.NoError(t, err)
+		assert.Equal(t, interfaces.ResourceCategoryLogicalView, category)
+		assert.Equal(t, []map[string]any{{"id": "row-1"}}, result.Entries)
+		assert.Equal(t, []string{"resource view-1 (example) is deprecated", "query warning"}, result.Warnings)
+	})
+
+	for _, paging := range []interfaces.PagingRequest{
+		{Mode: interfaces.PagingModeSingle},
+		{Mode: interfaces.PagingModeCursor},
+		{Cursor: "next-page"},
+	} {
+		t.Run("retains one copy of an upstream deprecation warning/"+string(paging.Mode)+paging.Cursor, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rs := mock_interfaces.NewMockResourceService(ctrl)
+			views := mock_interfaces.NewMockLogicalViewService(ctrl)
+			registerMockLogicalViewService(t, views)
+			service := &resourceDataService{rs: rs}
+			view := &interfaces.Resource{
+				ID: resourceID, Name: "example", Category: interfaces.ResourceCategoryLogicalView, Enabled: true,
+				Status: interfaces.ResourceStatusDeprecated, SchemaDefinition: []*interfaces.Property{{Name: "id"}},
+			}
+			params := &interfaces.ResourceDataQueryParams{Paging: paging}
+			warnings := []string{"resource view-1 (example) is deprecated", "query warning"}
+			rs.EXPECT().CheckResourcePermission(ctx, resourceID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
+			rs.EXPECT().InternalGetByID(ctx, nil, resourceID).Return(view, nil)
+			views.EXPECT().QueryWithPaging(gomock.Any(), view, params).
+				Return(&interfaces.ResourceDataQueryResult{Warnings: warnings}, nil)
+
+			result, _, err := service.QueryByID(ctx, resourceID, params)
+			require.NoError(t, err)
+			assert.Equal(t, warnings, result.Warnings)
+		})
+	}
+
+	t.Run("stops before metadata and input validation when permission is denied", func(t *testing.T) {
+		rs := mock_interfaces.NewMockResourceService(gomock.NewController(t))
+		service := &resourceDataService{rs: rs}
+		denied := httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden)
+		rs.EXPECT().CheckResourcePermission(ctx, resourceID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(denied)
+
+		result, category, err := service.QueryByID(ctx, resourceID, &interfaces.ResourceDataQueryParams{
+			Paging: interfaces.PagingRequest{Offset: -1},
+		})
+		require.ErrorIs(t, err, denied)
+		assert.Nil(t, result)
+		assert.Empty(t, category)
+	})
 }
 
-func TestResourceDataServiceQueryWithPagingPreservesLogicalViewQuerySource(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	rs := mock_interfaces.NewMockResourceService(ctrl)
-	lvs := mock_interfaces.NewMockLogicalViewService(ctrl)
-	registerMockLogicalViewService(t, lvs)
-	rds := &resourceDataService{rs: rs}
-	view := &interfaces.Resource{ID: "view-1", Category: interfaces.ResourceCategoryLogicalView,
-		Enabled: true, SchemaDefinition: []*interfaces.Property{{Name: "name"}}}
-	params := &interfaces.ResourceDataQueryParams{}
-	rs.EXPECT().CheckResourcePermission(gomock.Any(), view.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
-	lvs.EXPECT().QueryWithPaging(gomock.Any(), view, params).Return(&interfaces.ResourceDataQueryResult{
-		Entries: []map[string]any{{"name": "alice"}}, QuerySource: interfaces.ResourceQuerySourceLocalIndex,
-	}, nil)
+func TestResourceDataServiceQueryWithPagingRequiresQueryDataPermission(t *testing.T) {
+	caller := interfaces.AccountInfo{ID: "caller", Type: interfaces.ACCESSOR_TYPE_USER}
+	for _, account := range []interfaces.AccountInfo{
+		caller,
+		{ID: "app-proxy", Type: interfaces.ProxyAccountTypeApp},
+		{ID: "user-proxy", Type: interfaces.ACCESSOR_TYPE_USER},
+	} {
+		t.Run(account.ID, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, caller)
+			if account != caller {
+				ctx = interfaces.WithProxyAccount(ctx, account)
+			}
+			rs := mock_interfaces.NewMockResourceService(gomock.NewController(t))
+			rds := &resourceDataService{rs: rs}
+			denied := httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden)
+			rs.EXPECT().CheckResourcePermission(ctx, "resource-1", interfaces.OPERATION_TYPE_QUERY_DATA).Return(denied)
 
-	result, err := rds.QueryWithPaging(context.Background(), view, params)
-	require.NoError(t, err)
-	assert.Equal(t, interfaces.ResourceQuerySourceLocalIndex, result.QuerySource)
+			result, err := rds.QueryWithPaging(ctx, &interfaces.Resource{ID: "resource-1"}, &interfaces.ResourceDataQueryParams{})
+			require.ErrorIs(t, err, denied)
+			assert.Nil(t, result)
+		})
+	}
+}
+
+func TestResourceDataServiceQueryWithPagingLogicalViewMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sort []*interfaces.SortField
+	}{
+		{name: "omitted sort"},
+		{name: "empty sort", sort: []*interfaces.SortField{}},
+		{name: "configured sort", sort: []*interfaces.SortField{{Field: "name", Direction: interfaces.ASC_DIRECTION}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rs := mock_interfaces.NewMockResourceService(ctrl)
+			lvs := mock_interfaces.NewMockLogicalViewService(ctrl)
+			registerMockLogicalViewService(t, lvs)
+			rds := &resourceDataService{rs: rs}
+			view := &interfaces.Resource{ID: "view-1", Category: interfaces.ResourceCategoryLogicalView,
+				Enabled: true, SchemaDefinition: []*interfaces.Property{{Name: "name"}}}
+			params := &interfaces.ResourceDataQueryParams{Sort: tc.sort}
+			rs.EXPECT().CheckResourcePermission(gomock.Any(), view.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
+			lvs.EXPECT().QueryWithPaging(gomock.Any(), view, params).Return(&interfaces.ResourceDataQueryResult{
+				Entries: []map[string]any{{"name": "alice"}}, QuerySource: interfaces.ResourceQuerySourceLocalIndex,
+			}, nil)
+
+			result, err := rds.QueryWithPaging(t.Context(), view, params)
+			require.NoError(t, err)
+			assert.Equal(t, interfaces.ResourceQuerySourceLocalIndex, result.QuerySource)
+			assert.Equal(t, len(tc.sort) > 0, result.IsSorted)
+		})
+	}
+}
+
+func TestResourceDataServiceQueryWithPagingNormalizesSQLJSONNull(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		params interfaces.ResourceDataQueryParams
+		source string
+	}{
+		{name: "detail", source: interfaces.ResourceQuerySourceSource},
+		{name: "grouped", params: interfaces.ResourceDataQueryParams{
+			GroupBy:     []*interfaces.GroupByItem{{Property: "doc"}},
+			Aggregation: &interfaces.Aggregation{Property: "label", Aggr: "count", Alias: "total"},
+			NeedTotal:   true,
+		}, source: interfaces.ResourceQuerySourceSource},
+		{name: "continuation", params: interfaces.ResourceDataQueryParams{
+			Paging: interfaces.PagingRequest{Cursor: "view-cursor"},
+		}, source: interfaces.ResourceQuerySourceSource},
+		{name: "local index text", source: interfaces.ResourceQuerySourceLocalIndex},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rs := mock_interfaces.NewMockResourceService(ctrl)
+			views := mock_interfaces.NewMockLogicalViewService(ctrl)
+			registerMockLogicalViewService(t, views)
+			view := &interfaces.Resource{
+				ID: "json-view", Category: interfaces.ResourceCategoryLogicalView, Enabled: true,
+				LogicalType: interfaces.LogicalType_Query,
+				SchemaDefinition: []*interfaces.Property{
+					{Name: "doc", Type: interfaces.DataType_Json},
+					{Name: "label", Type: interfaces.DataType_String},
+				},
+			}
+			columns := []interfaces.ColumnInfo{
+				{Name: "doc", Type: interfaces.DataType_Json},
+				{Name: "label", Type: interfaces.DataType_String},
+				{Name: "total", Type: interfaces.DataType_Integer},
+			}
+			rs.EXPECT().CheckResourcePermission(gomock.Any(), view.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
+			views.EXPECT().QueryWithPaging(gomock.Any(), view, &scenario.params).Return(&interfaces.ResourceDataQueryResult{
+				QuerySource: scenario.source, Columns: columns,
+				Entries: []map[string]any{
+					{"doc": "null", "label": "null", "total": int64(2)},
+					{"doc": nil, "total": int64(3)},
+					{"doc": `"null"`},
+					{"doc": `{"nested":null}`},
+					{},
+				},
+				TotalCount: new(int64(5)),
+			}, nil)
+			result, err := (&resourceDataService{rs: rs}).QueryWithPaging(t.Context(), view, &scenario.params)
+			require.NoError(t, err)
+			var jsonNull any
+			if scenario.source == interfaces.ResourceQuerySourceLocalIndex {
+				jsonNull = "null"
+			}
+			assert.Equal(t, []map[string]any{
+				{"doc": jsonNull, "label": "null", "total": int64(2)},
+				{"doc": nil, "total": int64(3)},
+				{"doc": `"null"`},
+				{"doc": `{"nested":null}`},
+				{},
+			}, result.Entries)
+			if scenario.params.NeedTotal {
+				assert.Equal(t, new(int64(5)), result.TotalCount)
+			}
+		})
+	}
+}
+
+func TestResourceDataServicePreservesRenamedDerivedTextNull(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		paging interfaces.PagingRequest
+	}{
+		{name: "first page"},
+		{name: "continuation", paging: interfaces.PagingRequest{Cursor: "derived-cursor"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			view := &interfaces.Resource{
+				ID: "derived-view", Category: interfaces.ResourceCategoryLogicalView, LogicalType: interfaces.LogicalType_Derived,
+				Enabled: true, Status: interfaces.ResourceStatusActive,
+				SchemaDefinition: []*interfaces.Property{
+					{Name: "published_doc", OriginalName: "doc", Type: interfaces.DataType_Json},
+					{Name: "doc", OriginalName: "message", Type: interfaces.DataType_String},
+				},
+			}
+			resources := newQueryResourceServiceMock(ctrl, view.ID, 1)
+			resources.EXPECT().InternalGetByID(gomock.Any(), nil, view.ID).Return(view, nil)
+			views := mock_interfaces.NewMockLogicalViewService(ctrl)
+			registerMockLogicalViewService(t, views)
+			// The derived result has already normalized source JSON and renamed the row keys.
+			views.EXPECT().QueryWithPaging(gomock.Any(), view, gomock.Any()).Return(&interfaces.ResourceDataQueryResult{
+				QuerySource: interfaces.ResourceQuerySourceSource,
+				Columns: []interfaces.ColumnInfo{
+					{Name: "doc", Type: interfaces.DataType_Json},
+					{Name: "message", Type: interfaces.DataType_String},
+				},
+				Entries: []map[string]any{{"published_doc": nil, "doc": "null"}},
+			}, nil)
+
+			result, _, err := (&resourceDataService{rs: resources}).QueryByID(t.Context(), view.ID, &interfaces.ResourceDataQueryParams{Paging: tc.paging})
+			require.NoError(t, err)
+			require.Equal(t, []map[string]any{{"published_doc": nil, "doc": "null"}}, result.Entries)
+		})
+	}
 }
 
 func TestResourceDataServiceQueryWithPagingProjectsAggregateOutput(t *testing.T) {
@@ -698,22 +1204,70 @@ func TestResourceDataServiceQueryWithPagingProjectsAggregateOutput(t *testing.T)
 	registerMockLogicalViewService(t, views)
 	rds := &resourceDataService{rs: resources}
 	view := &interfaces.Resource{ID: "view", Category: interfaces.ResourceCategoryLogicalView, Enabled: true, SchemaDefinition: []*interfaces.Property{{Name: "id"}, {Name: "region"}}}
-	params := &interfaces.ResourceDataQueryParams{GroupBy: []*interfaces.GroupByItem{{Property: "region"}}, Aggregation: &interfaces.Aggregation{Property: "id", Aggr: "count", Alias: "total"}, OutputFields: []string{"total"}}
+	params := &interfaces.ResourceDataQueryParams{NeedTotal: true, GroupBy: []*interfaces.GroupByItem{{Property: "region"}}, Aggregation: &interfaces.Aggregation{Property: "id", Aggr: "count", Alias: "total"}, OutputFields: []string{"total"}}
 	rows := []map[string]any{{"region": "east", "total": int64(2)}}
 	next := "cursor"
 	paging := &interfaces.PagingResponse{NextCursor: &next}
 	resources.EXPECT().CheckResourcePermission(gomock.Any(), view.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
-	views.EXPECT().QueryWithPaging(gomock.Any(), view, params).Return(&interfaces.ResourceDataQueryResult{Entries: rows, TotalCount: 42, QuerySource: interfaces.ResourceQuerySourceLocalIndex, Paging: paging}, nil)
+	views.EXPECT().QueryWithPaging(gomock.Any(), view, params).Return(&interfaces.ResourceDataQueryResult{Entries: rows, TotalCount: new(int64(42)), QuerySource: interfaces.ResourceQuerySourceLocalIndex, Paging: paging}, nil)
 	result, err := rds.QueryWithPaging(context.Background(), view, params)
 	require.NoError(t, err)
 	assert.Equal(t, []map[string]any{{"total": int64(2)}}, result.Entries)
-	assert.Equal(t, int64(42), result.TotalCount)
+	assert.Equal(t, new(int64(42)), result.TotalCount)
 	assert.Same(t, paging, result.Paging)
 	assert.Equal(t, interfaces.ResourceQuerySourceLocalIndex, result.QuerySource)
 	assert.Equal(t, []map[string]any{{"region": "east", "total": int64(2)}}, rows)
 }
 
 func TestResourceDataServiceQuery(t *testing.T) {
+	t.Run("空检索值在所有查询通道调用下游前返回参数错误", func(t *testing.T) {
+		for _, route := range []struct {
+			name     string
+			category string
+			indexed  bool
+		}{
+			{"dataset", interfaces.ResourceCategoryDataset, true},
+			{"managed_table", interfaces.ResourceCategoryTable, true},
+			{"source_table", interfaces.ResourceCategoryTable, false},
+			{"native_index", interfaces.ResourceCategoryIndex, false},
+		} {
+			for _, operation := range []string{"like", "not_like", "regex", "prefix", "not_prefix", "match", "match_phrase", "multi_match"} {
+				// 源表无全文查询通道，仍由既有能力校验拒绝，不属于本次空串校验。
+				if route.name == "source_table" && filter_condition.IsFulltextOperation(operation) {
+					continue
+				}
+				t.Run(route.name+"/"+operation, func(t *testing.T) {
+					ctrl := gomock.NewController(t)
+					catalogs := mock_interfaces.NewMockCatalogService(ctrl)
+					resources := mock_interfaces.NewMockResourceService(ctrl)
+					connectors := mock_interfaces.NewMockConnectorFactory(ctrl)
+					indexes := mock_interfaces.NewMockLocalIndexManager(ctrl)
+					datasets := mock_interfaces.NewMockDatasetService(ctrl)
+					resource := &interfaces.Resource{ID: "resource", CatalogID: "catalog", Category: route.category,
+						Enabled: true, Status: interfaces.ResourceStatusActive,
+						SchemaDefinition: []*interfaces.Property{{Name: "title", Type: interfaces.DataType_String, Filterable: new(true)}}}
+					if route.indexed {
+						resource.LocalIndexName = "index"
+						resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
+						indexes.EXPECT().SchemaForQuery(resource.SchemaDefinition).Return(resource.SchemaDefinition, nil)
+					}
+					cfg := &interfaces.FilterCondCfg{Field: "title", Operation: operation, Value: "",
+						RemainCfg: map[string]any{"fields": []any{"title"}}}
+					params := &interfaces.ResourceDataQueryParams{FilterCondCfg: cfg}
+					resources.EXPECT().CheckResourcePermission(gomock.Any(), resource.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
+					catalogs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(&interfaces.Catalog{Enabled: true}, nil)
+					result, err := (&resourceDataService{rs: resources, cs: catalogs, cf: connectors, lim: indexes, ds: datasets}).QueryWithPaging(t.Context(), resource, params)
+					var httpErr *httperrors.HTTPError
+					require.ErrorAs(t, err, &httpErr)
+					assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
+					assert.Contains(t, httpErr.ErrorDetails, "non-empty")
+					assert.Nil(t, result)
+					assert.Nil(t, params.ActualFilterCond)
+					assert.Equal(t, "", cfg.Value)
+				})
+			}
+		}
+	})
 	t.Run("非法逻辑字段向量在模型和索引调用前拒绝", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
@@ -745,7 +1299,9 @@ func TestResourceDataServiceQuery(t *testing.T) {
 						called = true
 						return nil, errors.New("invalid backend vector payload")
 					}).AnyTimes()
-					result, err := (&resourceDataService{cs: catalogs, lim: indexes, mfs: models}).QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, params)
+					resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+					service := &resourceDataService{rs: resources, cs: catalogs, lim: indexes, mfs: models}
+					result, err := service.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, params)
 					var httpErr *httperrors.HTTPError
 					require.ErrorAs(t, err, &httpErr)
 					assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
@@ -776,7 +1332,9 @@ func TestResourceDataServiceQuery(t *testing.T) {
 					called = true
 					return nil, errors.New("invalid backend vector payload")
 				}).AnyTimes()
-				result, err := (&resourceDataService{cs: catalogs, lim: indexes, mfs: models}).QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{FilterCondCfg: cfg})
+				resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+				service := &resourceDataService{rs: resources, cs: catalogs, lim: indexes, mfs: models}
+				result, err := service.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{FilterCondCfg: cfg})
 				var httpErr *httperrors.HTTPError
 				require.ErrorAs(t, err, &httpErr)
 				assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
@@ -1419,7 +1977,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 			} else {
 				indexes.EXPECT().ListDocuments(gomock.Any(), resource.LocalIndexName, resource, gomock.Any()).DoAndReturn(
 					func(_ context.Context, _ string, _ *interfaces.Resource, actual *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-						return &interfaces.ResourceDataQueryResult{Entries: rows, TotalCount: 0, IsApproximate: true}, nil
+						return &interfaces.ResourceDataQueryResult{Entries: rows, TotalCount: new(int64(0)), IsApproximate: true}, nil
 					})
 			}
 			got, err := (&resourceDataService{rs: resources, cs: catalogs, lim: indexes, cf: connectors}).QueryWithPaging(context.Background(), resource, params)
@@ -1465,13 +2023,13 @@ func TestResourceDataServiceQuery(t *testing.T) {
 				assert.Equal(t, []string{"id", "_score"}, actual.OutputFields)
 				assert.Equal(t, []any{0.875, 1}, actual.SearchAfter)
 				resultSearchAfter = []any{0.875, 2}
-				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 2, "_score": 0.875}}, TotalCount: 3, SearchAfter: resultSearchAfter}, nil
+				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 2, "_score": 0.875}}, TotalCount: new(int64(3)), SearchAfter: resultSearchAfter}, nil
 			})
 		result, err := (&resourceDataService{rs: resources, cs: catalogs, lim: index}).QueryWithPaging(context.Background(), resource, params)
 		require.NoError(t, err)
 		assert.Equal(t, interfaces.ResourceQuerySourceLocalIndex, result.QuerySource)
 		assert.Equal(t, []map[string]any{{"id": 2, "_score": 0.875}}, result.Entries)
-		assert.Equal(t, int64(3), result.TotalCount)
+		assert.Equal(t, new(int64(3)), result.TotalCount)
 		assert.Equal(t, []any{0.875, 1}, params.SearchAfter)
 	})
 	t.Run("query rejects disabled catalog", func(t *testing.T) {
@@ -1487,11 +2045,11 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: false}, nil)
 
-		_, err := rds.query(context.Background(), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.queryWithCursor(context.Background(), resource, &interfaces.ResourceDataQueryParams{}, nil)
 		assertCatalogDisabledError(t, err)
 	})
 
-	t.Run("query table with local index uses local index manager", func(t *testing.T) {
+	t.Run("query table with a read-only local index uses local index manager", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockLIM := newResourceDataLocalIndexManagerMock(ctrl)
@@ -1501,7 +2059,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 			Enabled:          true,
 			CatalogID:        "catalog-1",
 			Category:         interfaces.ResourceCategoryTable,
-			LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable,
+			LocalIndexStatus: interfaces.ResourceLocalIndexStatusReadOnly,
 			LocalIndexName:   "vega-build-resource-1-task-1",
 			SchemaDefinition: []*interfaces.Property{
 				{Name: "name"},
@@ -1515,17 +2073,17 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
 		mockLIM.EXPECT().ListDocuments(gomock.Any(), resource.LocalIndexName, resource, params).
-			Return(&interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: int64(1)}, nil)
+			Return(&interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: new(int64(1))}, nil)
 
 		rowsResult, err := rds.QuerySourcePage(context.Background(), resource, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult != nil {
 			rows = rowsResult.Entries
 			total = rowsResult.TotalCount
 		}
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), total)
+		assert.Equal(t, new(int64(1)), total)
 		assert.Equal(t, "openbkn", rows[0]["name"])
 		assert.Equal(t, interfaces.ResourceValue{Mode: interfaces.ResourceValueModeUnavailable}, rows[0]["blob"])
 		assert.Equal(t, interfaces.ResourceValue{Mode: interfaces.ResourceValueModeUnavailable}, rows[0]["native_value"])
@@ -1551,7 +2109,8 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockLIM.EXPECT().ListDocuments(gomock.Any(), resource.LocalIndexName, resource, params).
 			Return(nil, cause)
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, params)
+		rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, params)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
@@ -1575,7 +2134,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockLIM.EXPECT().ListDocuments(gomock.Any(), resource.LocalIndexName, resource, params).Return(nil, interfaces.NewStoredConditionBuildError(interfaces.NewConditionBuildError("text field has no keyword feature")))
 		rowsResult9, err := rds.QuerySourcePage(context.Background(), resource, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult9 != nil {
 			rows = rowsResult9.Entries
 			total = rowsResult9.TotalCount
@@ -1614,17 +2173,17 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, params).
-			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"blob": int64(12)}}, TotalCount: 1}, nil)
+			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"blob": int64(12)}}, TotalCount: new(int64(1))}, nil)
 
 		rowsResult10, err := rds.QuerySourcePage(context.Background(), resource, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult10 != nil {
 			rows = rowsResult10.Entries
 			total = rowsResult10.TotalCount
 		}
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), total)
+		assert.Equal(t, new(int64(1)), total)
 		length := int64(12)
 		assert.Equal(t, interfaces.ResourceValue{Mode: interfaces.ResourceValueModeMetadata, ByteLength: &length}, rows[0]["blob"])
 	})
@@ -1646,17 +2205,17 @@ func TestResourceDataServiceQuery(t *testing.T) {
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, params).
-			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"blob": []byte{1, 2, 3}}}, TotalCount: 1}, nil)
+			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"blob": []byte{1, 2, 3}}}, TotalCount: new(int64(1))}, nil)
 
 		rowsResult11, err := rds.QuerySourcePage(context.Background(), resource, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult11 != nil {
 			rows = rowsResult11.Entries
 			total = rowsResult11.TotalCount
 		}
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), total)
+		assert.Equal(t, new(int64(1)), total)
 		length := int64(3)
 		data := "AQID"
 		assert.Equal(t, interfaces.ResourceValue{Mode: interfaces.ResourceValueModeContent,
@@ -1681,7 +2240,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
 		mockDS.EXPECT().ListDocuments(gomock.Any(), resource, gomock.Any()).Return(nil, downstream)
 
-		_, err := rds.query(context.Background(), resource, params)
+		_, err := rds.queryWithCursor(context.Background(), resource, params, nil)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
@@ -1725,12 +2284,12 @@ func TestResourceDataServiceQuery(t *testing.T) {
 				equal, ok := gotParams.ActualFilterCond.(*filter_condition.EqualCond)
 				require.True(t, ok)
 				assert.Equal(t, "name", equal.Lfield.OriginalName)
-				return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: int64(1)}, nil
+				return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: new(int64(1))}, nil
 			})
 
-		rowsResult12, err := rds.query(context.Background(), resource, params)
+		rowsResult12, err := rds.queryWithCursor(context.Background(), resource, params, nil)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult12 != nil {
 			rows = rowsResult12.Entries
 			total = rowsResult12.TotalCount
@@ -1738,7 +2297,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, wantRows, rows)
-		assert.Equal(t, int64(1), total)
+		assert.Equal(t, new(int64(1)), total)
 	})
 
 	t.Run("query logical view filters sort and preserves valid output fields before delegating", func(t *testing.T) {
@@ -1772,12 +2331,12 @@ func TestResourceDataServiceQuery(t *testing.T) {
 				gotParams *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 				assert.Equal(t, []*interfaces.SortField{{Field: "name", Direction: "asc"}}, gotParams.Sort)
 				assert.Equal(t, []string{"name"}, gotParams.OutputFields)
-				return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: 1, Paging: &interfaces.PagingResponse{}}, nil
+				return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: new(int64(1)), Paging: &interfaces.PagingResponse{}}, nil
 			})
 
-		rowsResult13, err := rds.query(context.Background(), resource, params)
+		rowsResult13, err := rds.queryWithCursor(context.Background(), resource, params, nil)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult13 != nil {
 			rows = rowsResult13.Entries
 			total = rowsResult13.TotalCount
@@ -1785,7 +2344,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, wantRows, rows)
-		assert.Equal(t, int64(1), total)
+		assert.Equal(t, new(int64(1)), total)
 	})
 
 	t.Run("query logical view passes the logical view service HTTP error through", func(t *testing.T) {
@@ -1807,7 +2366,7 @@ func TestResourceDataServiceQuery(t *testing.T) {
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
 		mockLVS.EXPECT().QueryWithPaging(gomock.Any(), resource, gomock.Any()).Return(nil, downstream)
 
-		_, err := rds.query(context.Background(), resource, params)
+		_, err := rds.queryWithCursor(context.Background(), resource, params, nil)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
@@ -1852,8 +2411,10 @@ func TestNormalizeResourceValuesDoesNotAddFieldsToAggregateResults(t *testing.T)
 }
 
 func TestResourceDataServiceRejectsIndexAggregationCursor(t *testing.T) {
+	ctrl := gomock.NewController(t)
 	rds := &resourceDataService{}
-	_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(context.Background()), &interfaces.Resource{
+	rds.rs = newQueryResourceServiceMock(ctrl, "index-1", 1)
+	_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(context.Background(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), &interfaces.Resource{
 		ID:               "index-1",
 		Enabled:          true,
 		Category:         interfaces.ResourceCategoryIndex,
@@ -1908,7 +2469,8 @@ func TestResourceDataServiceRejectsOpenSearchCursorWithoutSort(t *testing.T) {
 	mockDS.EXPECT().ListDocuments(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
 		Return(&interfaces.ResourceDataQueryResult{}, nil)
 
-	_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(context.Background()), resource, &interfaces.ResourceDataQueryParams{
+	rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 1)
+	_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(context.Background(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{
 		Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1},
 	})
 	require.Error(t, err)
@@ -1934,7 +2496,8 @@ func TestResourceDataServiceRejectsOpenSearchFirstPageWindowOverflow(t *testing.
 	mockDS.EXPECT().ListDocuments(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().
 		Return(&interfaces.ResourceDataQueryResult{}, nil)
 
-	_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(context.Background()), resource, &interfaces.ResourceDataQueryParams{
+	rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 1)
+	_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(context.Background(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{
 		Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Offset: interfaces.MaxPageLimit, Limit: 1},
 		Sort:   []*interfaces.SortField{{Field: "id", Direction: "asc"}},
 	})
@@ -1944,11 +2507,231 @@ func TestResourceDataServiceRejectsOpenSearchFirstPageWindowOverflow(t *testing.
 	assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
 }
 
-func TestDatasetCursorUsesSearchAfterPagination(t *testing.T) {
+type streamTableConnector struct {
+	*mock_interfaces.MockTableConnector
+	*mock_interfaces.MockTableReadSessionConnector
+}
+
+func resourceDataCursorTestContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: "cursor-user", Type: "user"})
+}
+
+func TestTableSourceCursorRetainsReadSession(t *testing.T) {
+	for _, scenario := range []string{"normal", "catalog changed", "rate limited", "catalog temporarily unavailable", "invalid data after reading"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mock_interfaces.NewMockCatalogService(ctrl)
+			cf := mock_interfaces.NewMockConnectorFactory(ctrl)
+			rds := &resourceDataService{cs: cs, cf: cf}
+			if scenario == "rate limited" {
+				rds.cl = rate.NewConcurrencyLimiter(rate.ConcurrencyConfig{
+					Enabled: true,
+					Global:  rate.GlobalConcurrencyConfig{MaxConcurrentQueries: 1},
+				})
+			}
+			resource := &interfaces.Resource{
+				ID: "table-1", CatalogID: "catalog-1", Enabled: true, Category: interfaces.ResourceCategoryTable,
+				SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}},
+			}
+			if scenario == "invalid data after reading" {
+				resource.SchemaDefinition = append(resource.SchemaDefinition, &interfaces.Property{Name: "payload", Type: interfaces.DataType_Binary})
+			}
+			catalog := &interfaces.Catalog{ID: resource.CatalogID, Enabled: true, ConnectorType: "mysql", UpdateTime: 1}
+			nextCatalog := *catalog
+			if scenario == "catalog changed" {
+				nextCatalog.UpdateTime++
+			}
+			base := mock_interfaces.NewMockTableConnector(ctrl)
+			opener := mock_interfaces.NewMockTableReadSessionConnector(ctrl)
+			connector := &streamTableConnector{base, opener}
+			stream := mock_interfaces.NewMockQueryPageSession(ctrl)
+			proxy := interfaces.AccountInfo{ID: "proxy", Type: interfaces.ProxyAccountTypeApp}
+			readCtx := gomock.Cond(func(ctx context.Context) bool {
+				account, ok := interfaces.ProxyAccountFromContext(ctx)
+				return ctx.Done() == nil && ok && account == proxy
+			})
+			total := int64(9)
+			columns := []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer}}
+			cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
+			gomock.InOrder(
+				cs.EXPECT().InternalGetByID(gomock.Any(), catalog.ID, true).Return(catalog, nil),
+				base.EXPECT().Connect(gomock.Any()).Return(nil),
+				opener.EXPECT().OpenTableRead(readCtx, resource, gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (interfaces.QueryPageSession, error) {
+						assert.Equal(t, 7, params.Paging.Offset)
+						assert.True(t, params.NeedTotal)
+						return stream, nil
+					}),
+				stream.EXPECT().ReadTotal(readCtx).Return(&total, nil),
+				stream.EXPECT().ReadPage(readCtx, 1).Return(&interfaces.QueryPage{
+					Entries: []map[string]any{{"id": int64(8)}}, Columns: columns, TotalCount: &total, HasMore: true,
+				}, nil),
+			)
+			if scenario == "catalog temporarily unavailable" {
+				cs.EXPECT().InternalGetByID(gomock.Any(), catalog.ID, true).Return(nil, errors.New("catalog unavailable"))
+			}
+			reload := cs.EXPECT().InternalGetByID(gomock.Any(), catalog.ID, true).Return(&nextCatalog, nil)
+			if scenario == "rate limited" {
+				reload.Times(2)
+			}
+			if scenario != "catalog changed" {
+				lastRow := map[string]any{"id": int64(9)}
+				if scenario == "invalid data after reading" {
+					lastRow["payload"] = "not a byte length"
+				}
+				gomock.InOrder(
+					stream.EXPECT().ReadPage(readCtx, 1).Return(&interfaces.QueryPage{
+						Entries: []map[string]any{lastRow}, Columns: columns, TotalCount: &total,
+					}, nil),
+					stream.EXPECT().Close().Return(nil),
+					base.EXPECT().Close(gomock.Any()).Return(nil),
+				)
+			} else {
+				gomock.InOrder(stream.EXPECT().Close().Return(nil), base.EXPECT().Close(gomock.Any()).Return(nil))
+			}
+			queries := 2
+			if scenario != "normal" && scenario != "catalog changed" {
+				queries = 3
+			}
+			rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, queries)
+			ctx := interfaces.WithProxyAccount(resourceDataCursorTestContext(t.Context()), proxy)
+			firstCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			first, err := rds.QueryWithPaging(firstCtx, resource, &interfaces.ResourceDataQueryParams{
+				Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1, Offset: 7}, NeedTotal: true,
+				Sort: []*interfaces.SortField{{Field: "id", Direction: interfaces.ASC_DIRECTION}},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []map[string]any{{"id": int64(8)}}, first.Entries)
+			require.NotNil(t, first.Paging.NextCursor)
+			assert.Equal(t, new(int64(9)), first.TotalCount)
+			assert.Equal(t, columns, first.Columns)
+			assert.True(t, first.IsSorted)
+			cancel()
+			next := &interfaces.ResourceDataQueryParams{
+				Paging: interfaces.PagingRequest{Cursor: *first.Paging.NextCursor},
+			}
+			if scenario == "rate limited" {
+				release, err := rds.cl.Acquire(rate.AcquireParams{CatalogID: catalog.ID})
+				require.NoError(t, err)
+				_, limited := rds.QueryWithPaging(ctx, resource, next)
+				release()
+				var httpErr *httperrors.HTTPError
+				require.ErrorAs(t, limited, &httpErr)
+				assert.Equal(t, http.StatusTooManyRequests, httpErr.HTTPCode)
+			}
+			if scenario == "catalog temporarily unavailable" {
+				_, unavailable := rds.QueryWithPaging(ctx, resource, next)
+				var httpErr *httperrors.HTTPError
+				require.ErrorAs(t, unavailable, &httpErr)
+				assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
+			}
+			second, err := rds.QueryWithPaging(ctx, resource, next)
+			if scenario == "catalog changed" {
+				var httpErr *httperrors.HTTPError
+				require.ErrorAs(t, err, &httpErr)
+				assert.Equal(t, verrors.VegaBackend_Query_CursorResourceChanged, httpErr.ErrorCode)
+				return
+			}
+			if scenario == "invalid data after reading" {
+				var httpErr *httperrors.HTTPError
+				require.ErrorAs(t, err, &httpErr)
+				assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
+				_, expired := rds.QueryWithPaging(ctx, resource, next)
+				require.ErrorAs(t, expired, &httpErr)
+				assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []map[string]any{{"id": int64(9)}}, second.Entries)
+			assert.Equal(t, new(int64(9)), second.TotalCount)
+			assert.Equal(t, columns, second.Columns)
+			assert.True(t, second.IsSorted)
+			assert.Nil(t, second.Paging.NextCursor)
+		})
+	}
+}
+
+type cursorIndexConnector struct {
+	*mock_interfaces.MockIndexConnector
+	*mock_interfaces.MockIndexReadSessionConnector
+}
+
+func TestIndexCursorRetainsReadSession(t *testing.T) {
+	for _, target := range []string{"source index", "table index", "dataset index"} {
+		t.Run(target, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			cs := mock_interfaces.NewMockCatalogService(ctrl)
+			cf := mock_interfaces.NewMockConnectorFactory(ctrl)
+			manager := newResourceDataLocalIndexManagerMock(ctrl)
+			stream := mock_interfaces.NewMockQueryPageSession(ctrl)
+			rds := &resourceDataService{cs: cs, cf: cf, lim: manager}
+			resource := &interfaces.Resource{
+				ID: "resource", CatalogID: "catalog", Enabled: true,
+				SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}},
+			}
+			catalog := &interfaces.Catalog{ID: resource.CatalogID, Enabled: true, ConnectorType: "opensearch"}
+			cs.EXPECT().InternalGetByID(gomock.Any(), catalog.ID, true).Return(catalog, nil).Times(2)
+			var open *gomock.Call
+			switch target {
+			case "source index":
+				resource.Category = interfaces.ResourceCategoryIndex
+				resource.SourceIdentifier = "events"
+				base := mock_interfaces.NewMockIndexConnector(ctrl)
+				reader := mock_interfaces.NewMockIndexReadSessionConnector(ctrl)
+				cf.EXPECT().CreateConnectorInstance(gomock.Any(), "opensearch", gomock.Any()).
+					Return(&cursorIndexConnector{base, reader}, nil)
+				base.EXPECT().Connect(gomock.Any()).Return(nil)
+				base.EXPECT().Close(gomock.Any()).Return(nil)
+				open = reader.EXPECT().OpenIndexRead(gomock.Any(), "events", resource, gomock.Any(), 60*time.Second).Return(stream, nil)
+			case "table index":
+				resource.Category = interfaces.ResourceCategoryTable
+				resource.LocalIndexName = "events"
+				resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
+			case "dataset index":
+				resource.Category = interfaces.ResourceCategoryDataset
+				resource.LocalIndexName = "events"
+				resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
+			}
+			if open == nil {
+				open = manager.EXPECT().OpenDocumentRead(gomock.Any(), "events", resource, gomock.Any(), 60*time.Second).Return(stream, nil)
+			}
+			total := int64(2)
+			gomock.InOrder(
+				open,
+				stream.EXPECT().ReadPage(gomock.Any(), 1).Return(&interfaces.QueryPage{
+					Entries: []map[string]any{{"id": int64(1)}}, TotalCount: &total, HasMore: true,
+				}, nil),
+				stream.EXPECT().ReadPage(gomock.Any(), 1).Return(nil, interfaces.ErrQueryPageSessionExpired),
+				stream.EXPECT().Close().Return(nil),
+			)
+			rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 3)
+			ctx := interfaces.WithProxyAccount(resourceDataCursorTestContext(t.Context()), interfaces.AccountInfo{ID: "proxy", Type: "app"})
+			first, err := rds.QueryWithPaging(ctx, resource, &interfaces.ResourceDataQueryParams{
+				Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1, KeepAliveSec: 60}, NeedTotal: true,
+				Sort: []*interfaces.SortField{{Field: "id", Direction: interfaces.ASC_DIRECTION}},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, first.Paging.NextCursor)
+			assert.Equal(t, new(int64(2)), first.TotalCount)
+			next := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Cursor: *first.Paging.NextCursor}}
+			_, err = rds.QueryWithPaging(ctx, resource, next)
+			var httpErr *httperrors.HTTPError
+			require.ErrorAs(t, err, &httpErr)
+			assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+			_, err = rds.QueryWithPaging(ctx, resource, next)
+			require.ErrorAs(t, err, &httpErr)
+			assert.Equal(t, http.StatusNotFound, httpErr.HTTPCode)
+		})
+	}
+}
+
+func TestDatasetCursorUsesDocumentReadSession(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockCS := mock_interfaces.NewMockCatalogService(ctrl)
-	mockDS := mock_interfaces.NewMockDatasetService(ctrl)
-	rds := &resourceDataService{cs: mockCS, ds: mockDS, lim: newResourceDataLocalIndexManagerMock(ctrl)}
+	manager := newResourceDataLocalIndexManagerMock(ctrl)
+	stream := mock_interfaces.NewMockQueryPageSession(ctrl)
+	rds := &resourceDataService{cs: mockCS, lim: manager}
 	resource := &interfaces.Resource{
 		ID:               "dataset-1",
 		Enabled:          true,
@@ -1963,29 +2746,24 @@ func TestDatasetCursorUsesSearchAfterPagination(t *testing.T) {
 	}
 	mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).Times(2).
 		Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
-	firstPage := true
-	mockDS.EXPECT().ListDocuments(gomock.Any(), resource, gomock.Any()).Times(2).
-		DoAndReturn(func(_ context.Context, _ *interfaces.Resource, pageParams *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-			var resultSearchAfter2 []any
+	gomock.InOrder(
+		manager.EXPECT().OpenDocumentRead(gomock.Any(), resource.LocalIndexName, resource, gomock.Any(), gomock.Any()).Return(stream, nil),
+		stream.EXPECT().ReadPage(gomock.Any(), 1).Return(&interfaces.QueryPage{Entries: []map[string]any{{"id": 1}}, HasMore: true}, nil),
+		stream.EXPECT().ReadPage(gomock.Any(), 1).Return(&interfaces.QueryPage{Entries: []map[string]any{{"id": 2}}}, nil),
+		stream.EXPECT().Close().Return(nil),
+	)
 
-			assert.Equal(t, 1, pageParams.Paging.Limit)
-			if firstPage {
-				firstPage = false
-				assert.Empty(t, pageParams.SearchAfter)
-				resultSearchAfter2 = []any{"sort-1"}
-				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 1}}, TotalCount: 0, SearchAfter: resultSearchAfter2}, nil
-			}
-			assert.Equal(t, []any{"sort-1"}, pageParams.SearchAfter)
-			return &interfaces.ResourceDataQueryResult{Entries: nil, TotalCount: 0, SearchAfter: resultSearchAfter2}, nil
-		})
-
-	first, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(context.Background()), resource, params)
+	rds.rs = newQueryResourceServiceMock(ctrl, resource.ID, 2)
+	ctx := interfaces.WithProxyAccount(resourceDataCursorTestContext(t.Context()), interfaces.AccountInfo{ID: "proxy", Type: "app"})
+	first, err := rds.QueryWithPaging(ctx, resource, params)
 	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{"id": 1}}, first.Entries)
 	require.NotNil(t, first.Paging.NextCursor)
-	final, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(context.Background()), resource, &interfaces.ResourceDataQueryParams{
+	final, err := rds.QueryWithPaging(ctx, resource, &interfaces.ResourceDataQueryParams{
 		Paging: interfaces.PagingRequest{Cursor: *first.Paging.NextCursor},
 	})
 	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{"id": 2}}, final.Entries)
 	assert.Nil(t, final.Paging.NextCursor)
 }
 
@@ -2058,7 +2836,7 @@ func assertCatalogDisabledError(t *testing.T, err error) {
 
 // TestQueryClassifiesUnsupportedOperations 覆盖两个之前被抹平的分型点。
 //
-// 之前的形态是：QueryData 里判出的 400 被 query() 无条件重包成 500，而 fileset
+// 之前的形态是：executeSourceQuery 里判出的 400 被 query() 无条件重包成 500，而 fileset
 // 分支根本没做判断——两处加起来，anyshare / mariadb 那几个连接器返回
 // UnsupportedOperationError 的改动一点行为变化都没有，调用方拿到的仍是
 // 「数据资源内部错误」，ontology-query 继续判成依赖故障。
@@ -2098,7 +2876,11 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 							index := newResourceDataLocalIndexManagerMock(ctrl)
 							resource.LocalIndexName = "index"
 							resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusAvailable
-							index.EXPECT().ListDocuments(gomock.Any(), "index", resource, gomock.Any()).Return(nil, wrapped)
+							if mode == interfaces.PagingModeCursor {
+								index.EXPECT().OpenDocumentRead(gomock.Any(), "index", resource, gomock.Any(), gomock.Any()).Return(nil, wrapped)
+							} else {
+								index.EXPECT().ListDocuments(gomock.Any(), "index", resource, gomock.Any()).Return(nil, wrapped)
+							}
 							service.lim = index
 						}
 						params := &interfaces.ResourceDataQueryParams{}
@@ -2106,7 +2888,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 							params.Paging = interfaces.PagingRequest{Mode: mode, Limit: 1}
 							params.Sort = []*interfaces.SortField{{Field: "created", Direction: "asc"}}
 							resources.EXPECT().CheckResourcePermission(gomock.Any(), "resource", interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
-							result, err := service.QueryWithPaging(t.Context(), resource, params)
+							result, err := service.QueryWithPaging(resourceDataCursorTestContext(t.Context()), resource, params)
 							assert.Nil(t, result)
 							var httpErr *httperrors.HTTPError
 							require.ErrorAs(t, err, &httpErr)
@@ -2118,7 +2900,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 						}
 						page, err := service.QuerySourcePage(t.Context(), resource, params)
 						var rows []map[string]any
-						var total int64
+						var total *int64
 						if page != nil {
 							rows = page.Entries
 							total = page.TotalCount
@@ -2157,8 +2939,8 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 					return nil, interfaces.NewConditionBuildError("invalid source query condition")
 				}),
 		)
-		service := &resourceDataService{cs: catalogs, cf: connectors}
-		ctx := interfaces.WithTrustedProxyRead(context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: "mapper-cursor-owner"}))
+		service := &resourceDataService{rs: newQueryResourceServiceMock(ctrl, resource.ID, 2), cs: catalogs, cf: connectors}
+		ctx := interfaces.WithProxyAccount(context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: "mapper-cursor-owner"}), interfaces.AccountInfo{ID: "proxy", Type: "app"})
 		ignore := true
 		first, err := service.QueryWithPaging(ctx, resource, &interfaces.ResourceDataQueryParams{
 			IgnoreLocalIndex: &ignore, Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1},
@@ -2189,8 +2971,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockTableConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryTable)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true, ConnectorType: "mariadb"}, nil)
@@ -2201,7 +2984,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 			Return(nil, fmt.Errorf("execute source query: %w", interfaces.NewSourceQueryInvalidParameterError(
 				interfaces.SourceQueryInvalidParameterUnknownColumn, errors.New("private driver column details"))))
 
-		result, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		result, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		assert.Nil(t, result)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
@@ -2215,8 +2998,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockTableConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryTable)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true, ConnectorType: "mariadb"}, nil)
@@ -2226,7 +3010,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
 			Return(nil, fmt.Errorf("execute source query: %w", interfaces.NewSourceReadForbiddenError(errors.New("source database error"))))
 
-		result, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		result, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		assert.Nil(t, result)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
@@ -2240,8 +3024,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockIndexConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryIndex)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
@@ -2251,7 +3036,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource.SourceIdentifier, resource, gomock.Any()).
 			Return(nil, interfaces.NewSourceReadForbiddenError(errors.New("source database error")))
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusForbidden, httpErr.HTTPCode)
@@ -2263,8 +3048,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockIndexConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryIndex)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 		cause := fmt.Errorf("failed to build filter query: %w", interfaces.NewConditionBuildError("text field body has no keyword feature"))
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
@@ -2274,7 +3060,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource.SourceIdentifier, resource, gomock.Any()).Return(nil, cause)
 
-		result, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		result, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		assert.Nil(t, result)
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
@@ -2288,8 +3074,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockFilesetConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryFileset)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
@@ -2299,7 +3086,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
 			Return(nil, interfaces.NewSourceReadForbiddenError(errors.New("source database error")))
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusForbidden, httpErr.HTTPCode)
@@ -2311,17 +3098,18 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockTableConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryTable)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true, ConnectorType: "hana"}, nil)
-		mockCF.EXPECT().CreateConnectorInstance(gomock.Any(), "hana", gomock.Any()).Return(mockConn, nil)
+			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true, ConnectorType: "test-table"}, nil)
+		mockCF.EXPECT().CreateConnectorInstance(gomock.Any(), "test-table", gomock.Any()).Return(mockConn, nil)
 		mockConn.EXPECT().Connect(gomock.Any()).Return(nil)
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(nil, &codedQueryError{258})
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *httperrors.HTTPError
 		require.ErrorAs(t, err, &httpErr)
 		assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
@@ -2332,8 +3120,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockTableConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryTable)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
@@ -2342,7 +3131,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().Close(gomock.Any()).Return(nil)
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).Return(nil, unsupported)
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		assertUnsupportedOperationHTTPError(t, err)
 	})
 
@@ -2351,8 +3140,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockFilesetConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryFileset)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
@@ -2362,7 +3152,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
 			Return(nil, interfaces.NewUnsupportedOperationError("regex", fmt.Errorf("the fileset query channel does not support this operation")))
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		assertUnsupportedOperationHTTPError(t, err)
 	})
 
@@ -2371,8 +3161,9 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockCS := mock_interfaces.NewMockCatalogService(ctrl)
 		mockCF := mock_interfaces.NewMockConnectorFactory(ctrl)
 		mockConn := mock_interfaces.NewMockTableConnector(ctrl)
-		rds := &resourceDataService{cs: mockCS, cf: mockCF}
 		resource := newResource(interfaces.ResourceCategoryTable)
+		resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+		rds := &resourceDataService{rs: resources, cs: mockCS, cf: mockCF}
 
 		mockCS.EXPECT().InternalGetByID(gomock.Any(), "catalog-1", true).
 			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
@@ -2382,7 +3173,7 @@ func TestQueryClassifiesUnsupportedOperations(t *testing.T) {
 		mockConn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).
 			Return(nil, errors.New("connection reset by peer"))
 
-		_, err := rds.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, &interfaces.ResourceDataQueryParams{})
+		_, err := rds.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, &interfaces.ResourceDataQueryParams{})
 		var httpErr *httperrors.HTTPError
 		require.True(t, errors.As(err, &httpErr), "want an HTTPError, got %v", err)
 		assert.Equal(t, http.StatusInternalServerError, httpErr.HTTPCode)
@@ -2417,7 +3208,7 @@ func TestResourceDataServiceQueryRejectsUnavailableIndexFields(t *testing.T) {
 				}
 				rowsResult, err := service.QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if rowsResult != nil {
 					rows = rowsResult.Entries
 					total = rowsResult.TotalCount
@@ -2428,21 +3219,22 @@ func TestResourceDataServiceQueryRejectsUnavailableIndexFields(t *testing.T) {
 					var storedErr *interfaces.StoredConditionBuildError
 					require.ErrorAs(t, err, &storedErr)
 					require.NotNil(t, storedErr.Cause)
-					assert.Contains(t, storedErr.Cause.Error(), "not found")
+					// 本地索引查询 schema 不含此类字段，但资源声明了它：报不可过滤而非字段不存在（#3365）。
+					assert.Contains(t, storedErr.Cause.Error(), `"payload" is not filterable`)
 					return
 				}
 				var httpErr *httperrors.HTTPError
 				require.ErrorAs(t, err, &httpErr)
 				assert.Equal(t, http.StatusBadRequest, httpErr.HTTPCode)
 				if !stored {
-					assert.Contains(t, httpErr.ErrorDetails, "not found")
+					assert.Contains(t, httpErr.ErrorDetails, `"payload" is not filterable`)
 				}
 			})
 		}
 	}
 }
 
-func TestResourceDataServiceQueryDoris(t *testing.T) {
+func TestResourceDataServiceQueryLargeInteger(t *testing.T) {
 	t.Run("large integer source ranges reach connector", func(t *testing.T) {
 		for _, op := range []string{"range", "out_range", "between"} {
 			ctrl := gomock.NewController(t)
@@ -2457,39 +3249,38 @@ func TestResourceDataServiceQueryDoris(t *testing.T) {
 			bounds := []any{"-170141183460469231731687303715884105728", "170141183460469231731687303715884105727"}
 			params := &interfaces.ResourceDataQueryParams{IgnoreLocalIndex: &ignore, NeedTotal: true,
 				FilterCondCfg: &interfaces.FilterCondCfg{Field: "wide", Operation: op, Value: bounds}}
-			cs.EXPECT().InternalGetByID(gomock.Any(), "catalog", true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: "doris"}, nil)
-			cf.EXPECT().CreateConnectorInstance(gomock.Any(), "doris", gomock.Any()).Return(conn, nil)
+			cs.EXPECT().InternalGetByID(gomock.Any(), "catalog", true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: "test-table"}, nil)
+			cf.EXPECT().CreateConnectorInstance(gomock.Any(), "test-table", gomock.Any()).Return(conn, nil)
 			conn.EXPECT().Connect(gomock.Any()).Return(nil)
 			conn.EXPECT().Close(gomock.Any()).Return(nil)
 			conn.EXPECT().ExecuteQuery(gomock.Any(), resource, params).DoAndReturn(func(_ context.Context, _ *interfaces.Resource, prepared *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 				require.NotNil(t, prepared.ActualFilterCond)
 				assert.Equal(t, op, prepared.ActualFilterCond.GetOperation())
 				assert.Equal(t, bounds, prepared.FilterCondCfg.Value)
-				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"wide": bounds[1]}}, TotalCount: 1}, nil
+				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"wide": bounds[1]}}, TotalCount: new(int64(1))}, nil
 			})
 			rowsResult, err := service.QuerySourcePage(context.Background(), resource, params)
 			var rows []map[string]any
-			var total int64
+			var total *int64
 			if rowsResult != nil {
 				rows = rowsResult.Entries
 				total = rowsResult.TotalCount
 			}
 			require.NoError(t, err)
-			assert.Equal(t, int64(1), total)
+			assert.Equal(t, new(int64(1)), total)
 			assert.Equal(t, bounds[1], rows[0]["wide"])
 		}
 	})
-	for _, connectorType := range []string{"doris", "mariadb"} {
+	for _, fieldType := range []string{interfaces.DataType_LargeInteger, interfaces.DataType_String} {
 		for _, indexed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s indexed=%v", connectorType, indexed), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s indexed=%v", fieldType, indexed), func(t *testing.T) {
 				ctrl := gomock.NewController(t)
 				cs := mock_interfaces.NewMockCatalogService(ctrl)
 				cf := mock_interfaces.NewMockConnectorFactory(ctrl)
 				lim := newResourceDataLocalIndexManagerMock(ctrl)
 				service := &resourceDataService{cs: cs, cf: cf, lim: lim}
-				resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1", Category: interfaces.ResourceCategoryTable, SchemaDefinition: []*interfaces.Property{{Name: "wide", Type: interfaces.DataType_String, OriginalType: "VARCHAR", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.PropertyFeatureType_Keyword}}}, {Name: "payload", Type: interfaces.DataType_Json}}}
-				if connectorType == "doris" {
-					resource.SchemaDefinition[0].Type = interfaces.DataType_LargeInteger
+				resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1", Category: interfaces.ResourceCategoryTable, SchemaDefinition: []*interfaces.Property{{Name: "wide", Type: fieldType, OriginalType: "VARCHAR", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.PropertyFeatureType_Keyword}}}, {Name: "payload", Type: interfaces.DataType_Json}}}
+				if fieldType == interfaces.DataType_LargeInteger {
 					resource.SchemaDefinition[0].OriginalType = "LARGEINT"
 				}
 				if indexed {
@@ -2499,13 +3290,13 @@ func TestResourceDataServiceQueryDoris(t *testing.T) {
 				params := &interfaces.ResourceDataQueryParams{FilterCondCfg: &interfaces.FilterCondCfg{Field: "wide", Operation: "eq", ValueFrom: "const", Value: "+00100"}}
 				wantValue := "+00100"
 				wantRows := []map[string]any{{"wide": "100", "payload": map[string]any{"id": json.Number("9007199254740993")}}}
-				cs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: connectorType}, nil)
+				cs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: "test-table"}, nil)
 				check := func(prepared *interfaces.ResourceDataQueryParams) {
 					assert.Equal(t, wantValue, prepared.FilterCondCfg.Value)
 					actual, ok := prepared.ActualFilterCond.(*filter_condition.EqualCond)
 					require.True(t, ok)
 					assert.Equal(t, wantValue, actual.Value)
-					if connectorType == "doris" && !indexed {
+					if fieldType == interfaces.DataType_LargeInteger && !indexed {
 						assert.Equal(t, interfaces.DataType_LargeInteger, actual.Lfield.Type)
 					} else {
 						assert.Equal(t, interfaces.DataType_String, actual.Lfield.Type)
@@ -2517,29 +3308,29 @@ func TestResourceDataServiceQueryDoris(t *testing.T) {
 
 						check(prepared)
 						resultSearchAfter3 = []any{"100"}
-						return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: 1, SearchAfter: resultSearchAfter3}, nil
+						return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: new(int64(1)), SearchAfter: resultSearchAfter3}, nil
 					})
 				} else {
 					conn := mock_interfaces.NewMockTableConnector(ctrl)
-					cf.EXPECT().CreateConnectorInstance(gomock.Any(), connectorType, gomock.Any()).Return(conn, nil)
+					cf.EXPECT().CreateConnectorInstance(gomock.Any(), "test-table", gomock.Any()).Return(conn, nil)
 					conn.EXPECT().Connect(gomock.Any()).Return(nil)
 					conn.EXPECT().Close(gomock.Any()).Return(nil)
 					conn.EXPECT().ExecuteQuery(gomock.Any(), resource, gomock.Any()).DoAndReturn(func(_ context.Context, _ *interfaces.Resource, prepared *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 						check(prepared)
-						return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: 1}, nil
+						return &interfaces.ResourceDataQueryResult{Entries: wantRows, TotalCount: new(int64(1))}, nil
 					})
 				}
 				rowsResult19, err := service.QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if rowsResult19 != nil {
 					rows = rowsResult19.Entries
 					total = rowsResult19.TotalCount
 				}
 				require.NoError(t, err)
-				assert.Equal(t, int64(1), total)
+				assert.Equal(t, new(int64(1)), total)
 				assert.Equal(t, wantRows, rows)
-				if connectorType == "doris" {
+				if fieldType == interfaces.DataType_LargeInteger {
 					assert.Equal(t, "+00100", params.FilterCondCfg.Value)
 				}
 				if indexed {
@@ -2557,10 +3348,10 @@ func TestResourceDataServiceQueryDoris(t *testing.T) {
 			cs := mock_interfaces.NewMockCatalogService(ctrl)
 			service := &resourceDataService{cs: cs, cf: mock_interfaces.NewMockConnectorFactory(ctrl), lim: newResourceDataLocalIndexManagerMock(ctrl)}
 			resource := &interfaces.Resource{ID: "resource-1", CatalogID: "catalog-1", Category: interfaces.ResourceCategoryTable, LocalIndexStatus: interfaces.ResourceLocalIndexStatusAvailable, LocalIndexName: "test-index", SchemaDefinition: []*interfaces.Property{{Name: "wide", Type: interfaces.DataType_LargeInteger, OriginalType: "LARGEINT"}, {Name: "payload", Type: interfaces.DataType_Json}}}
-			cs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: "doris"}, nil)
+			cs.EXPECT().InternalGetByID(gomock.Any(), resource.CatalogID, true).Return(&interfaces.Catalog{Enabled: true, ConnectorType: "test-table"}, nil)
 			rowsResult20, err := service.QuerySourcePage(context.Background(), resource, &interfaces.ResourceDataQueryParams{FilterCondCfg: cfg})
 			var rows []map[string]any
-			var total int64
+			var total *int64
 			if rowsResult20 != nil {
 				rows = rowsResult20.Entries
 				total = rowsResult20.TotalCount
@@ -2590,7 +3381,7 @@ func TestResourceDataServiceQueryJSON(t *testing.T) {
 				}
 				rowsResult, err := service.QuerySourcePage(context.Background(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if rowsResult != nil {
 					rows = rowsResult.Entries
 					total = rowsResult.TotalCount
@@ -2657,13 +3448,15 @@ func TestResourceDataServiceQuerySourcePageVectorDimensions(t *testing.T) {
 			params := &interfaces.ResourceDataQueryParams{FilterCondCfg: cfg}
 			catalogs.EXPECT().InternalGetByID(gomock.Any(), "catalog", true).Return(&interfaces.Catalog{ID: "catalog", Enabled: true}, nil)
 			if tc.name != "raw mismatch" {
-				index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"title": "example"}}, TotalCount: int64(1)}, tc.downstream)
+				index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"title": "example"}}, TotalCount: new(int64(1))}, tc.downstream)
 			}
-			result, err := (&resourceDataService{cs: catalogs, lim: index, mfs: models}).QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, params)
+			resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+			service := &resourceDataService{rs: resources, cs: catalogs, lim: index, mfs: models}
+			result, err := service.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, params)
 			if tc.status == 0 {
 				require.NoError(t, err)
 				require.NotNil(t, result)
-				assert.Equal(t, int64(1), result.TotalCount)
+				assert.Nil(t, result.TotalCount)
 				require.Len(t, result.Entries, 1)
 				assert.Equal(t, "title_vector", cfg.Field)
 				return
@@ -2711,14 +3504,16 @@ func TestResourceDataServiceQuerySourcePageLegacyVectorDimensions(t *testing.T) 
 			if tc.backendFailure {
 				backendErr = errors.New("search failed: [400 Bad Request] Query vector has invalid dimension: 3. Dimension should be: 1024")
 			}
-			index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: expectedRows, TotalCount: 1}, backendErr)
-			result, err := (&resourceDataService{cs: catalogs, lim: index, mfs: models}).QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, params)
+			index.EXPECT().ListDocuments(gomock.Any(), "index", resource, params).Return(&interfaces.ResourceDataQueryResult{Entries: expectedRows, TotalCount: new(int64(1))}, backendErr)
+			resources := newQueryResourceServiceMock(ctrl, resource.ID, 1)
+			service := &resourceDataService{rs: resources, cs: catalogs, lim: index, mfs: models}
+			result, err := service.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, params)
 			if !tc.backendFailure {
 				require.NoError(t, err)
 				require.NotNil(t, result)
 				assert.Equal(t, expectedRows, result.Entries)
 				require.NotNil(t, result)
-				assert.Equal(t, int64(1), result.TotalCount)
+				assert.Nil(t, result.TotalCount)
 				return
 			}
 			var httpErr *httperrors.HTTPError
@@ -2746,7 +3541,7 @@ func TestQuerySourcePageTemporalConfigurationErrors(t *testing.T) {
 		}
 		rowsResult, err := svc.QuerySourcePage(context.Background(), source, params)
 		var rows []map[string]any
-		var total int64
+		var total *int64
 		if rowsResult != nil {
 			rows = rowsResult.Entries
 			total = rowsResult.TotalCount
@@ -2781,7 +3576,7 @@ func TestQuerySourcePageHavingTemporalErrors(t *testing.T) {
 			params := &interfaces.ResourceDataQueryParams{Aggregation: &interfaces.Aggregation{Property: "created", Aggr: "max"}, Having: &interfaces.HavingClause{Field: "__value", Operation: ">", Value: tc.value}}
 			rowsResult, err := svc.QuerySourcePage(context.Background(), source, params)
 			var rows []map[string]any
-			var total int64
+			var total *int64
 			if rowsResult != nil {
 				rows = rowsResult.Entries
 				total = rowsResult.TotalCount
@@ -2813,7 +3608,7 @@ func TestResourceDataServiceQuerySourcePageKeywordLimit(t *testing.T) {
 			if stored {
 				page, err := service.QuerySourcePage(t.Context(), resource, params)
 				var rows []map[string]any
-				var total int64
+				var total *int64
 				if page != nil {
 					rows = page.Entries
 					total = page.TotalCount
@@ -2823,7 +3618,8 @@ func TestResourceDataServiceQuerySourcePageKeywordLimit(t *testing.T) {
 				require.ErrorIs(t, err, cause)
 				return
 			}
-			result, err := service.QueryWithPaging(interfaces.WithTrustedProxyRead(t.Context()), resource, params)
+			service.rs = newQueryResourceServiceMock(ctrl, resource.ID, 1)
+			result, err := service.QueryWithPaging(interfaces.WithProxyAccount(t.Context(), interfaces.AccountInfo{ID: "proxy", Type: "app"}), resource, params)
 			assert.Nil(t, result)
 			var httpErr *httperrors.HTTPError
 			require.ErrorAs(t, err, &httpErr)
@@ -2833,6 +3629,46 @@ func TestResourceDataServiceQuerySourcePageKeywordLimit(t *testing.T) {
 			body, marshalErr := json.Marshal(httpErr.BaseError)
 			require.NoError(t, marshalErr)
 			assert.Contains(t, string(body), `"metadata":{"field":"status","limit":256}`)
+		})
+	}
+}
+
+func TestResourceDataServiceExecuteSourceQuery(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		t.Run(fmt.Sprintf("API extension available=%t", available), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			factory := mock_interfaces.NewMockConnectorFactory(ctrl)
+			factory.EXPECT().CreateConnectorInstance(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			previous := resourcelogic.GetAPIResourceService()
+			resourcelogic.SetAPIResourceService(nil)
+			t.Cleanup(func() { resourcelogic.SetAPIResourceService(previous) })
+			resource := &interfaces.Resource{ID: "api", CatalogID: "catalog", Category: interfaces.ResourceCategoryAPI}
+			params := &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Limit: 2}}
+			want := &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 1}}}
+			if available {
+				extension := mock_interfaces.NewMockAPIResourceService(ctrl)
+				resourcelogic.SetAPIResourceService(extension)
+				extension.EXPECT().Query(gomock.Any(), resource, params).Return(want, nil).Times(1)
+			}
+			limiter := rate.NewConcurrencyLimiter(rate.ConcurrencyConfig{
+				Enabled: true,
+				Global:  rate.GlobalConcurrencyConfig{MaxConcurrentQueries: 1},
+			})
+			// The page runner owns the permit for this source query.
+			release, err := limiter.Acquire(rate.AcquireParams{})
+			require.NoError(t, err)
+			defer release()
+			service := &resourceDataService{cf: factory, cl: limiter}
+			result, err := service.executeSourceQueryWithCursor(t.Context(), &interfaces.Catalog{ID: "catalog", ConnectorType: "http"}, resource, params, nil)
+			if available {
+				require.NoError(t, err)
+				assert.Same(t, want, result)
+			} else {
+				assert.Nil(t, result)
+				var failure *httperrors.HTTPError
+				require.ErrorAs(t, err, &failure)
+				assert.Equal(t, http.StatusNotImplemented, failure.HTTPCode)
+			}
 		})
 	}
 }

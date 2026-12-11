@@ -6,15 +6,176 @@ package httperrors
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/bytedance/sonic"
-
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
+
+type diagnosticJSONError struct{}
+
+func (*diagnosticJSONError) Error() string { return "custom error" }
+
+func (*diagnosticJSONError) MarshalJSON() ([]byte, error) {
+	return []byte(`{"kind":"custom"}`), nil
+}
+
+type structuredDiagnosticError struct {
+	Kind   string `json:"kind"`
+	detail string
+}
+
+func (e *structuredDiagnosticError) Error() string { return e.Kind + ": " + e.detail }
+
+func TestErrorFormatsGoErrorDetails(t *testing.T) {
+	cause := errors.New("synthetic failure")
+	wrapped := fmt.Errorf("dependency request: %w", cause)
+	var structuredCause error = &structuredDiagnosticError{Kind: "unavailable", detail: "synthetic private detail"}
+	var nilCause *diagnosticJSONError
+	for _, tc := range []struct {
+		name    string
+		details any
+		want    any
+	}{
+		{"plain error", cause, "synthetic failure"},
+		{"wrapped error", wrapped, "dependency request: synthetic failure"},
+		{"multiple wrapped errors", fmt.Errorf("%w; %w", cause, errors.New("retry failed")), "synthetic failure; retry failed"},
+		{"string", "public detail", "public detail"},
+		{"structured", map[string]any{"field": "title"}, map[string]any{"field": "title"}},
+		{"structured error",
+			structuredCause,
+			map[string]any{"kind": "unavailable"},
+		},
+		{"nested",
+			map[string]any{"causes": []any{wrapped, &diagnosticJSONError{}, nilCause}},
+			map[string]any{"causes": []any{"dependency request: synthetic failure", map[string]any{"kind": "custom"}, nil}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpErr := NewHTTPError(t.Context(), http.StatusBadRequest, PublicError_BadRequest).
+				WithErrorDetails(tc.details).WithMetadata(map[string]any{"field": "title"})
+			httpErr.Description = "pre-render description"
+			rendered := *httpErr
+			if err := rendered.Render(); err != nil {
+				t.Fatal(err)
+			}
+			for _, formatted := range []struct{ output, description string }{
+				{httpErr.Error(), rendered.Description},
+				{httpErr.BaseError.Error(), "pre-render description"},
+			} {
+				body := assertErrorBody(t, []byte(formatted.output), PublicError_BadRequest, formatted.description)
+				if !reflect.DeepEqual(body["error_details"], tc.want) || !reflect.DeepEqual(body["metadata"], httpErr.Metadata) {
+					t.Fatalf("unexpected formatted error: %s", formatted.output)
+				}
+			}
+			if !reflect.DeepEqual(httpErr.ErrorDetails, tc.details) || httpErr.Description != "pre-render description" {
+				t.Fatal("formatting mutated the original error")
+			}
+		})
+	}
+}
+
+func TestErrorHandlesSelfReferentialDetails(t *testing.T) {
+	httpErr := NewHTTPError(t.Context(), http.StatusInternalServerError, PublicError_InternalServerError)
+	httpErr.WithErrorDetails(map[string]any{"http": httpErr, "base": &httpErr.BaseError})
+
+	rendered := *httpErr
+	if err := rendered.Render(); err != nil {
+		t.Fatal(err)
+	}
+	body := assertErrorBody(t, []byte(httpErr.Error()), httpErr.ErrorCode, rendered.Description)
+	details := map[string]any{"http": httpErr.ErrorCode, "base": httpErr.ErrorCode}
+	if !reflect.DeepEqual(body["error_details"], details) {
+		t.Fatalf("unexpected diagnostics: %#v", body)
+	}
+}
+
+func TestErrorPreservesNestedErrorObjects(t *testing.T) {
+	base := &BaseError{
+		ErrorCode:    "Test.Nested",
+		Description:  "nested base error",
+		ErrorDetails: map[string]any{"limit": 10},
+	}
+	httpErr := NewHTTPError(t.Context(), http.StatusBadRequest, PublicError_BadRequest).
+		WithErrorDetails(errors.New("synthetic nested cause"))
+	nested := *httpErr
+	if err := nested.Render(); err != nil {
+		t.Fatal(err)
+	}
+
+	outer := &BaseError{ErrorCode: "Test.Outer", ErrorDetails: []any{base, httpErr, base}}
+	body := assertErrorBody(t, []byte(outer.Error()), outer.ErrorCode, "")
+	wantBase := map[string]any{
+		"error_code": "Test.Nested", "description": "nested base error", "error_details": map[string]any{"limit": float64(10)},
+	}
+	wantHTTP := map[string]any{
+		"error_code": httpErr.ErrorCode, "description": nested.Description, "error_details": "synthetic nested cause",
+	}
+	if want := []any{wantBase, wantHTTP, wantBase}; !reflect.DeepEqual(body["error_details"], want) {
+		t.Fatalf("nested error objects = %#v, want %#v", body["error_details"], want)
+	}
+}
+
+func TestErrorHandlesMutuallyReferentialDetails(t *testing.T) {
+	outer := NewHTTPError(t.Context(), http.StatusInternalServerError, PublicError_InternalServerError)
+	inner := &BaseError{ErrorCode: "Test.Nested", Description: "nested base error", ErrorDetails: &outer.BaseError}
+	outer.WithErrorDetails(inner)
+	rendered := *outer
+	if err := rendered.Render(); err != nil {
+		t.Fatal(err)
+	}
+
+	body := assertErrorBody(t, []byte(outer.Error()), outer.ErrorCode, rendered.Description)
+	want := map[string]any{
+		"error_code": inner.ErrorCode, "description": inner.Description, "error_details": outer.ErrorCode,
+	}
+	if !reflect.DeepEqual(body["error_details"], want) {
+		t.Fatalf("nested error object = %#v, want %#v", body["error_details"], want)
+	}
+}
+
+func TestErrorFallsBackForCyclicEmbeddedBaseError(t *testing.T) {
+	type embeddedError struct{ BaseError }
+	err := &embeddedError{BaseError: BaseError{ErrorCode: PublicError_BadRequest}}
+	err.ErrorDetails = error(err)
+	if got := err.Error(); got != err.ErrorCode {
+		t.Fatalf("formatted error = %q, want %q", got, err.ErrorCode)
+	}
+}
+
+func TestErrorFallsBackToCodeForUnsupportedDetails(t *testing.T) {
+	httpErr := NewHTTPError(t.Context(), http.StatusBadRequest, PublicError_BadRequest).
+		WithErrorDetails(map[string]any{"unsupported": make(chan int)})
+	if got := httpErr.Error(); got != httpErr.ErrorCode {
+		t.Fatalf("formatted error = %q, want %q", got, httpErr.ErrorCode)
+	}
+}
+
+func TestErrorDoesNotApplyDetailEncodingToMetadata(t *testing.T) {
+	baseErr := &BaseError{
+		ErrorCode:    PublicError_BadRequest,
+		ErrorDetails: errors.New("synthetic detail"),
+		Metadata:     map[string]any{"cause": errors.New("synthetic metadata error")},
+	}
+	outer := &BaseError{ErrorCode: PublicError_InternalServerError, ErrorDetails: baseErr}
+	for _, err := range []*BaseError{baseErr, outer} {
+		if got := err.Error(); got != err.ErrorCode {
+			t.Fatalf("formatted error = %q, want %q", got, err.ErrorCode)
+		}
+	}
+}
+
+func TestNilBaseErrorFormatsAsNull(t *testing.T) {
+	var baseErr *BaseError
+	if got := baseErr.Error(); got != "null" {
+		t.Fatalf("formatted error = %q, want null", got)
+	}
+}
 
 func TestMetadataMergesAndOwnsTopLevelMap(t *testing.T) {
 	err := NewHTTPError(t.Context(), 400, PublicError_BadRequest)
@@ -71,7 +232,9 @@ func TestDelayedRenderingAcrossSerializationPaths(t *testing.T) {
 			}
 			err = err.WithMetadata(map[string]any{"limit": 10}).WithErrorDetails("public detail")
 			for _, value := range []any{err, *err} {
-				for _, marshal := range []func(any) ([]byte, error){json.Marshal, sonic.Marshal} {
+				for _, marshal := range []func(any) ([]byte, error){json.Marshal, func(v any) ([]byte, error) {
+					return jsoncodec.Marshal(v)
+				}} {
 					data, marshalErr := marshal(value)
 					if marshalErr != nil {
 						t.Fatal(marshalErr)
@@ -94,7 +257,7 @@ func TestDelayedRenderingAcrossSerializationPaths(t *testing.T) {
 			}
 			assertErrorBody(t, []byte(err.Error()), code, tc.description)
 			assertErrorBody(t, []byte(err.BaseError.Error()), code, incomplete.Description)
-			nested, marshalErr := sonic.Marshal(map[string]any{"error": err})
+			nested, marshalErr := jsoncodec.Marshal(map[string]any{"error": err})
 			if marshalErr != nil {
 				t.Fatal(marshalErr)
 			}

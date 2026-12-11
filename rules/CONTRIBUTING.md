@@ -14,9 +14,9 @@ BKN Foundry is a **monorepo** ([`openbkn-ai/bkn-foundry`](https://github.com/ope
 
 | Module | Path | Description |
 | --- | --- | --- |
-| **AI Data Platform (ADP)** | [`adp/`](../adp) | BKN Engine (`adp/bkn`), Context Loader (`adp/context-loader`), Execution Factory (`adp/execution-factory`), VEGA virtualization (`vega`) |
+| **AI Data Platform (ADP)** | [`adp/`](../adp) | BKN Engine (`adp/bkn`), Context Loader (`adp/context-loader`), VEGA virtualization (`vega`) |
 | **BKN Trace** | [`bkn-trace/`](../bkn-trace) | Agent observability and OpenTelemetry collector chart |
-| **Infra** | [`infra/`](../infra) | `mf-model-manager` (model registry), `oss-gateway-backend`, `sandbox` runtime |
+| **Infra** | [`infra/`](../infra) | `mf-model-manager` (model registry), `oss-gateway-backend` |
 | **BKN samples** | [`bkn/`](../bkn) | Reference Business Knowledge Networks (e.g. `smart_home_supply_chain`) |
 | **Help** | [`help/`](../help) | Bilingual product docs |
 | **Deploy** | [openbkn-deploy](https://github.com/openbkn-ai/openbkn-deploy) | One-click `deploy.sh` for Kubernetes (independent repository) |
@@ -68,7 +68,7 @@ When reporting a bug, please provide the following information:
 
 - **Version/Environment**:
   - BKN Foundry version (`git describe --tags` or `VERSION` file, e.g. `v0.6.0`)
-  - Module affected (e.g. `adp/bkn`, `vega/vega-backend`, `infra/sandbox`)
+  - Module affected (e.g. `adp/bkn`, `vega/vega-backend`, `infra/mf-model-manager`)
   - Runtime (Java / Go / Python / Node — and version, e.g. JDK 17, Go 1.25, Python 3.11)
   - OS (Linux distro + kernel, macOS, Windows)
   - Cluster (single-node K3s / kubeadm / managed K8s) and how it was installed (`deploy.sh openbkn install`)
@@ -524,7 +524,7 @@ BKN Foundry is polyglot. You only need the toolchain(s) for the module(s) you to
 
 - **Git** (always)
 - **Java** (JDK 17+) and Maven for most ADP backend modules
-- **Go** (1.23+) for `infra/oss-gateway-backend`, several CLIs and small services
+- **Go** (1.27.4+) for `infra/oss-gateway-backend`, several CLIs and small services
 - **Python** (3.11+) for `infra/mf-model-manager`, model / data utilities
 - **Node.js** — OpenBKN CLIs require **22+** (per [`@openbkn/bkn-sdk` on npm](https://www.npmjs.com/package/@openbkn/bkn-sdk)).
 - **Docker** + a Kubernetes (single-node K3s / kubeadm / Docker Desktop) for end-to-end testing

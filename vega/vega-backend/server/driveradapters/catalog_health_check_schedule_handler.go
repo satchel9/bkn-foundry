@@ -18,31 +18,31 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 	attr "go.opentelemetry.io/otel/attribute"
 
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common/visitor"
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
 func (r *restHandler) GetCatalogHealthCheckScheduleByEx(c *gin.Context) {
-	v, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
 	if err == nil {
-		r.getCatalogHealthCheckSchedule(c, v)
+		r.getCatalogHealthCheckSchedule(c, caller)
 	}
 }
 
 func (r *restHandler) GetCatalogHealthCheckScheduleByIn(c *gin.Context) {
-	r.getCatalogHealthCheckSchedule(c, visitor.GenerateVisitor(c))
+	caller := visitor.GenerateVisitor(c)
+	r.getCatalogHealthCheckSchedule(c, caller)
 }
 
-func (r *restHandler) getCatalogHealthCheckSchedule(c *gin.Context, v hydra.Visitor) {
+func (r *restHandler) getCatalogHealthCheckSchedule(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY,
-		interfaces.AccountInfo{
-			ID:   v.ID,
-			Type: string(v.Type),
-		})
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	catalogID := c.Param("id")
@@ -79,33 +79,32 @@ func (r *restHandler) getCatalogHealthCheckSchedule(c *gin.Context, v hydra.Visi
 }
 
 func (r *restHandler) UpdateCatalogHealthCheckScheduleByEx(c *gin.Context) {
-	v, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
 	if err == nil {
-		r.updateCatalogHealthCheckSchedule(c, v)
+		r.updateCatalogHealthCheckSchedule(c, caller)
 	}
 }
 
 func (r *restHandler) UpdateCatalogHealthCheckScheduleByIn(c *gin.Context) {
-	r.updateCatalogHealthCheckSchedule(c, visitor.GenerateVisitor(c))
+	caller := visitor.GenerateVisitor(c)
+	r.updateCatalogHealthCheckSchedule(c, caller)
 }
 
-func (r *restHandler) updateCatalogHealthCheckSchedule(c *gin.Context, v hydra.Visitor) {
+func (r *restHandler) updateCatalogHealthCheckSchedule(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY,
-		interfaces.AccountInfo{
-			ID:   v.ID,
-			Type: string(v.Type),
-		})
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	catalogID := c.Param("id")
 	span.SetAttributes(attr.Key("catalog_id").String(catalogID))
 
 	var req interfaces.CatalogHealthCheckScheduleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).WithErrorDetails(err.Error())
+	if err := common.BindJSON(c.Request.Body, &req); err != nil {
+		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).WithErrorDetails("invalid request body")
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return

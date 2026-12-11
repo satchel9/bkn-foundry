@@ -60,38 +60,40 @@ func parseDryRun(ctx context.Context, c *gin.Context) (bool, error) {
 // ListCatalogsByEx handles GET /api/vega-backend/v1/catalogs (External)
 func (r *restHandler) ListCatalogsByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.listCatalogs(c, caller)
 	}
-	r.listCatalogs(c, visitor)
 }
 
 // ListCatalogsByIn handles GET /api/vega-backend/in/v1/catalogs (Internal)
 func (r *restHandler) ListCatalogsByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.listCatalogs(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.listCatalogs(c, caller)
 }
 
 // ListCatalogConnectorTypeStatsByEx handles GET /api/vega-backend/v1/catalogs/stats/by-connector-type.
 func (r *restHandler) ListCatalogConnectorTypeStatsByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.listCatalogConnectorTypeStats(c, caller)
 	}
-	r.listCatalogConnectorTypeStats(c, visitor)
 }
 
 // ListCatalogConnectorTypeStatsByIn handles GET /api/vega-backend/in/v1/catalogs/stats/by-connector-type.
 func (r *restHandler) ListCatalogConnectorTypeStatsByIn(c *gin.Context) {
-	r.listCatalogConnectorTypeStats(c, visitor.GenerateVisitor(c))
+	caller := visitor.GenerateVisitor(c)
+	r.listCatalogConnectorTypeStats(c, caller)
 }
 
-func (r *restHandler) listCatalogConnectorTypeStats(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) listCatalogConnectorTypeStats(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)})
+
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	params := interfaces.CatalogsQueryParams{Name: strings.TrimSpace(c.Query("name"))}
@@ -107,14 +109,11 @@ func (r *restHandler) listCatalogConnectorTypeStats(c *gin.Context, visitor hydr
 }
 
 // listCatalogs is the shared implementation
-func (r *restHandler) listCatalogs(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) listCatalogs(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -196,37 +195,33 @@ func (r *restHandler) listCatalogs(c *gin.Context, visitor hydra.Visitor) {
 // CreateCatalogByEx handles POST /api/vega-backend/v1/catalogs (External)
 func (r *restHandler) CreateCatalogByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.createCatalog(c, caller)
 	}
-	r.createCatalog(c, visitor)
 }
 
 // CreateCatalogByIn handles POST /api/vega-backend/in/v1/catalogs (Internal)
 func (r *restHandler) CreateCatalogByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.createCatalog(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.createCatalog(c, caller)
 }
 
 // createCatalog is the shared implementation
-func (r *restHandler) createCatalog(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) createCatalog(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	var req interfaces.CatalogRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := common.BindJSON(c.Request.Body, &req); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
-			WithErrorDetails(err.Error())
+			WithErrorDetails("invalid catalog request body")
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
@@ -268,29 +263,25 @@ func (r *restHandler) createCatalog(c *gin.Context, visitor hydra.Visitor) {
 // GetCatalogsByEx handles GET /api/vega-backend/v1/catalogs/:ids (External)
 func (r *restHandler) GetCatalogsByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.getCatalogs(c, caller)
 	}
-	r.getCatalogs(c, visitor)
 }
 
 // GetCatalogsByIn handles GET /api/vega-backend/in/v1/catalogs/:ids (Internal)
 func (r *restHandler) GetCatalogsByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.getCatalogs(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.getCatalogs(c, caller)
 }
 
 // getCatalogs is the shared implementation
-func (r *restHandler) getCatalogs(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) getCatalogs(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -343,29 +334,25 @@ func (r *restHandler) getCatalogs(c *gin.Context, visitor hydra.Visitor) {
 // UpdateCatalogByEx handles PUT /api/vega-backend/v1/catalogs/:id (External)
 func (r *restHandler) UpdateCatalogByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.updateCatalog(c, caller)
 	}
-	r.updateCatalog(c, visitor)
 }
 
 // UpdateCatalogByIn handles PUT /api/vega-backend/in/v1/catalogs/:id (Internal)
 func (r *restHandler) UpdateCatalogByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.updateCatalog(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.updateCatalog(c, caller)
 }
 
 // updateCatalog is the shared implementation
-func (r *restHandler) updateCatalog(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) updateCatalog(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -373,30 +360,15 @@ func (r *restHandler) updateCatalog(c *gin.Context, visitor hydra.Visitor) {
 	id := c.Param("id")
 
 	var req interfaces.CatalogRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := common.BindJSON(c.Request.Body, &req); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
-			WithErrorDetails(err.Error())
+			WithErrorDetails("invalid catalog request body")
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
 	}
 
-	if req.ID != "" && req.ID != id {
-		httpErr := httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Catalog_IDMismatch).
-			WithErrorDetails(fmt.Sprintf("path id %q != body id %q", id, req.ID))
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	req.ID = id
-
-	if err := ValidateCatalogRequest(ctx, &req); err != nil {
-		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Catalog_InternalError)
-		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
-		rest.ReplyError(c, httpErr)
-		return
-	}
-	if err := validateExpectedUpdateTime(ctx, req.ExpectedUpdateTime); err != nil {
+	if err := ValidateUpdateCatalogRequest(ctx, &req, id); err != nil {
 		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Catalog_InternalError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
@@ -432,43 +404,39 @@ func (r *restHandler) updateCatalog(c *gin.Context, visitor hydra.Visitor) {
 
 // EnableCatalogByEx handles POST /api/vega-backend/v1/catalogs/:id/enable (External)
 func (r *restHandler) EnableCatalogByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.setCatalogEnabled(c, caller, true)
 	}
-	r.setCatalogEnabled(c, visitor, true)
 }
 
 // EnableCatalogByIn handles POST /api/vega-backend/in/v1/catalogs/:id/enable (Internal)
 func (r *restHandler) EnableCatalogByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	r.setCatalogEnabled(c, visitor, true)
+	caller := visitor.GenerateVisitor(c)
+	r.setCatalogEnabled(c, caller, true)
 }
 
 // DisableCatalogByEx handles POST /api/vega-backend/v1/catalogs/:id/disable (External)
 func (r *restHandler) DisableCatalogByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.setCatalogEnabled(c, caller, false)
 	}
-	r.setCatalogEnabled(c, visitor, false)
 }
 
 // DisableCatalogByIn handles POST /api/vega-backend/in/v1/catalogs/:id/disable (Internal)
 func (r *restHandler) DisableCatalogByIn(c *gin.Context) {
-	visitor := visitor.GenerateVisitor(c)
-	r.setCatalogEnabled(c, visitor, false)
+	caller := visitor.GenerateVisitor(c)
+	r.setCatalogEnabled(c, caller, false)
 }
 
-func (r *restHandler) setCatalogEnabled(c *gin.Context, visitor hydra.Visitor, enabled bool) {
+func (r *restHandler) setCatalogEnabled(c *gin.Context, caller hydra.Visitor, enabled bool) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	id := c.Param("id")
@@ -494,29 +462,25 @@ func (r *restHandler) setCatalogEnabled(c *gin.Context, visitor hydra.Visitor, e
 // DeleteCatalogByEx handles DELETE /api/vega-backend/v1/catalogs/:id (External).
 func (r *restHandler) DeleteCatalogByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.deleteCatalog(c, caller)
 	}
-	r.deleteCatalog(c, visitor)
 }
 
 // DeleteCatalogByIn handles DELETE /api/vega-backend/in/v1/catalogs/:id (Internal).
 func (r *restHandler) DeleteCatalogByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.deleteCatalog(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.deleteCatalog(c, caller)
 }
 
 // deleteCatalog is the shared implementation.
-func (r *restHandler) deleteCatalog(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) deleteCatalog(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -575,29 +539,25 @@ func (r *restHandler) deleteCatalog(c *gin.Context, visitor hydra.Visitor) {
 // GetCatalogHealthStatusByEx handles GET /api/vega-backend/v1/catalogs/:id/health-status (External)
 func (r *restHandler) GetCatalogHealthStatusByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.getCatalogHealthStatus(c, caller)
 	}
-	r.getCatalogHealthStatus(c, visitor)
 }
 
 // GetCatalogHealthStatusByIn handles GET /api/vega-backend/in/v1/catalogs/:id/health-status (Internal)
 func (r *restHandler) GetCatalogHealthStatusByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.getCatalogHealthStatus(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.getCatalogHealthStatus(c, caller)
 }
 
 // getCatalogHealthStatus is the shared implementation
-func (r *restHandler) getCatalogHealthStatus(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) getCatalogHealthStatus(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -628,29 +588,37 @@ func (r *restHandler) getCatalogHealthStatus(c *gin.Context, visitor hydra.Visit
 
 // TestConnectionConfigByEx handles POST /api/vega-backend/v1/catalogs/test-connection (External).
 func (r *restHandler) TestConnectionConfigByEx(c *gin.Context) {
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.testConnectionConfig(c, caller)
 	}
-	r.testConnectionConfig(c, visitor)
 }
 
 // TestConnectionConfigByIn handles POST /api/vega-backend/in/v1/catalogs/test-connection (Internal).
 func (r *restHandler) TestConnectionConfigByIn(c *gin.Context) {
-	r.testConnectionConfig(c, visitor.GenerateVisitor(c))
+	caller := visitor.GenerateVisitor(c)
+	r.testConnectionConfig(c, caller)
 }
 
-func (r *restHandler) testConnectionConfig(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) testConnectionConfig(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)})
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
+
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	var req interfaces.CatalogConnectionTestRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := common.BindJSON(c.Request.Body, &req); err != nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
-			WithErrorDetails(err.Error())
+			WithErrorDetails("invalid connection-test request body")
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+		return
+	}
+	if err := ValidateCatalogConnectionTestRequest(ctx, &req); err != nil {
+		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Catalog_InternalError)
 		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 		rest.ReplyError(c, httpErr)
 		return
@@ -665,44 +633,40 @@ func (r *restHandler) testConnectionConfig(c *gin.Context, visitor hydra.Visitor
 	}
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
-	rest.ReplyOK(c, http.StatusOK, map[string]any{
+	result := map[string]any{
 		"success": status.HealthCheckStatus == interfaces.CatalogHealthStatusHealthy,
 		"message": status.HealthCheckResult,
-	})
+	}
+	rest.ReplyOK(c, http.StatusOK, result)
 }
 
 // TestConnectionByEx handles POST /api/vega-backend/v1/catalogs/:id/test-connection (External)
 func (r *restHandler) TestConnectionByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.testConnection(c, caller)
 	}
-	r.testConnection(c, visitor)
 }
 
 // TestConnectionByIn handles POST /api/vega-backend/in/v1/catalogs/:id/test-connection (Internal)
 func (r *restHandler) TestConnectionByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.testConnection(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.testConnection(c, caller)
 }
 
 // testConnection is the shared implementation
-func (r *restHandler) testConnection(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) testConnection(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
 
 	id := c.Param("id")
-
 	status, err := r.cs.TestConnection(ctx, id)
 	if err != nil {
 		httpErr := httpErrorOrInternal(ctx, err, verrors.VegaBackend_Catalog_InternalError)
@@ -728,29 +692,25 @@ func (r *restHandler) testConnection(c *gin.Context, visitor hydra.Visitor) {
 // DiscoverCatalogResourcesByEx handles POST /api/vega-backend/v1/catalogs/:id/discover (External)
 func (r *restHandler) DiscoverCatalogResourcesByEx(c *gin.Context) {
 	// External network interface: Verify token
-	visitor, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
-	if err != nil {
-		return
+	caller, err := r.verifyOAuth(i18n.GetLanguageCtx(c), c)
+	if err == nil {
+		r.discoverCatalogResources(c, caller)
 	}
-	r.discoverCatalogResources(c, visitor)
 }
 
 // DiscoverCatalogResourcesByIn handles POST /api/vega-backend/in/v1/catalogs/:id/discover (Internal)
 func (r *restHandler) DiscoverCatalogResourcesByIn(c *gin.Context) {
 	// Internal network interface: user_id is taken from the header
-	visitor := visitor.GenerateVisitor(c)
-	r.discoverCatalogResources(c, visitor)
+	caller := visitor.GenerateVisitor(c)
+	r.discoverCatalogResources(c, caller)
 }
 
 // discoverCatalogResources is the shared implementation
-func (r *restHandler) discoverCatalogResources(c *gin.Context, visitor hydra.Visitor) {
+func (r *restHandler) discoverCatalogResources(c *gin.Context, caller hydra.Visitor) {
 	ctx, span := oteltrace.StartServerSpan(c)
 	defer span.End()
 
-	accountInfo := interfaces.AccountInfo{
-		ID:   visitor.ID,
-		Type: string(visitor.Type),
-	}
+	accountInfo := interfaces.AccountInfo{ID: caller.ID, Type: string(caller.Type)}
 	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, accountInfo)
 
 	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
@@ -762,9 +722,9 @@ func (r *restHandler) discoverCatalogResources(c *gin.Context, visitor hydra.Vis
 		var req struct {
 			Strategy string `json:"strategy,omitempty"`
 		}
-		if err := c.ShouldBindJSON(&req); err != nil {
+		if err := common.BindJSON(c.Request.Body, &req); err != nil {
 			httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
-				WithErrorDetails(err.Error())
+				WithErrorDetails("invalid request body")
 			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
 			rest.ReplyError(c, httpErr)
 			return

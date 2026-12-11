@@ -15,10 +15,12 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	sb "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/sqlbuilder"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/table"
@@ -44,11 +46,7 @@ func convertValue(v any, preserveBinary bool) any {
 }
 
 // scanQueryRows 保留所选 Binary 内容，其他字节值转为字符串；总数由调用方按接口契约设置。
-func (c *MariaDBConnector) scanQueryRows(rows *sql.Rows, binaryContentColumns map[string]bool) (*interfaces.ResourceDataQueryResult, error) {
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, fmt.Errorf("failed to read result columns: %w", err)
-	}
+func (c *MariaDBConnector) scanQueryRows(rows *sql.Rows, columns []interfaces.ColumnInfo, binaryContentColumns map[string]bool) (*interfaces.ResourceDataQueryResult, error) {
 	result := &interfaces.ResourceDataQueryResult{
 		Columns: columns,
 		Entries: make([]map[string]any, 0),
@@ -66,24 +64,26 @@ func (c *MariaDBConnector) scanQueryRows(rows *sql.Rows, binaryContentColumns ma
 
 		entry := make(map[string]any)
 		for i, column := range columns {
-			entry[column] = convertValue(values[i], binaryContentColumns[column])
+			entry[column.Name] = convertValue(values[i], binaryContentColumns[column.Name])
 		}
 		result.Entries = append(result.Entries, entry)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate result rows: %w", mariadbQueryError(err))
+		return nil, fmt.Errorf("failed to iterate result rows: %w", c.ClassifyQueryError(err))
 	}
 
 	return result, nil
 }
 
-// mariadbQueryError 按源端错误码区分查询输入错误，保留驱动原因供诊断，不透传原文到 API。
-func mariadbQueryError(err error) error {
+// ClassifyQueryError 按源端错误码区分查询输入错误，并保留原始驱动错误供诊断。
+func (*MariaDBConnector) ClassifyQueryError(err error) error {
 	var driverErr *mysql.MySQLError
 	if errors.As(err, &driverErr) {
 		switch driverErr.Number {
+		case 1146: // ER_NO_SUCH_TABLE
+			return interfaces.NewSourceRelationNotFoundError(err)
 		case 1054: // ER_BAD_FIELD_ERROR
-			return interfaces.NewSourceQueryInvalidParameterError(interfaces.SourceQueryInvalidParameterUnknownColumn, err)
+			return interfaces.NewDriverUnknownColumnError(interfaces.MySQLUnknownColumn(driverErr.Message), err)
 		case 1052, 1055, 1056, 1060, 1064, 1111, 1140, 1210, 1221,
 			1222, 1241, 1271, 1473, 1582, 1583, 1584, 3028, 3029, 3065:
 			// 歧义/重复列、语法、分组、集合列数/嵌套/字符排序规则、函数参数和排序错误；不将连接或资源失效归为输入错误。
@@ -99,26 +99,21 @@ func (c *MariaDBConnector) ExecuteQuery(ctx context.Context, resource *interface
 	if err != nil {
 		return nil, err
 	}
-	rows, _, err := c.OpenSQLBuilder(ctx, query)
+	rows, columns, err := c.OpenSQLBuilder(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	result, err := c.scanQueryRows(rows, table.QueryBinaryContentColumns(resource, params))
+	result, err := c.scanQueryRows(rows, columns, table.QueryBinaryContentColumns(resource, params))
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan query rows: %w", err)
 	}
 	// COUNT 独立执行，先释放数据 Rows，兼容单连接池。
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close query rows: %w", mariadbQueryError(err))
+		return nil, fmt.Errorf("failed to close query rows: %w", c.ClassifyQueryError(err))
 	}
 	if params.NeedTotal {
-		unpaged := *query
-		unpaged.LimitPart = nil
-		unpaged.OffsetPart = 0
-		unpaged.OrderByPart = nil
-		count := sb.Select(&sb.Function{Name: "COUNT", Args: []sb.SqlNode{&sb.Star{}}}).FromSelect(&unpaged, "_resource_total")
-		text, args, err := ToSql(count)
+		text, args, err := ToSql(table.StructuredCountQuery(query))
 		if err != nil {
 			return nil, err
 		}
@@ -126,8 +121,14 @@ func (c *MariaDBConnector) ExecuteQuery(ctx context.Context, resource *interface
 		if err != nil {
 			return nil, err
 		}
-		if err := c.db.QueryRowContext(ctx, text, args...).Scan(&result.TotalCount); err != nil {
-			return nil, fmt.Errorf("failed to scan total: %w", mariadbQueryError(err))
+		var total *int64
+		if err := c.db.QueryRowContext(ctx, text, args...).Scan(&total); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			otellog.LogWarn(ctx, "Resource row count is unavailable")
+		} else {
+			result.TotalCount = total
 		}
 	}
 	table.NormalizeQueryResult(result, resource, params)
@@ -218,7 +219,7 @@ func (c *MariaDBConnector) buildSelectBuilder(resource *interfaces.Resource, par
 				switch {
 				case params.BinaryMode != nil && *params.BinaryMode == interfaces.BinaryModeContent:
 				case params.BinaryMode != nil && *params.BinaryMode == interfaces.BinaryModeMetadata:
-					expr = &sb.Function{Name: "OCTET_LENGTH", Args: []sb.SqlNode{expr}}
+					expr = &sb.BinaryLength{Expr: expr, NativeType: field.OriginalType}
 				default:
 					expr = &sb.Literal{Value: nil}
 				}
@@ -334,9 +335,9 @@ func sqlCalendarGroup(expr sb.SqlNode, unit string) (sb.SqlNode, error) {
 }
 
 // ExecuteSQLBuilder 执行已完成资源授权和来源解析的查询，在执行时生成 SQL 和参数。
-// 结果沿用 RawQueryResponse；TotalCount 是本次返回行数，API 分页和会话由调用层负责。
+// TotalCount 是本次返回行数，API 分页和会话由调用层负责。
 // SQL 服务统一消费 Builder 入口，由连接器生成源端 SQL 和参数。
-func (c *MariaDBConnector) ExecuteSQLBuilder(ctx context.Context, query *sb.SelectBuilder) (*interfaces.RawQueryResponse, error) {
+func (c *MariaDBConnector) ExecuteSQLBuilder(ctx context.Context, query *sb.SelectBuilder) (*interfaces.ResourceDataQueryResult, error) {
 	rows, columns, err := c.OpenSQLBuilder(ctx, query)
 	if err != nil {
 		return nil, err
@@ -349,12 +350,12 @@ func (c *MariaDBConnector) ExecuteSQLBuilder(ctx context.Context, query *sb.Sele
 			binaryColumns[column.Name] = true
 		}
 	}
-	result, err := c.scanQueryRows(rows, binaryColumns)
+	result, err := c.scanQueryRows(rows, columns, binaryColumns)
 	if err != nil {
-		return nil, fmt.Errorf("failed to scan SQL builder query rows: %w", mariadbQueryError(err))
+		return nil, fmt.Errorf("failed to scan SQL builder query rows: %w", c.ClassifyQueryError(err))
 	}
-	total := int64(len(result.Entries))
-	return &interfaces.RawQueryResponse{Columns: columns, Entries: result.Entries, TotalCount: &total}, nil
+	result.TotalCount = new(int64(len(result.Entries)))
+	return result, nil
 }
 
 // OpenSQLBuilder 只执行一次 SQL，不提前扫描结果；成功后 Rows 的所有权交给调用方。
@@ -362,22 +363,16 @@ func (c *MariaDBConnector) OpenSQLBuilder(ctx context.Context, query *sb.SelectB
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	text, args, err := ToSql(query)
-	if err != nil {
-		failure := interfaces.NewConditionBuildError("SQL expression is not supported by MySQL")
-		failure.Cause = err
-		return nil, nil, failure
-	}
-	args, err = sqlBuilderArguments(args)
+	statement, err := readStatement(query)
 	if err != nil {
 		return nil, nil, err
 	}
 	if err := c.Connect(ctx); err != nil {
-		return nil, nil, fmt.Errorf("failed to connect for SQL builder query: %w", mariadbQueryError(err))
+		return nil, nil, fmt.Errorf("failed to connect for SQL builder query: %w", c.ClassifyQueryError(err))
 	}
-	rows, err := c.db.QueryContext(ctx, text, args...)
+	rows, err := c.db.QueryContext(ctx, statement.Text, statement.Args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to execute SQL builder query: %w", mariadbQueryError(err))
+		return nil, nil, fmt.Errorf("failed to execute SQL builder query: %w", c.ClassifyQueryError(err))
 	}
 	transferred := false
 	defer func() {
@@ -385,21 +380,67 @@ func (c *MariaDBConnector) OpenSQLBuilder(ctx context.Context, query *sb.SelectB
 			_ = rows.Close()
 		}
 	}()
-	types, err := rows.ColumnTypes()
+	columns, err := table.DescribeSQLRows(rows, c)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to read result column types: %w", err)
-	}
-	columns := make([]interfaces.ColumnInfo, len(types))
-	names := make(map[string]bool, len(types))
-	for i, column := range types {
-		if names[column.Name()] {
-			return nil, nil, interfaces.NewConditionBuildError("query result contains duplicate column names; use explicit aliases")
-		}
-		names[column.Name()] = true
-		columns[i] = interfaces.ColumnInfo{Name: column.Name(), Type: c.MapType(column.DatabaseTypeName())}
+		return nil, nil, err
 	}
 	transferred = true
 	return rows, columns, nil
+}
+
+// OpenTableRead 以结构化查询的字段转换规则打开流式读取会话。
+func (c *MariaDBConnector) OpenTableRead(ctx context.Context, resource *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) (interfaces.QueryPageSession, error) {
+
+	query, err := c.buildSelectBuilder(resource, params)
+	if err != nil {
+		return nil, err
+	}
+	query.LimitPart = nil
+	var count *sb.SelectBuilder
+	if params.NeedTotal {
+		count = table.StructuredCountQuery(query)
+	}
+	return c.openReadSession(ctx, query, count, resource, params, 0)
+}
+
+// OpenSQLRead 为已通过只读策略校验的 Builder 查询打开流式读取会话。
+func (c *MariaDBConnector) OpenSQLRead(ctx context.Context, query, count *sb.SelectBuilder, timeout time.Duration) (interfaces.QueryPageSession, error) {
+	return c.openReadSession(ctx, query, count, nil, nil, timeout)
+}
+
+func (c *MariaDBConnector) openReadSession(ctx context.Context, query, count *sb.SelectBuilder,
+	resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams, timeout time.Duration) (interfaces.QueryPageSession, error) {
+
+	statement, err := readStatement(query)
+	if err != nil {
+		return nil, err
+	}
+	var countStatement *table.SQLStatement
+	if count != nil {
+		rendered, err := readStatement(count)
+		if err != nil {
+			return nil, err
+		}
+		countStatement = &rendered
+	}
+
+	session, err := table.OpenReadSession(ctx, c, statement, countStatement, resource, params, nil, nil, timeout)
+	return session, c.ClassifyQueryError(err)
+}
+
+func readStatement(query *sb.SelectBuilder) (table.SQLStatement, error) {
+	text, args, err := ToSql(query)
+	if err != nil {
+		failure := interfaces.NewConditionBuildError("SQL expression is not supported by MySQL")
+		failure.Cause = err
+		return table.SQLStatement{}, failure
+	}
+	args, err = sqlBuilderArguments(args)
+	if err != nil {
+		return table.SQLStatement{}, err
+	}
+	return table.SQLStatement{Text: text, Args: args}, nil
 }
 
 // render 直接分派具体节点；空指针与未知节点均返回错误。
@@ -538,6 +579,10 @@ func render(node sb.SqlNode) (string, []any, error) {
 	case *sb.Function:
 		if n != nil {
 			return functionSql(*n)
+		}
+	case *sb.BinaryLength:
+		if n != nil {
+			return functionSql(sb.Function{Name: "OCTET_LENGTH", Args: []sb.SqlNode{n.Expr}})
 		}
 	case *sb.Case:
 		if n != nil {
@@ -862,8 +907,15 @@ func sqlBuilderArguments(args []any) ([]any, error) {
 	return values, nil
 }
 
+// ScanTableReadRow 读取结构化查询的一行，并保留投影指定的二进制列。
+func (*MariaDBConnector) ScanTableReadRow(rows *sql.Rows, columns []interfaces.ColumnInfo,
+	_ map[string]*interfaces.Property, _ *string, binaryContentColumns map[string]bool) (map[string]any, error) {
+
+	return table.ScanTableReadRow(rows, columns, binaryContentColumns)
+}
+
 // ScanSQLBuilderRow reads one retained SQL row and classifies source errors.
 func (c *MariaDBConnector) ScanSQLBuilderRow(rows *sql.Rows, columns []interfaces.ColumnInfo) (map[string]any, error) {
 	row, err := table.ScanSQLRow(rows, columns)
-	return row, mariadbQueryError(err)
+	return row, c.ClassifyQueryError(err)
 }

@@ -16,8 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bytedance/sonic"
-
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
@@ -28,7 +27,16 @@ type safeClient struct {
 	http    *http.Client
 }
 
+type safeHTTPStatusError struct{ statusCode int }
+
+func (e *safeHTTPStatusError) Error() string {
+	return fmt.Sprintf("bkn-safe returned HTTP %d", e.statusCode)
+}
+
+func (e *safeHTTPStatusError) HTTPStatusCode() int { return e.statusCode }
+
 const safeHTTPTimeout = 30 * time.Second
+const maxErrorResponseDrainBytes = 64 << 10
 
 // defaultSafeMaxIdleConns keeps the connections to bkn-safe reusable under
 // load. Every resource read is authorized here, so a concurrent caller holds
@@ -63,10 +71,6 @@ func uniqueStrings(values []string) []string {
 		out = append(out, value)
 	}
 	return out
-}
-
-func (c *safeClient) checkOne(ctx context.Context, accessorID, rtype, rid, op string) (bool, error) {
-	return c.allowedAll(ctx, accessorID, rtype, rid, []string{op})
 }
 
 func (c *safeClient) allowedAll(ctx context.Context, accessorID, rtype, rid string, ops []string) (bool, error) {
@@ -144,7 +148,7 @@ func (c *safeClient) filterResources(ctx context.Context, accessorID string,
 }
 
 func (c *safeClient) do(ctx context.Context, method, path string, body, out any) error {
-	b, _ := sonic.Marshal(body)
+	b, _ := jsoncodec.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(b))
 	if err != nil {
 		return err
@@ -158,15 +162,21 @@ func (c *safeClient) do(ctx context.Context, method, path string, body, out any)
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		// 限量丢弃错误响应体以复用连接，读取失败时仍保留响应状态码。
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorResponseDrainBytes))
+		return &safeHTTPStatusError{statusCode: resp.StatusCode}
+	}
+
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read bkn-safe %s %s response: %w", method, path, err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("bkn-safe %s %s: %d: %s", method, path, resp.StatusCode, data)
-	}
 	if out != nil && len(data) > 0 {
-		return sonic.Unmarshal(data, out)
+		if err := jsoncodec.Unmarshal(data, out); err != nil {
+			return interfaces.ErrInvalidSafeResponse
+		}
 	}
 	return nil
 }

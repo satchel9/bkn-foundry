@@ -68,27 +68,33 @@ Once configured, MCP clients can discover and call these tools (your deployment 
 
 | Tool | Purpose |
 |------|---------|
-| `search_schema` | Search object / relation / action / metric schemas |
-| `get_kn_detail` | Fetch a KN's schema — `summary` skeleton, then drill down |
-| `get_object_types` / `get_relation_types` | Full definitions for given ids; `get_object_types` lists the object type index by page when given none |
-| `query_object_instance` | Query object instances with conditions |
-| `query_instance_subgraph` | Query the relation subgraph around instances |
-| `get_logic_properties_values` | Compute derived property values |
-| `get_action_info` | Get action type definition, input schema and result schema (`output_schema`) |
-| `execute_action` | Execute an action type |
-| `get_action_execution` / `list_action_executions` | Action execution status and history |
-| `search_capabilities` | Rank every capability the network mounted — Skills, Function tools, API tools and MCP tools — in one space |
-| `list_knowledge_networks` | List knowledge networks |
 | `bkn_start_interaction` / `bkn_finish_interaction` | Session lifecycle (business traceability) |
+| `list_knowledge_networks` | List knowledge networks |
+| `get_kn_detail` | Fetch a KN's schema — `summary` skeleton, then drill down |
+| `search_schema` | Search object / relation schemas |
+| `get_object_types` / `get_relation_types` | Full definitions for given ids; with no ids, list the index by page |
+| `search_instance` | Recall instances from one natural-language question, with the trimmed object types needed to read them |
+| `query_object_instance` | Query object instances with conditions |
+| `query_instance_subgraph` | Query the relation subgraph around instances along known paths |
+| `explore_subgraph` | Explore what an object type connects to by direction and hop count, without knowing the path |
+| `get_logic_properties_values` | Compute derived (Cypher-backed) property values |
+| `run_cypher` | Query in Cypher over object type and relation type names; suited to aggregation, ranking and multi-hop questions |
+| `search_native_tools` / `describe_native_tool` / `execute_native_tool` | On-demand gateway, offered only on the compact entry `/mcp-compact` |
+
+The input, output and intended use of every tool are described in the "工具目录" (tool catalog) section of the API reference [Context Loader · MCP service API](../../../docs/api/context-loader/mcp.yaml).
+
+**Compact entry**: `https://<access-address>/api/agent-retrieval/v1/mcp-compact` is a second MCP endpoint with the same authentication, managed session and tool semantics as `/mcp`, meant for hosts that send every tool definition with each model call. It publishes 12 tools: the two lifecycle tools; seven query tools — `list_knowledge_networks`, `get_kn_detail`, `search_schema`, `search_instance`, `query_object_instance`, `run_cypher` and `query_instance_subgraph`; and the three gateway tools. The other tools are left out of `tools/list`: find one with `search_native_tools`, then run it by name with `execute_native_tool`. The results of the seven query tools open with a short guide: how many rows, whether all of them are shown (`output_coverage`), whether they cover all the data (`data_coverage`), and, when another page certainly exists, the arguments of the next call, ready to copy.
 
 `run_sql`, `list_resources` and `describe_resource` have been removed, from MCP and from REST
 (`POST /kn/run_sql` and the other two now answer 404): they answered with physical columns
 under the caller's own data-resource grants, outside the property-level rules the knowledge
-network applies. Aggregate with `run_cypher`; read a modelled figure with `query_metric`.
+network applies. Aggregate with `run_cypher`.
 
-On a knowledge network of more than 200 object types or more than 600 relation types, `get_kn_detail` answers with its navigation shell: the concept groups, a count per concept kind and a `notice`, with the three concept arrays null (`detail_level=full` included). The full schema of such a network runs past a megabyte, which no model can read; at that size narrow to 1-3 concept groups first, then fetch concepts with `search_schema`. When the network defines no concept groups, the notice points straight at `search_schema`. To walk every object type of such a network instead, call `get_object_types` with no `ids` to list the object type index (id/name/comment, 50 per page; the response carries `total_count` and `next_offset`), then name the ids you want.
+On a knowledge network of more than 200 object types or more than 600 relation types, `get_kn_detail` answers with its navigation shell: the concept groups, a count per concept kind and a `notice`, with the two concept arrays null (`detail_level=full` included). The full schema of such a network runs past a megabyte, which no model can read; at that size narrow to 1-3 concept groups first, then fetch concepts with `search_schema`. When the network defines no concept groups, the notice points straight at `search_schema`. To walk every object type of such a network instead, call `get_object_types` with no `ids` to list the object type index (id/name/comment, 50 per page; the response carries `total_count` and `next_offset`), then name the ids you want.
 
-Every tool call requires `kn_id` (knowledge network ID). Use `openbkn bkn list` to find it.
+On MCP, `search_schema` gives a wide object type (more than 20 data properties) only the properties that bear on the question: up to 12 chosen by meaning, plus the primary keys. The names it leaves out are in `omitted_data_properties` and the full count is in `data_properties_total`; fetch any of them with `get_object_types`, passing both `ids` and `fields` (a list of property names). Pass `field_scope=all` for every property; the REST endpoint defaults to `all`. The relevant properties are found through field records in the concept index; until the index holds those records, every property is returned as before. Choosing by meaning needs the default small model. Without it the search matches words only and misses most properties a question means but does not name, so only an object type with more than 100 data properties is narrowed. 20, 12 and 100 are defaults; a deployment sets them in the Context Loader configuration as `concept_search_config.wide_object_type_properties`, `relevant_properties_per_object_type` and `wide_object_type_properties_without_vectors`.
+
+Every tool except `list_knowledge_networks`, the lifecycle tools and the gateway tools requires `kn_id` (knowledge network ID). Use `openbkn bkn list` to find it.
 
 For a managed session, call `bkn_start_interaction` first: use `conversation_mode=new` without
 `conversation_id` when there is no current Conversation; use `conversation_mode=continue` with
@@ -169,7 +175,7 @@ openbkn context query-instance-subgraph <kn-id> --args '{
 }'
 ```
 
-### Logic properties, actions, skills
+### Logic properties
 
 ```bash
 # Computed / derived property values
@@ -179,16 +185,6 @@ openbkn context get-logic-properties <kn-id> --args '{
   "_instance_identities": [{"...": "copied verbatim from _instance_identity in a query result"}],
   "properties": ["days_overdue"]
 }'
-
-# Tool definition and parameter schema for one action type (at_id is required —
-# get it from search_schema / get_kn_detail first)
-openbkn context get-action-info <kn-id> --args '{
-  "at_id": "at_escalate",
-  "_instance_identities": [{"...": "copied verbatim from _instance_identity in a query result"}]
-}'
-
-# Skills bound to an object type
-openbkn context find-skills <kn-id> ot_orders --top-k 5
 ```
 
 ### Calling any tool
@@ -197,11 +193,6 @@ The catalog grows between releases and the CLI does not wrap every tool. `tool-c
 
 ```bash
 openbkn context tool-call <kn-id> run_cypher --args '{"query":"MATCH (o:orders) RETURN count(*) AS n"}'
-openbkn context tool-call <kn-id> execute_action --args '{
-  "at_id": "at_escalate",
-  "_instance_identities": [{"...": "as above"}],
-  "dynamic_params": {}
-}'
 openbkn context call-method <kn-id> tools/list
 ```
 
@@ -236,12 +227,6 @@ openbkn context query-instance-subgraph "$KN" --args '{
       "target_object_type_id": "ot_customer"
     }]
   }]
-}'
-
-# 5. Check what can be done to it
-openbkn context get-action-info "$KN" --args '{
-  "at_id": "at_escalate",
-  "_instance_identities": [{"...": "from step 3's _instance_identity"}]
 }'
 ```
 
@@ -288,7 +273,7 @@ const subgraph = await bkn.context.queryInstanceSubgraph(knId, {
   }],
 });
 
-// Logic properties and actions
+// Logic properties
 // _instance_identities must be copied verbatim from the previous result's
 // _instance_identity field — never hand-written
 const logic = await bkn.context.logicProperties(knId, {
@@ -297,13 +282,6 @@ const logic = await bkn.context.logicProperties(knId, {
   _instance_identities: instances.map((r: any) => r._instance_identity),
   properties: ['days_overdue'],
 });
-const actions = await bkn.context.actionInfo(knId, {
-  at_id: 'at_escalate',
-  _instance_identities: instances.map((r: any) => r._instance_identity),
-});
-
-// Skills
-const skills = await bkn.context.findSkills(knId, 'ot_orders', 5);
 
 // Anything not wrapped: call the tool by name
 const counted = await bkn.context.toolCall(knId, 'run_cypher', {
@@ -390,16 +368,6 @@ curl -sk -X POST "https://<access-address>/api/agent-retrieval/v1/kn/logic-prope
     "_instance_identities": [{"...": "copied from _instance_identity in a query result"}],
     "properties": ["days_overdue"]
   }'
-
-# Action info
-curl -sk -X POST "https://<access-address>/api/agent-retrieval/v1/kn/get_action_info" \
-  -H "Authorization: Bearer $(openbkn auth token)" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "kn_id": "kn-001",
-    "at_id": "at_escalate",
-    "_instance_identities": [{"...": "copied from _instance_identity in a query result"}]
-  }'
 ```
 
 ---
@@ -414,5 +382,4 @@ curl -sk -X POST "https://<access-address>/api/agent-retrieval/v1/kn/get_action_
 | `openbkn query-object-instance <kn_id> <ot_id> <id>` | `openbkn context query-object-instance <kn-id> --args '<json>'` |
 | `openbkn query-instance-subgraph <kn_id> <ot_id> <id>` | `openbkn context query-instance-subgraph <kn-id> --args '<json>'` |
 | `openbkn get-logic-properties <kn_id> <ot_id> <id>` | `openbkn context get-logic-properties <kn-id> --args '<json>'` |
-| `openbkn get-action-info <kn_id> <action_id>` | `openbkn context get-action-info <kn-id> --args '<json>'` |
 | `openbkn config set/use` (CLI profiles) | `openbkn auth login` / `openbkn auth use` / `openbkn auth list` |

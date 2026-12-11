@@ -7,16 +7,31 @@
 package interfaces
 
 const (
+	// ResourceCategoryDataset is a resource whose data lives in its managed local index.
+	ResourceCategoryDataset = "dataset"
+
 	ResourceLocalIndexStatusAvailable = "available"
-	// ResourceLocalIndexStatusUnavailable means the managed index behind the resource cannot serve
-	// anything. Vega sets it when a schema update is classified as build-related, which also clears
-	// the index name: the row survives, the index behind it does not.
+	// ResourceLocalIndexStatusReadOnly means the published index can serve queries while a full rebuild is pending.
+	ResourceLocalIndexStatusReadOnly = "readonly"
+	// ResourceLocalIndexStatusStale means the published index is incompatible with the current resource configuration.
+	ResourceLocalIndexStatusStale = "stale"
+	// ResourceLocalIndexStatusUnavailable means the resource has no available managed index.
 	ResourceLocalIndexStatusUnavailable = "unavailable"
 
 	FieldFeatureType_Keyword  = "keyword"
 	FieldFeatureType_Fulltext = "fulltext"
 	FieldFeatureType_Vector   = "vector"
 )
+
+// VegaResourceQueryParameterError carries a public Vega validation detail separately
+// from the error string used by existing resource-query callers.
+type VegaResourceQueryParameterError struct {
+	PublicDetails string
+}
+
+func (*VegaResourceQueryParameterError) Error() string {
+	return "QueryDatasetData returned HTTP 400"
+}
 
 // Property represents a field definition in vega-backend schema.
 type Property struct {
@@ -26,6 +41,10 @@ type Property struct {
 	OriginalName string            `json:"original_name"`
 	Description  string            `json:"description"`
 	Features     []PropertyFeature `json:"features,omitempty"`
+	// Filterable is whether the resource data API accepts a condition on the field itself.
+	// vega-backend resolves a missing switch from the field type before returning a resource,
+	// so nil only means an older vega-backend that does not send it.
+	Filterable *bool `json:"filterable,omitempty"`
 }
 
 // PropertyFeature represents a field feature (keyword, fulltext, vector).
@@ -73,7 +92,7 @@ type VegaResource struct {
 	Category         string                   `json:"category"`
 	Builtin          bool                     `json:"built_in"`
 	SchemaDefinition []*Property              `json:"schema_definition,omitempty"`
-	IndexConfig      *VegaResourceIndexConfig `json:"index_config,omitempty"`
+	IndexConfig      *VegaResourceIndexConfig `json:"index_config,omitzero"`
 	// LocalIndexName names the managed index behind the resource. An empty value means there is
 	// none: the dataset row exists but accepts no writes.
 	LocalIndexName string `json:"index_name,omitempty"`
@@ -111,15 +130,15 @@ type ResourcesListResponse struct {
 // DatasetQueryResponse represents dataset query response.
 type DatasetQueryResponse struct {
 	Entries    []map[string]any          `json:"entries"`
-	TotalCount int64                     `json:"total_count"`
-	Paging     *ResourceDataPagingResult `json:"paging,omitempty"`
+	TotalCount *int64                    `json:"total_count,omitempty"`
+	Paging     *ResourceDataPagingResult `json:"paging,omitzero"`
 }
 
 type ResourceDataPagingRequest struct {
 	Mode         string `json:"mode,omitempty"`
-	Offset       int    `json:"offset,omitempty"`
-	Limit        int    `json:"limit,omitempty"`
-	KeepAliveSec int    `json:"keep_alive_sec,omitempty"`
+	Offset       int    `json:"offset,omitzero"`
+	Limit        int    `json:"limit,omitzero"`
+	KeepAliveSec int    `json:"keep_alive_sec,omitzero"`
 	Cursor       string `json:"cursor,omitempty"`
 }
 
@@ -131,8 +150,8 @@ type ResourceDataPagingResult struct {
 // ResourceDataQueryParams represents resource data query parameters.
 type ResourceDataQueryParams struct {
 	FilterCondition map[string]any            `json:"filter_condition,omitempty"`
-	Paging          ResourceDataPagingRequest `json:"paging,omitempty"`
-	NeedTotal       bool                      `json:"need_total,omitempty"`
+	Paging          ResourceDataPagingRequest `json:"paging"`
+	NeedTotal       bool                      `json:"need_total,omitzero"`
 	Sort            []*SortParams             `json:"sort,omitempty"`
 	OutputFields    []string                  `json:"output_fields,omitempty"`
 	// IgnoreLocalIndex reads a table resource from its data source even when

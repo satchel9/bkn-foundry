@@ -10,31 +10,88 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestDecodePreciseJSONPreservesLargeInteger(t *testing.T) {
-	var target map[string]any
-	if err := DecodePreciseJSON(strings.NewReader(`{"value":110101199001152345}`), &target); err != nil {
-		t.Fatalf("DecodePreciseJSON() error = %v", err)
+func TestJSONNumbersEqual(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		left, right any
+		equal       bool
+	}{
+		{"numeric representations", map[string]any{"value": json.Number("1.0")}, map[string]any{"value": float64(1)}, true},
+		{"large exact integer", json.Number("9007199254740993"), json.Number("9007199254740992"), false},
+		{"exact decimal", json.Number("9007199254740993.123456789"), json.Number("9007199254740993.123456788"), false},
+		{"large equivalent positive exponents", json.Number("1e1000002"), json.Number("10e1000001"), true},
+		{"large equivalent negative exponents", json.Number("-100e-1000004"), json.Number("-1e-1000002"), true},
+		{"equivalent exponents beyond int64", json.Number("1e9223372036854775808"), json.Number("10e9223372036854775807"), true},
+		{"distinct large exponents", json.Number("1e1000002"), json.Number("1e1000003"), false},
+		{"zero with a large exponent", json.Number("-0.0e9223372036854775808"), 0, true},
+		{"text is not numeric", "1", json.Number("1"), false},
+		{"null remains null", map[string]any{"value": nil}, map[string]any{"value": nil}, true},
+		{"nil map matches empty object", map[string]any(nil), map[string]any{}, true},
+		{"nil slice matches empty array", []any(nil), []any{}, true},
+		{"explicit null differs from an empty object", map[string]any{"value": nil}, map[string]any{"value": map[string]any{}}, false},
+		{"array order remains significant", []int{1, 2}, []int{2, 1}, false},
+		{"unencodable value", make(chan int), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.equal, JSONNumbersEqual(tc.left, tc.right)) })
 	}
-	if got, ok := target["value"].(json.Number); !ok || got.String() != "110101199001152345" {
-		t.Fatalf("value = %#v, want json.Number preserving literal", target["value"])
+	input := map[string]any{"value": json.Number("1.0")}
+	assert.True(t, JSONNumbersEqual(input, map[string]any{"value": 1}))
+	assert.Equal(t, json.Number("1.0"), input["value"], "comparison must preserve caller-owned JSON")
+}
+
+func TestBindJSON(t *testing.T) {
+	type request struct {
+		Name  string `json:"name" binding:"required"`
+		Value any    `json:"value"`
 	}
+	t.Run("preserves escaped strings and exact numbers", func(t *testing.T) {
+		var target request
+		require.NoError(t, BindJSON(strings.NewReader(`{"name":"night\tly","value":9007199254740993}`), &target))
+		assert.Equal(t, "night\tly", target.Name)
+		assert.Equal(t, json.Number("9007199254740993"), target.Value)
+	})
+	t.Run("rejects unescaped control characters", func(t *testing.T) {
+		var target request
+		require.Error(t, BindJSON(strings.NewReader("{\"name\":\"night\tly\"}"), &target))
+	})
+	t.Run("validates required fields", func(t *testing.T) {
+		var target request
+		require.Error(t, BindJSON(strings.NewReader(`{"value":1}`), &target))
+	})
 }
 
 func TestJSONNumberConversions(t *testing.T) {
-	integer, ok := NumberAsInt64(json.Number("9007199254740993"))
-	if !ok || integer != 9007199254740993 {
-		t.Fatalf("NumberAsInt64() = %d, %v", integer, ok)
+	for _, tc := range []struct {
+		literal json.Number
+		want    int64
+	}{
+		{"30", 30},
+		{"9007199254740993", 9007199254740993},
+		{"9223372036854775807", math.MaxInt64},
+		{"-9223372036854775808", math.MinInt64},
+		{"-0", 0},
+	} {
+		t.Run(string(tc.literal), func(t *testing.T) {
+			got, ok := NumberAsInt64(tc.literal)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, got)
+		})
 	}
-	integer, ok = NumberAsInt64(json.Number("42.0"))
-	if !ok || integer != 42 {
-		t.Fatalf("NumberAsInt64(decimal integer) = %d, %v", integer, ok)
-	}
-	if _, ok = NumberAsInt64(json.Number("42.5")); ok {
-		t.Fatal("NumberAsInt64() accepted a fractional number")
+	for _, literal := range []json.Number{
+		"30.0", "30.000", "-0.0", "9223372036854775807.0", "-9223372036854775808.0",
+		"3e1", "300e-1", "30.0E0", "0e0", "42.5", "30.000000000000000001",
+		"1e-1000002", "1e1000002", "9223372036854775808", "-9223372036854775809", "30.", "030.0", "invalid",
+	} {
+		t.Run(string(literal), func(t *testing.T) {
+			got, ok := NumberAsInt64(literal)
+			assert.False(t, ok)
+			assert.Zero(t, got)
+		})
 	}
 	floating, ok := NumberAsFloat64(json.Number("0.25"))
 	if !ok || floating != 0.25 {
@@ -43,7 +100,7 @@ func TestJSONNumberConversions(t *testing.T) {
 	if _, ok = NumberAsFloat64(json.Number("invalid")); ok {
 		t.Fatal("NumberAsFloat64() accepted an invalid number")
 	}
-	if _, ok = NumberAsInt64(math.Inf(1)); ok {
+	if _, ok := NumberAsInt64(math.Inf(1)); ok {
 		t.Fatal("NumberAsInt64() accepted infinity")
 	}
 }
@@ -78,8 +135,8 @@ func TestJSONQueryValueText(t *testing.T) {
 			case map[string]any, []any:
 				require.IsType(t, "", got)
 				var actual, expected any
-				require.NoError(t, UnmarshalPreciseJSON([]byte(got.(string)), &actual))
-				require.NoError(t, UnmarshalPreciseJSON([]byte(tc.want.(string)), &expected))
+				require.NoError(t, jsoncodec.Unmarshal([]byte(got.(string)), &actual))
+				require.NoError(t, jsoncodec.Unmarshal([]byte(tc.want.(string)), &expected))
 				assert.Equal(t, expected, actual)
 				assert.Contains(t, got, "<>&")
 			default:

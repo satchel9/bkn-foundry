@@ -26,6 +26,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 	attr "go.opentelemetry.io/otel/attribute"
 
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
@@ -202,8 +203,15 @@ func (r *restHandler) ListOverviewGraph(c *gin.Context, caller hydra.Visitor) {
 			WithErrorDetails("cursor cannot be combined with focus_object_type_id"))
 		return
 	}
-	result, err := r.kns.ListOverviewGraph(ctx, c.Param("kn_id"), interfaces.OverviewGraphQuery{
-		Branch:            c.DefaultQuery("branch", interfaces.MAIN_BRANCH),
+	// The version kn_version selects, as every definition read: the draft on screen shows its own
+	// object and relation types, not the running version's.
+	knID := c.Param("kn_id")
+	branch, ok := r.readBranch(&ctx, c, knID)
+	if !ok {
+		return
+	}
+	result, err := r.kns.ListOverviewGraph(ctx, knID, interfaces.OverviewGraphQuery{
+		Branch:            branch,
 		NodeLimit:         nodeLimit,
 		EdgeLimit:         edgeLimit,
 		Cursor:            c.Query("cursor"),
@@ -212,10 +220,10 @@ func (r *restHandler) ListOverviewGraph(c *gin.Context, caller hydra.Visitor) {
 		ConceptGroupID:    conceptGroupID,
 	})
 	if err != nil {
-		httpErr, ok := err.(*httperrors.HTTPError)
-		if !ok {
-			httpErr = httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
-				berrors.BknBackend_KnowledgeNetwork_InternalError).WithErrorDetails(err.Error())
+		var httpErr *httperrors.HTTPError
+		if !errors.As(err, &httpErr) || httpErr == nil {
+			common.LogSafeError(ctx, "List overview graph failed", err)
+			httpErr = httperrors.NewHTTPError(ctx, http.StatusInternalServerError, berrors.BknBackend_KnowledgeNetwork_InternalError)
 		}
 		rest.ReplyError(c, httpErr)
 		return
@@ -950,6 +958,9 @@ func (r *restHandler) ListAuthorizationResources(c *gin.Context) {
 		}
 		total, err = count, listErr
 	case "action_type":
+		if r.ats == nil || !r.dynamicModelAvailable() {
+			break
+		}
 		items, count, listErr := r.ats.ListActionTypeSummaries(ctx, interfaces.ActionTypesQueryParams{PaginationQueryParameters: page, NamePattern: name, Branch: interfaces.MAIN_BRANCH, KNID: parentID})
 		for _, item := range items {
 			entries = append(entries, &interfaces.AuthorizationResource{ID: parentID + "/" + item.ATID, Name: item.ATName})
@@ -1180,7 +1191,7 @@ func (r *restHandler) GetKN(c *gin.Context, visitor hydra.Visitor) {
 		return
 	}
 
-	if r.kvs != nil && mode != interfaces.Mode_Export {
+	if r.kvs != nil && mode != interfaces.Mode_Export && (r.versioningEntitled == nil || r.versioningEntitled()) {
 		view, err := r.kvs.GetState(ctx, knID)
 		if err != nil {
 			replyKNVersionError(c, err)
@@ -1297,7 +1308,7 @@ func (r *restHandler) GetRelationTypePaths(c *gin.Context, visitor hydra.Visitor
 	}
 
 	// The path length defaults to one hop and supports up to three hops.
-	err = ValidateRelationTypePathsQuery(ctx, &query)
+	err = logics.ValidateRelationTypePathsQuery(ctx, &query)
 	if err != nil {
 		httpErr := err.(*httperrors.HTTPError)
 

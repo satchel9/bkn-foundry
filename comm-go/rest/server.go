@@ -7,15 +7,17 @@
 package rest
 
 import (
+	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"net/http"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/gin-gonic/gin"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 )
 
@@ -34,7 +36,7 @@ func ReplyOK(c *gin.Context, statusCode int, body interface{}) {
 	)
 
 	if body != nil {
-		bodyStr, err = sonic.MarshalString(body)
+		bodyStr, err = jsoncodec.MarshalString(body)
 		if err != nil {
 			logger.Error("response JSON encoding failed")
 			httpErr := httperrors.NewHTTPError(i18n.GetLanguageCtx(c), http.StatusInternalServerError, httperrors.PublicError_InternalServerError)
@@ -52,20 +54,34 @@ func ReplyOkWithHeaders(c *gin.Context, statusCode int, body interface{}, header
 	ReplyOK(c, statusCode, body)
 }
 
-// ReplyError writes an error response.
+// ReplyError writes an error response. Use HTTPError for explicitly public details.
 func ReplyError(c *gin.Context, err error) {
 	var httpErr *httperrors.HTTPError
 	if !errors.As(err, &httpErr) || httpErr == nil {
-		// Preserve the original error text in the public internal-error response.
-		logger.Errorf("unhandled response error: %v", err)
 		httpErr = httperrors.NewHTTPError(i18n.GetLanguageCtx(c), http.StatusInternalServerError, httperrors.PublicError_InternalServerError)
-		httpErr = httpErr.WithErrorDetails(err.Error())
+		var baseErr *httperrors.BaseError
+		if errors.As(err, &baseErr) && baseErr != nil {
+			// BaseError.Error is diagnostic text, which may contain internal causes.
+			logger.Errorf("unhandled response error: error_code=%s", baseErr.ErrorCode)
+			httpErr.WithErrorDetails(baseErr.ErrorCode)
+		} else {
+			// Unclassified error text may already contain internal diagnostics.
+			logger.Errorf("unhandled response error: %v", err)
+		}
 	}
 	renderErr := httpErr.Render()
 	if renderErr != nil {
 		logger.Errorf("localized error rendering failed: %v", renderErr)
 	}
-	body, encodeErr := sonic.Marshal(httpErr.BaseError)
+	body, encodeErr := jsoncodec.Marshal(httpErr.BaseError)
+	if encodeErr != nil {
+		// Keep the original business error when its details use a legacy JSON representation.
+		body, encodeErr = jsoncodec.Marshal(httpErr.BaseError,
+			json.ReportErrorsWithLegacySemantics(true),
+			json.FormatDurationAsNano(true),
+			jsontext.AllowInvalidUTF8(true),
+		)
+	}
 	if encodeErr != nil {
 		logger.Errorf("error response JSON encoding failed: error_code=%s", httpErr.ErrorCode)
 		ctx := i18n.WithLanguage(c.Request.Context(), httpErr.Lang)
@@ -75,7 +91,7 @@ func ReplyError(c *gin.Context, err error) {
 			logger.Errorf("localized error rendering failed: %v", renderErr)
 		}
 		// This fresh DTO contains only strings, so it cannot retain the failed data.
-		body, encodeErr = sonic.Marshal(httpErr.BaseError)
+		body, encodeErr = jsoncodec.Marshal(httpErr.BaseError)
 		if encodeErr != nil {
 			logger.Error("public error JSON encoding failed")
 			body = []byte(`{"error_code":"Public.InternalServerError","description":"","error_details":""}`)

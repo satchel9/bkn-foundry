@@ -18,6 +18,7 @@ package risk_type
 import (
 	"context"
 	"errors"
+	"net/http"
 	"reflect"
 	"testing"
 
@@ -70,8 +71,8 @@ func TestRiskTypeServiceCreateRiskTypesUsesBatchAccess(t *testing.T) {
 				{ResourceID: "kn-1/risk-1", ParentID: "kn-1"},
 				{ResourceID: "kn-1/risk-2", ParentID: "kn-1"},
 			}).Return(nil)
-		vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).
-			Return(nil).Times(2)
+		vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(2)).
+			Return(nil)
 		dbMock.ExpectCommit()
 
 		ids, err := service.CreateRiskTypes(ctx, nil, riskTypes, interfaces.ImportMode_Normal)
@@ -100,8 +101,8 @@ func TestRiskTypeServiceCreateRiskTypesUsesBatchAccess(t *testing.T) {
 		ps.EXPECT().UpsertResourceParents(gomock.Any(), interfaces.RESOURCE_TYPE_RISK_TYPE,
 			interfaces.RESOURCE_TYPE_KN, []interfaces.PermissionResourceParent{}).Return(nil)
 		rta.EXPECT().UpdateRiskTypes(gomock.Any(), gomock.Any(), riskTypes).Return(nil)
-		vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).
-			Return(nil).Times(2)
+		vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(2)).
+			Return(nil)
 		dbMock.ExpectCommit()
 
 		ids, err := service.CreateRiskTypes(ctx, nil, riskTypes, interfaces.ImportMode_Overwrite)
@@ -217,7 +218,7 @@ func TestRiskTypeServiceCreateRiskTypesResourceParentLifecycle(t *testing.T) {
 		rta.EXPECT().CreateRiskType(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 		ps.EXPECT().UpsertResourceParents(gomock.Any(), interfaces.RESOURCE_TYPE_RISK_TYPE,
 			interfaces.RESOURCE_TYPE_KN, parentItems).Return(nil)
-		vbs.EXPECT().WriteDatasetDocument(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any(), gomock.Any()).Return(nil)
+		vbs.EXPECT().WriteConceptDatasetDocuments(gomock.Any(), gomock.Len(1)).Return(nil)
 		dbMock.ExpectCommit().WillReturnError(commitErr)
 		ps.EXPECT().DeleteResourceParents(gomock.Any(), interfaces.RESOURCE_TYPE_RISK_TYPE,
 			[]string{"kn-1/risk-1"}).Return(nil)
@@ -258,8 +259,37 @@ func TestRiskTypeServiceDeleteRiskTypesAuthorizationCleanup(t *testing.T) {
 			[]string{interfaces.OPERATION_TYPE_DELETE}).Return(nil)
 		rta.EXPECT().DeleteRiskTypesByIDs(gomock.Any(), gomock.Any(), "kn-1", interfaces.MAIN_BRANCH,
 			[]string{"risk-1"}).Return(int64(1), nil)
-		vbs.EXPECT().DeleteDatasetDocumentByID(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).Return(nil)
+		vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).Return(nil)
 	}
+
+	t.Run("returns an HTTPError when Vega answers the concept document delete with a plain error", func(t *testing.T) {
+		service, dbMock, rta, ps, vbs := newService(t)
+		dbMock.ExpectBegin()
+		rta.EXPECT().CheckRiskTypeExistByID(gomock.Any(), "kn-1", interfaces.MAIN_BRANCH, "risk-1").
+			Return("Risk 1", true, nil)
+		ps.EXPECT().CheckPermission(gomock.Any(),
+			interfaces.PermissionResource{Type: interfaces.RESOURCE_TYPE_RISK_TYPE, ID: "kn-1/risk-1"},
+			[]string{interfaces.OPERATION_TYPE_DELETE}).Return(nil)
+		rta.EXPECT().DeleteRiskTypesByIDs(gomock.Any(), gomock.Any(), "kn-1", interfaces.MAIN_BRANCH,
+			[]string{"risk-1"}).Return(int64(1), nil)
+		vbs.EXPECT().DeleteConceptDatasetDocumentByID(gomock.Any(), gomock.Any()).
+			Return(errors.New("DeleteDatasetDocumentByID returned HTTP 500"))
+		dbMock.ExpectRollback()
+
+		err := service.DeleteRiskTypesByIDs(context.Background(), nil, "kn-1", interfaces.MAIN_BRANCH,
+			[]string{"risk-1"})
+		httpErr, ok := err.(*httperrors.HTTPError)
+		if !ok {
+			t.Fatalf("DeleteRiskTypesByIDs() error = %T %v, want *httperrors.HTTPError", err, err)
+		}
+		if httpErr.HTTPCode != http.StatusInternalServerError || httpErr.BaseError.ErrorCode != berrors.BknBackend_RiskType_InternalError {
+			t.Fatalf("DeleteRiskTypesByIDs() error = %d %s, want 500 %s", httpErr.HTTPCode, httpErr.BaseError.ErrorCode,
+				berrors.BknBackend_RiskType_InternalError)
+		}
+		if err := dbMock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("database expectations were not met: %v", err)
+		}
+	})
 
 	t.Run("does not clean Safe when commit fails", func(t *testing.T) {
 		service, dbMock, rta, ps, vbs := newService(t)
@@ -331,14 +361,14 @@ func TestRiskTypeServiceSearchRiskTypesContinuesDefaultCursorPaging(t *testing.T
 			}, nil)
 		nextCursor := "cursor-1"
 		gomock.InOrder(
-			vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-				DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 					So(params.Paging, ShouldResemble, interfaces.ResourceDataPagingRequest{Mode: "cursor", Limit: interfaces.ConceptQueryLimit})
 					So(params.Sort, ShouldResemble, []*interfaces.SortParams{{Field: "id", Direction: "asc"}})
 					return &interfaces.DatasetQueryResponse{Entries: fullPage, Paging: &interfaces.ResourceDataPagingResult{NextCursor: &nextCursor}}, nil
 				}),
-			vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-				DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+			vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 					So(params.Paging, ShouldResemble, interfaces.ResourceDataPagingRequest{Cursor: nextCursor})
 					return &interfaces.DatasetQueryResponse{Entries: []map[string]any{{"id": "risk-last", "name": "risk-last"}}}, nil
 				}),
@@ -373,15 +403,15 @@ func TestRiskTypeServiceSearchRiskTypesFiltersTrustedCandidatesBeforeDatasetPagi
 	}
 	nextCursor := "visible-cursor"
 	gomock.InOrder(
-		vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+		vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 				if !reflect.DeepEqual(params.FilterCondition, wantFilter) || !params.NeedTotal {
 					t.Fatalf("total query params = %#v", params)
 				}
-				return &interfaces.DatasetQueryResponse{TotalCount: 2}, nil
+				return &interfaces.DatasetQueryResponse{TotalCount: new(int64(2))}, nil
 			}),
-		vbs.EXPECT().QueryResourceData(gomock.Any(), interfaces.BKN_DATASET_ID, gomock.Any()).
-			DoAndReturn(func(_ context.Context, _ string, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
+		vbs.EXPECT().QueryConceptDatasetData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, params *interfaces.ResourceDataQueryParams) (*interfaces.DatasetQueryResponse, error) {
 				if !reflect.DeepEqual(params.FilterCondition, wantFilter) {
 					t.Fatalf("page query filter = %#v", params.FilterCondition)
 				}
@@ -398,7 +428,7 @@ func TestRiskTypeServiceSearchRiskTypesFiltersTrustedCandidatesBeforeDatasetPagi
 	if err != nil {
 		t.Fatalf("SearchRiskTypes() error = %v", err)
 	}
-	if result.TotalCount != 2 || len(result.Entries) != 1 || result.Entries[0].RTID != "risk-1" ||
+	if result.TotalCount == nil || *result.TotalCount != 2 || len(result.Entries) != 1 || result.Entries[0].RTID != "risk-1" ||
 		result.NextCursor == nil || *result.NextCursor != nextCursor {
 		t.Fatalf("SearchRiskTypes() = %#v", result)
 	}

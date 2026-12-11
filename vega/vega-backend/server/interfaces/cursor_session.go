@@ -7,8 +7,6 @@
 package interfaces
 
 import (
-	"context"
-	"database/sql"
 	"sync"
 
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/sqlbuilder"
@@ -19,26 +17,24 @@ import (
 type CursorSession struct {
 	mu sync.Mutex
 
-	ID        string
-	AccountID string
-	// QuotaOwnerID may be the trusted caller behind an internal access account.
-	// AccountID remains the authority for cursor continuation and close.
-	QuotaOwnerID string
-	CatalogID    string
-	ResourceIDs  []string
+	ID          string
+	Owner       AccountInfo
+	CatalogID   string
+	ResourceIDs []string
 
 	// Builder 通道保存结构化查询；物理名称、目标类型及版本在每次续页前复核。
-	SQLQuery             *sqlbuilder.SelectBuilder
-	SQLResourceVersions  map[string]int64
-	SQLSourceValidator   SQLQueryCursorValidator
-	SQLCatalogUpdateTime int64
-	SQLConnectorType     string
-	// Builder cursor 保留首次执行的结果集和连接，续页只继续读取。
-	SQLRows       *sql.Rows
-	SQLColumns    []ColumnInfo
-	SQLPendingRow map[string]any
-	SQLConnector  TableConnector
-	SQLCancel     context.CancelFunc
+	SQLQuery            *sqlbuilder.SelectBuilder
+	SQLResourceVersions map[string]int64
+	SQLSourceValidator  SQLQueryCursorValidator
+	CatalogUpdateTime   int64
+	ConnectorType       string
+
+	// 阅读会话保存源快照，游标只保存对会话的引用。
+	ReadSession            QueryPageSession
+	ReadConnector          Connector
+	ReadHasMore            bool
+	ReadIndexName          string
+	ReadResourceUpdateTime int64
 
 	QueryFormat     QueryFormat
 	OpenSearchQuery map[string]any
@@ -51,12 +47,15 @@ type CursorSession struct {
 	ResourceDataCategory   string
 	ResourceDataSource     *ResourceDataCursorSource
 
+	// API 页码按固定页长推进，但到达总数由实际已返回行数决定。
+	ResourceDataAPIPageMode bool
+	ResourceDataAPIRowsRead int64
+
 	PageOffset int
 	PageLimit  int
 
-	TotalCount    int64
-	HasTotalCount bool
-	NeedTotal     bool
+	TotalCount *int64
+	NeedTotal  bool
 
 	KeepAliveSec    int
 	QueryTimeoutSec int

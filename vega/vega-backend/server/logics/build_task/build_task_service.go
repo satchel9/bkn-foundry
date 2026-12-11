@@ -16,18 +16,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/build_schedule"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/catalog"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/factory"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
@@ -42,11 +44,15 @@ var (
 	btService     interfaces.BuildTaskService
 )
 
-const buildTaskDispatchBuffer = 1
+const (
+	buildTaskDispatchBuffer   = 1
+	maxBuildTaskKeyValueBytes = 4096
+)
 
 type buildTaskService struct {
 	appSetting *common.AppSetting
 	bta        interfaces.BuildTaskAccess
+	bss        interfaces.BuildScheduleService
 	cf         interfaces.ConnectorFactory
 	cs         interfaces.CatalogService
 	lim        interfaces.LocalIndexManager // When deleting a task, drop its local index. Test Injection mock
@@ -66,7 +72,7 @@ var activeBuildTaskStatuses = []string{
 // NewBuildTaskService creates a new BuildTaskService.
 func NewBuildTaskService(appSetting *common.AppSetting, rs interfaces.ResourceService) interfaces.BuildTaskService {
 	btServiceOnce.Do(func() {
-		btService = &buildTaskService{
+		taskService := &buildTaskService{
 			appSetting: appSetting,
 			bta:        logics.BTA,
 			cf:         factory.NewConnectorFactory(appSetting),
@@ -78,6 +84,9 @@ func NewBuildTaskService(appSetting *common.AppSetting, rs interfaces.ResourceSe
 
 			dispatchCh: make(chan struct{}, buildTaskDispatchBuffer),
 		}
+		// 计划执行依赖任务服务，先创建任务实例再注入，避免循环初始化单例。
+		taskService.bss = build_schedule.NewBuildScheduleService(appSetting, taskService, rs)
+		btService = taskService
 	})
 	return btService
 }
@@ -144,8 +153,8 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		span.SetStatus(codes.Error, "Invalid execute type")
 		return "", err
 	}
-	if err := validateBuildTaskKeyFields(ctx, resource); err != nil {
-		span.SetStatus(codes.Error, "Invalid primary or incremental key fields")
+	if err := validateBuildTaskKeyRequirements(ctx, resource, executeType); err != nil {
+		span.SetStatus(codes.Error, "Build key requirements not met")
 		return "", err
 	}
 	if err := validateBuildTaskDefaultFeatures(ctx, resource); err != nil {
@@ -153,10 +162,24 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		return "", err
 	}
 	if executeType == interfaces.BuildTaskExecuteTypeIncremental {
-		if err := validateIncrementalBaseline(ctx, resource); err != nil {
+		if err := validateIncrementalAdmission(ctx, resource); err != nil {
 			span.SetStatus(codes.Error, "Incremental baseline unavailable")
 			return "", err
 		}
+	}
+	if executeType == interfaces.BuildTaskExecuteTypeKeys {
+		keys, err := ValidateKeys(resource, req.Keys)
+		if err != nil {
+			return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidKeys).
+				WithErrorDetails(err.Error())
+		}
+		if !resourcelogic.HasWritableLocalIndex(resource) {
+			return "", keysIndexUnavailable(ctx)
+		}
+		req.Keys = keys
+	} else if req.Keys != nil {
+		return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidKeys).
+			WithErrorDetails("keys is only supported for execute_type=keys")
 	}
 	req.ExecuteType = executeType
 
@@ -185,9 +208,12 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		return "", err
 	}
 
-	if err := bts.rejectIfResourceHasActiveTask(ctx, resourceID, ""); err != nil {
-		span.SetStatus(codes.Error, "Resource already has active build task")
-		return "", err
+	if executeType != interfaces.BuildTaskExecuteTypeKeys {
+		scheduled := req.ScheduleID != "" && req.TriggerType == interfaces.BuildTaskTriggerScheduled
+		if err := bts.rejectIfResourceHasActiveTask(ctx, resourceID, "", scheduled); err != nil {
+			span.SetStatus(codes.Error, "Resource already has active build task")
+			return "", err
+		}
 	}
 
 	buildTask, err := bts.newBuildTaskFromCreateRequest(ctx, resource, req)
@@ -240,52 +266,91 @@ func validateBuildTaskAnalyzers(ctx context.Context, indexManager interfaces.Loc
 	return nil
 }
 
-func validateBuildTaskKeyFields(ctx context.Context, resource *interfaces.Resource) error {
+func validateBuildTaskKeyRequirements(ctx context.Context, resource *interfaces.Resource, executeType string) error {
 	if resource.IndexConfig == nil || len(resource.IndexConfig.PrimaryKeyFields) == 0 {
-		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).WithErrorDetails("build task requires at least one primary_key_fields entry")
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).
+			WithErrorDetails("build task requires at least one primary_key_fields entry")
 	}
-	if len(resource.IndexConfig.IncrementalFields) == 0 {
-		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).WithErrorDetails("build task requires at least one incremental_fields entry")
+	if executeType == interfaces.BuildTaskExecuteTypeIncremental && len(resource.IndexConfig.IncrementalFields) == 0 {
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).
+			WithErrorDetails("incremental build requires at least one incremental_fields entry")
+	}
+	err := resourcelogic.ValidateIndexConfigKeyFields(ctx, resource.SchemaDefinition, resource.IndexConfig)
+	var validationErr *httperrors.HTTPError
+	if !errors.As(err, &validationErr) {
+		return err
+	}
+	switch validationErr.ErrorCode {
+	case verrors.VegaBackend_Resource_InvalidParameter_PrimaryKeyFields:
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).
+			WithErrorDetails(validationErr.ErrorDetails)
+	case verrors.VegaBackend_Resource_InvalidParameter_IncrementalFields:
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).
+			WithErrorDetails(validationErr.ErrorDetails)
+	default:
+		return err
+	}
+}
+
+// ValidateKeys validates complete primary keys and keeps the first occurrence of each tuple.
+func ValidateKeys(resource *interfaces.Resource, keys []map[string]any) ([]map[string]any, error) {
+	if len(keys) == 0 || len(keys) > interfaces.MaxBuildTaskKeys {
+		return nil, fmt.Errorf("keys must contain between 1 and %d entries", interfaces.MaxBuildTaskKeys)
+	}
+	if resource == nil || resource.IndexConfig == nil || len(resource.IndexConfig.PrimaryKeyFields) == 0 {
+		return nil, fmt.Errorf("resource primary_key_fields are required")
 	}
 
-	schemaFields := make(map[string]*interfaces.Property, len(resource.SchemaDefinition))
-	for _, prop := range resource.SchemaDefinition {
-		if prop == nil {
+	fields := resource.IndexConfig.PrimaryKeyFields
+	schemaTypes := make(map[string]string, len(resource.SchemaDefinition))
+	for _, property := range resource.SchemaDefinition {
+		if property != nil {
+			schemaTypes[property.Name] = property.Type
+		}
+	}
+
+	validated := make([]map[string]any, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for i, key := range keys {
+		if len(key) != len(fields) {
+			return nil, fmt.Errorf("keys[%d] must contain the complete resource primary key", i)
+		}
+		tuple := make([]interfaces.KeyValue, len(fields))
+		for position, field := range fields {
+			value, found := key[field]
+			if !found || value == nil {
+				return nil, fmt.Errorf("keys[%d] has no value for primary key field %q", i, field)
+			}
+			if value, ok := value.(string); ok && (len(value) == 0 || len(value) > maxBuildTaskKeyValueBytes) {
+				return nil, fmt.Errorf("keys[%d] primary key field %q must contain 1 to %d bytes", i, field, maxBuildTaskKeyValueBytes)
+			}
+			normalized, err := interfaces.NormalizeIndexKeyValue(value, schemaTypes[field])
+			if err != nil {
+				// 转换错误可能包含原始主键值，对外只返回失败字段。
+				return nil, fmt.Errorf("keys[%d] primary key field %q does not match the resource schema", i, field)
+			}
+			tuple[position] = interfaces.KeyValue{Key: field, Value: normalized}
+		}
+		fingerprint, err := jsoncodec.MarshalString(tuple)
+		if err != nil {
+			return nil, fmt.Errorf("could not encode keys[%d]", i)
+		}
+		if _, duplicate := seen[fingerprint]; duplicate {
 			continue
 		}
-		schemaFields[prop.Name] = prop
+		seen[fingerprint] = struct{}{}
+		canonicalKey := make(map[string]any, len(fields))
+		for _, pair := range tuple {
+			canonicalKey[pair.Key] = pair.Value
+		}
+		validated = append(validated, canonicalKey)
 	}
+	return validated, nil
+}
 
-	primaryKeys := make(map[string]struct{}, len(resource.IndexConfig.PrimaryKeyFields))
-	for _, fieldName := range resource.IndexConfig.PrimaryKeyFields {
-		prop, exists := schemaFields[fieldName]
-		if !exists {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).WithErrorDetails(fmt.Sprintf("primary_key_fields field %q is not in the resource schema", fieldName))
-		}
-		if _, duplicate := primaryKeys[fieldName]; duplicate {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).WithErrorDetails(fmt.Sprintf("primary_key_fields contains duplicate field %q", fieldName))
-		}
-		if !interfaces.IndexConfig_IsPrimaryKeyType(prop.Type) {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).WithErrorDetails(fmt.Sprintf("primary_key_fields field %q has unsupported type %q", fieldName, prop.Type))
-		}
-		primaryKeys[fieldName] = struct{}{}
-	}
-
-	incrementalKeys := make(map[string]struct{}, len(resource.IndexConfig.IncrementalFields))
-	for _, fieldName := range resource.IndexConfig.IncrementalFields {
-		prop, exists := schemaFields[fieldName]
-		if !exists {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).WithErrorDetails(fmt.Sprintf("incremental_fields field %q is not in the resource schema", fieldName))
-		}
-		if _, duplicate := incrementalKeys[fieldName]; duplicate {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).WithErrorDetails(fmt.Sprintf("incremental_fields contains duplicate field %q", fieldName))
-		}
-		if !interfaces.IndexConfig_IsIncrementalFieldType(prop.Type) {
-			return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).WithErrorDetails(fmt.Sprintf("incremental_fields field %q has unsupported type %q", fieldName, prop.Type))
-		}
-		incrementalKeys[fieldName] = struct{}{}
-	}
-	return nil
+func keysIndexUnavailable(ctx context.Context) error {
+	return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_KeysIndexUnavailable).
+		WithErrorDetails("keys build requires an available published local index; run a full build")
 }
 
 // validateConnectorBuildSchema 仅委托源端构建限制，service 不解释数据库原始类型。
@@ -332,19 +397,25 @@ func normalizeCreateBuildTaskExecuteType(ctx context.Context, req *interfaces.Cr
 	if req.ExecuteType == "" {
 		return interfaces.BuildTaskExecuteTypeFull, nil
 	}
-	if req.ExecuteType != interfaces.BuildTaskExecuteTypeIncremental && req.ExecuteType != interfaces.BuildTaskExecuteTypeFull {
+	if req.ExecuteType != interfaces.BuildTaskExecuteTypeIncremental &&
+		req.ExecuteType != interfaces.BuildTaskExecuteTypeFull &&
+		req.ExecuteType != interfaces.BuildTaskExecuteTypeKeys {
 		return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidExecuteType).
 			WithErrorDetails("Invalid execute type")
 	}
 	return req.ExecuteType, nil
 }
 
-func (bts *buildTaskService) rejectIfResourceHasActiveTask(ctx context.Context, resourceID string, excludeTaskID string) error {
-	tasks, err := bts.InternalList(ctx, interfaces.BuildTasksQueryParams{
+func (bts *buildTaskService) rejectIfResourceHasActiveTask(ctx context.Context, resourceID, excludeTaskID string, ignoreActiveKeys bool) error {
+	params := interfaces.BuildTasksQueryParams{
 		PaginationQueryParams: interfaces.PaginationQueryParams{Limit: 2},
 		ResourceID:            resourceID,
 		Statuses:              activeBuildTaskStatuses,
-	})
+	}
+	if ignoreActiveKeys {
+		params.ExcludeExecuteType = interfaces.BuildTaskExecuteTypeKeys
+	}
+	tasks, err := bts.InternalList(ctx, params)
 	if err != nil {
 		otellog.LogError(ctx, "Check active build task failed", err)
 		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_BuildTask_InternalError_GetFailed).
@@ -367,12 +438,8 @@ func (bts *buildTaskService) newBuildTaskFromCreateRequest(ctx context.Context, 
 	}
 
 	now := time.Now().UnixMilli()
-	generatedID, err := uuid.NewV7()
-	if err != nil {
-		return nil, fmt.Errorf("generate build task UUIDv7: %w", err)
-	}
 	buildTask := &interfaces.BuildTask{
-		ID:          generatedID.String(),
+		ID:          uuid.NewV7().String(),
 		ScheduleID:  req.ScheduleID,
 		TriggerType: interfaces.BuildTaskTriggerManual,
 		ResourceID:  resource.ID,
@@ -380,6 +447,8 @@ func (bts *buildTaskService) newBuildTaskFromCreateRequest(ctx context.Context, 
 		Status:      interfaces.BuildTaskStatusPending,
 		Mode:        req.Mode,
 		ExecuteType: req.ExecuteType,
+		Keys:        req.Keys,
+		TotalCount:  int64(len(req.Keys)),
 		Creator:     accountInfo,
 		CreateTime:  now,
 	}
@@ -390,14 +459,10 @@ func (bts *buildTaskService) newBuildTaskFromCreateRequest(ctx context.Context, 
 	}
 	if req.ExecuteType == interfaces.BuildTaskExecuteTypeIncremental {
 		buildTask.IndexName = resource.LocalIndexName
-	} else {
-		indexID, err := uuid.NewV7()
-		if err != nil {
-			return nil, fmt.Errorf("generate build index UUIDv7: %w", err)
-		}
-		buildTask.IndexName = fmt.Sprintf("%s-%s", interfaces.BuildIndexPrefix, indexID)
+	} else if req.ExecuteType != interfaces.BuildTaskExecuteTypeKeys {
+		buildTask.IndexName = fmt.Sprintf("%s-%s", interfaces.BuildIndexPrefix, uuid.NewV7())
 	}
-	if buildTask.IndexName == "" {
+	if buildTask.IndexName == "" && req.ExecuteType != interfaces.BuildTaskExecuteTypeKeys {
 		return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_InternalError_CreateFailed).
 			WithErrorDetails("build task target index is unavailable")
 	}
@@ -492,10 +557,18 @@ func (bts *buildTaskService) fillBuildTaskIndexSnapshot(ctx context.Context, res
 	return nil
 }
 
-func validateIncrementalBaseline(ctx context.Context, resource *interfaces.Resource) error {
-	if !resourcelogic.HasAvailableLocalIndex(resource) || resource.SyncMark == "" {
+func validateIncrementalAdmission(ctx context.Context, resource *interfaces.Resource) error {
+	if resource != nil && resource.LocalIndexStatus == interfaces.ResourceLocalIndexStatusReadOnly {
 		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_IncrementalBaselineUnavailable).
-			WithErrorDetails("incremental build requires an available local index and committed checkpoint")
+			WithErrorDetails("published local index is read-only; run a full build before starting incremental builds")
+	}
+	if !resourcelogic.HasWritableLocalIndex(resource) {
+		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_IncrementalBaselineUnavailable).
+			WithErrorDetails("incremental build requires an available published local index")
+	}
+	if resource.SyncMark == "" {
+		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_IncrementalBaselineUnavailable).
+			WithErrorDetails("incremental baseline is missing; run a full build with the current incremental_fields")
 	}
 	checkpoint, err := sync_checkpoint.DecodeBatch(resource.SyncMark)
 	if err != nil {
@@ -587,25 +660,28 @@ func (bts *buildTaskService) InternalList(ctx context.Context,
 }
 
 func (bts *buildTaskService) InternalSetProgress(ctx context.Context,
-	tx *sql.Tx, id string, progress interfaces.BuildTaskProgress) (bool, error) {
+	tx *sql.Tx, id string, progress interfaces.BuildTaskProgress, allowedStatuses []string) (bool, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "BuildTaskService.InternalSetProgress")
 	defer span.End()
 
-	return bts.bta.SetProgress(ctx, tx, id, progress, time.Now().UnixMilli())
+	return bts.bta.SetProgress(ctx, tx, id, progress, allowedStatuses, time.Now().UnixMilli())
 }
 
-func (bts *buildTaskService) InternalMarkRunning(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+func (bts *buildTaskService) InternalMarkRunning(ctx context.Context, tx *sql.Tx, id string, indexName *string) (bool, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "BuildTaskService.InternalMarkRunning")
 	defer span.End()
 
-	return bts.bta.MarkRunning(ctx, tx, id, time.Now().UnixMilli())
+	return bts.bta.MarkRunning(ctx, tx, id, indexName, time.Now().UnixMilli())
 }
 
-func (bts *buildTaskService) InternalMarkFailed(ctx context.Context, tx *sql.Tx, id, detail string) (bool, error) {
+func (bts *buildTaskService) InternalMarkFailed(ctx context.Context, tx *sql.Tx, id, detail string, allowedStatuses []string) (bool, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "BuildTaskService.InternalMarkFailed")
 	defer span.End()
 
-	return bts.bta.MarkFailed(ctx, tx, id, detail, time.Now().UnixMilli())
+	if len(allowedStatuses) == 0 {
+		allowedStatuses = activeBuildTaskStatuses
+	}
+	return bts.bta.MarkFailed(ctx, tx, id, detail, allowedStatuses, time.Now().UnixMilli())
 }
 
 func (bts *buildTaskService) InternalMarkCancelled(ctx context.Context, tx *sql.Tx, id, detail string) (bool, error) {
@@ -615,11 +691,14 @@ func (bts *buildTaskService) InternalMarkCancelled(ctx context.Context, tx *sql.
 	return bts.bta.MarkCancelled(ctx, tx, id, detail, time.Now().UnixMilli())
 }
 
-func (bts *buildTaskService) InternalMarkStopped(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+func (bts *buildTaskService) InternalMarkStopped(ctx context.Context, tx *sql.Tx, id string, allowedStatuses []string) (bool, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "BuildTaskService.InternalMarkStopped")
 	defer span.End()
 
-	return bts.bta.MarkStopped(ctx, tx, id, time.Now().UnixMilli())
+	if len(allowedStatuses) == 0 {
+		allowedStatuses = []string{interfaces.BuildTaskStatusStopping}
+	}
+	return bts.bta.MarkStopped(ctx, tx, id, allowedStatuses, time.Now().UnixMilli())
 }
 
 func (bts *buildTaskService) InternalMarkCompleted(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
@@ -629,49 +708,65 @@ func (bts *buildTaskService) InternalMarkCompleted(ctx context.Context, tx *sql.
 	return bts.bta.MarkCompleted(ctx, tx, id, time.Now().UnixMilli())
 }
 
-// PopulateBuildTaskReferences batch completion task related resources and show directory field. It only queries the current situation
-// The entity referenced by the returned task should be avoided to prevent the task list from being triggered by the front end to load the full resource/directory.
+// populateBuildTaskReferences 补齐任务当前关联的资源、目录和计划名称。
+// 补全错误统一返回，由详情调用方记录；不影响其他关联名称的补全。
 func (bts *buildTaskService) populateBuildTaskReferences(ctx context.Context, buildTasks []*interfaces.BuildTask) error {
 	if len(buildTasks) == 0 {
 		return nil
 	}
 
-	resourceIDs := make([]string, 0, len(buildTasks))
-	resourceIDSet := make(map[string]struct{}, len(buildTasks))
 	catalogIDs := make([]string, 0, len(buildTasks))
 	catalogIDSet := make(map[string]struct{}, len(buildTasks))
+	resourceIDs := make([]string, 0, len(buildTasks))
+	resourceIDSet := make(map[string]struct{}, len(buildTasks))
+	scheduleIDs := make([]string, 0, len(buildTasks))
+	scheduleIDSet := make(map[string]struct{}, len(buildTasks))
 	for _, buildTask := range buildTasks {
-		if buildTask.ResourceID != "" {
-			if _, exists := resourceIDSet[buildTask.ResourceID]; !exists {
-				resourceIDSet[buildTask.ResourceID] = struct{}{}
-				resourceIDs = append(resourceIDs, buildTask.ResourceID)
-			}
-		}
 		if buildTask.CatalogID != "" {
 			if _, exists := catalogIDSet[buildTask.CatalogID]; !exists {
 				catalogIDSet[buildTask.CatalogID] = struct{}{}
 				catalogIDs = append(catalogIDs, buildTask.CatalogID)
 			}
 		}
+		if buildTask.ResourceID != "" {
+			if _, exists := resourceIDSet[buildTask.ResourceID]; !exists {
+				resourceIDSet[buildTask.ResourceID] = struct{}{}
+				resourceIDs = append(resourceIDs, buildTask.ResourceID)
+			}
+		}
+		if buildTask.TriggerType == interfaces.BuildTaskTriggerScheduled && buildTask.ScheduleID != "" {
+			if _, exists := scheduleIDSet[buildTask.ScheduleID]; !exists {
+				scheduleIDSet[buildTask.ScheduleID] = struct{}{}
+				scheduleIDs = append(scheduleIDs, buildTask.ScheduleID)
+			}
+		}
 	}
 
 	var referenceErrors []error
+	catalogsByID, err := bts.cs.InternalGetByIDs(ctx, catalogIDs)
+	if err != nil {
+		referenceErrors = append(referenceErrors, err)
+	}
 	resourcesByID, err := bts.rs.InternalGetByIDs(ctx, resourceIDs)
 	if err != nil {
 		referenceErrors = append(referenceErrors, err)
 	}
-
-	catalogsByID, err := bts.cs.InternalGetByIDs(ctx, catalogIDs)
+	schedulesByID, err := bts.bss.InternalGetByIDs(ctx, scheduleIDs)
 	if err != nil {
 		referenceErrors = append(referenceErrors, err)
 	}
 
 	for _, buildTask := range buildTasks {
+		if catalog := catalogsByID[buildTask.CatalogID]; catalog != nil {
+			buildTask.CatalogName = catalog.Name
+		}
 		if resource := resourcesByID[buildTask.ResourceID]; resource != nil {
 			buildTask.ResourceName = resource.Name
 		}
-		if catalog := catalogsByID[buildTask.CatalogID]; catalog != nil {
-			buildTask.CatalogName = catalog.Name
+		if buildTask.TriggerType == interfaces.BuildTaskTriggerScheduled && buildTask.ScheduleID != "" {
+			if schedule := schedulesByID[buildTask.ScheduleID]; schedule != nil {
+				buildTask.ScheduleName = schedule.Name
+			}
 		}
 	}
 	return errors.Join(referenceErrors...)
@@ -823,7 +918,7 @@ func (bts *buildTaskService) Start(ctx context.Context, taskID string, reset boo
 		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_InvalidStateTransition).
 			WithErrorDetails(fmt.Sprintf("cannot start task in status: %s", buildTask.Status))
 	}
-	if strings.TrimSpace(buildTask.IndexName) == "" {
+	if buildTask.ExecuteType != interfaces.BuildTaskExecuteTypeKeys && strings.TrimSpace(buildTask.IndexName) == "" {
 		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_IndexConfigChanged).
 			WithErrorDetails("build task has no target index after upgrade; create a new build task instead")
 	}
@@ -832,15 +927,21 @@ func (bts *buildTaskService) Start(ctx context.Context, taskID string, reset boo
 			WithErrorDetails("incremental build tasks cannot be reset")
 	}
 
+	if reset && buildTask.ExecuteType == interfaces.BuildTaskExecuteTypeKeys {
+		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_InvalidExecuteType).
+			WithErrorDetails("keys tasks always retry the complete key set")
+	}
 	if !cat.Enabled {
 		span.SetStatus(codes.Error, "Catalog is disabled")
 		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Catalog_IsDisabled).
 			WithErrorDetails("catalog is disabled")
 	}
 
-	if err := bts.rejectIfResourceHasActiveTask(ctx, buildTask.ResourceID, buildTask.ID); err != nil {
-		span.SetStatus(codes.Error, "Resource already has active build task")
-		return err
+	if buildTask.ExecuteType != interfaces.BuildTaskExecuteTypeKeys {
+		if err := bts.rejectIfResourceHasActiveTask(ctx, buildTask.ResourceID, buildTask.ID, false); err != nil {
+			span.SetStatus(codes.Error, "Resource already has active build task")
+			return err
+		}
 	}
 	if err := bts.validateStartBuildTaskStillCurrent(ctx, buildTask); err != nil {
 		span.SetStatus(codes.Error, "Build task is no longer current")
@@ -890,7 +991,13 @@ func (bts *buildTaskService) validateStartBuildTaskStillCurrent(ctx context.Cont
 	if resource == nil {
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
-	if err := validateBuildTaskKeyFields(ctx, resource); err != nil {
+	if buildTask.ExecuteType == interfaces.BuildTaskExecuteTypeKeys && !resourcelogic.HasWritableLocalIndex(resource) {
+		return keysIndexUnavailable(ctx)
+	}
+	if buildTask.ExecuteType == interfaces.BuildTaskExecuteTypeIncremental && resource.LocalIndexStatus == interfaces.ResourceLocalIndexStatusReadOnly {
+		return validateIncrementalAdmission(ctx, resource)
+	}
+	if err := validateBuildTaskKeyRequirements(ctx, resource, buildTask.ExecuteType); err != nil {
 		return err
 	}
 	if err := validateBuildTaskDefaultFeatures(ctx, resource); err != nil {
@@ -918,7 +1025,13 @@ func (bts *buildTaskService) validateStartBuildTaskStillCurrent(ctx context.Cont
 			WithErrorDetails("resource index config has changed; create a new build task instead")
 	}
 	if buildTask.ExecuteType == interfaces.BuildTaskExecuteTypeIncremental {
-		return validateIncrementalBaseline(ctx, resource)
+		if err := validateIncrementalAdmission(ctx, resource); err != nil {
+			return err
+		}
+		if buildTask.IndexName != resource.LocalIndexName {
+			return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_BuildTask_IndexConfigChanged).
+				WithErrorDetails("resource published index has changed; create a new build task instead")
+		}
 	}
 	return nil
 }
@@ -960,7 +1073,7 @@ func (bts *buildTaskService) Stop(ctx context.Context, taskID string) error {
 	// When dequeuing, if the worker detects "stopped", it will skip and will not be revived for execution.
 	var updated bool
 	if buildTask.Status == interfaces.BuildTaskStatusPending {
-		updated, err = bts.bta.MarkStopped(ctx, nil, taskID, time.Now().UnixMilli())
+		updated, err = bts.bta.MarkStopped(ctx, nil, taskID, []string{interfaces.BuildTaskStatusPending}, time.Now().UnixMilli())
 	} else {
 		updated, err = bts.bta.MarkStopping(ctx, nil, taskID)
 	}

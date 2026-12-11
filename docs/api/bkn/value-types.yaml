@@ -20,7 +20,10 @@ info:
     While a data property names a value type, the value type cannot be deleted, and an update must
     keep a `base_type` the referencing properties fit. Either refusal is 409
     `BknBackend.ValueType.Referenced`, and its details list the referencing object types and
-    properties.
+    properties. To see the references before trying a change, read
+    `GET .../value-types/{vt_id}/references`, or list with `include_reference_count=true`. Both
+    read the network's object types the way the refusal does: whoever may view the network sees
+    every referencing property, whatever their object type permissions.
 
     All APIs are exposed under /api/bkn-backend/v1, require OAuth2 authentication, and default the
     branch query parameter to main. Writes are recorded in the operation audit.
@@ -60,9 +63,6 @@ paths:
               $ref: "#/components/schemas/ValueTypeCreateRequest"
       responses:
         "201":
-          headers:
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
           description: Created. Returns the IDs of the value types created or overwritten.
           content:
             application/json:
@@ -94,12 +94,12 @@ paths:
         - $ref: "#/components/parameters/Branch"
         - name: name_pattern
           in: query
-          description: Fuzzy match by name or ID. Defaults to empty.
+          description: Substring match on the name or ID. Defaults to empty.
           schema:
             type: string
         - name: tag
           in: query
-          description: Fuzzy match by tag. Defaults to empty.
+          description: Exact match by tag. Defaults to empty.
           schema:
             type: string
         - name: offset
@@ -132,17 +132,17 @@ paths:
               - asc
               - desc
             default: desc
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/KnVersion"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/DraftRevision"
+        - name: include_reference_count
+          in: query
+          description: |-
+            When true, each value type carries `reference_count`: how many data properties of the
+            network name it. Counted from one read of the network's object types for the whole
+            page. Defaults to false; a value that is not a boolean answers 400.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
-          headers:
-            X-Kn-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnVersion"
-            X-Kn-Running-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnRunningVersion"
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
           description: ok
           content:
             application/json:
@@ -164,10 +164,6 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
-        "409":
-          $ref: "../_shared/kn-version.yaml#/components/responses/ReadConflict"
-        "410":
-          $ref: "../_shared/kn-version.yaml#/components/responses/VersionPurged"
   /api/bkn-backend/v1/knowledge-networks/{kn_id}/value-types/{vt_id}:
     get:
       tags:
@@ -178,19 +174,8 @@ paths:
         - $ref: "#/components/parameters/KNID"
         - $ref: "#/components/parameters/VTID"
         - $ref: "#/components/parameters/Branch"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/KnVersion"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/DraftRevision"
       responses:
         "200":
-          headers:
-            X-Kn-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnVersion"
-            X-Kn-Running-Version:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnRunningVersion"
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
-            ETag:
-              $ref: "../_shared/kn-version.yaml#/components/headers/ETag"
           description: ok
           content:
             application/json:
@@ -202,10 +187,41 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
-        "409":
-          $ref: "../_shared/kn-version.yaml#/components/responses/ReadConflict"
-        "410":
-          $ref: "../_shared/kn-version.yaml#/components/responses/VersionPurged"
+  /api/bkn-backend/v1/knowledge-networks/{kn_id}/value-types/{vt_id}/references:
+    get:
+      tags:
+        - ValueType
+      summary: List the data properties that reference a value type
+      description: |-
+        The data properties of the network whose `constraints.value_type` names the value type, in
+        object type and property order: the list a refused delete or `base_type` change carries in
+        its error details. A value type nothing references answers an empty list. Needs
+        `view_detail` on the network; object type permissions do not narrow the list.
+      operationId: listValueTypeReferences
+      parameters:
+        - $ref: "#/components/parameters/KNID"
+        - $ref: "#/components/parameters/VTID"
+        - $ref: "#/components/parameters/Branch"
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - entries
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ValueTypeReference"
+        "401":
+          description: Unauthorized
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
     put:
       tags:
         - ValueType
@@ -218,7 +234,6 @@ paths:
         - $ref: "#/components/parameters/KNID"
         - $ref: "#/components/parameters/VTID"
         - $ref: "#/components/parameters/Branch"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/IfMatch"
       requestBody:
         required: true
         content:
@@ -227,9 +242,6 @@ paths:
               $ref: "#/components/schemas/ValueTypeInput"
       responses:
         "204":
-          headers:
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
           description: Updated
         "400":
           $ref: "#/components/responses/InvalidParameter"
@@ -241,8 +253,6 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Referenced"
-        "428":
-          $ref: "../_shared/kn-version.yaml#/components/responses/PreconditionRequired"
     delete:
       tags:
         - ValueType
@@ -252,13 +262,8 @@ paths:
         - $ref: "#/components/parameters/KNID"
         - $ref: "#/components/parameters/VTID"
         - $ref: "#/components/parameters/Branch"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/IfMatch"
-        - $ref: "../_shared/kn-version.yaml#/components/parameters/ExpectedDraftRevision"
       responses:
         "204":
-          headers:
-            X-Kn-Draft-Revision:
-              $ref: "../_shared/kn-version.yaml#/components/headers/XKnDraftRevision"
           description: Deleted
         "401":
           description: Unauthorized
@@ -268,8 +273,6 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Referenced"
-        "428":
-          $ref: "../_shared/kn-version.yaml#/components/responses/PreconditionRequired"
 components:
   securitySchemes:
     OAuth2:
@@ -323,10 +326,6 @@ components:
       description: |-
         BknBackend.ValueType.Referenced. Data properties name the value type; error_details is
         `{"reason": "...", "references": [ValueTypeReference]}`.
-
-        On a versioned network an update or delete also answers 409 `BknBackend.KNVersion.DefinitionModified`
-        when `If-Match` is stale, `BknBackend.KNVersion.DraftRevisionMismatch` when `expected_draft_revision`
-        is stale, and `BknBackend.KNVersion.VersioningDisabling` while versioning is being turned off.
       content:
         application/json:
           schema:
@@ -444,6 +443,12 @@ components:
             update_time:
               type: integer
               format: int64
+            reference_count:
+              type: integer
+              minimum: 0
+              description: |-
+                How many data properties of the network name this value type. Only in a list
+                asked with `include_reference_count=true`.
     ValueTypeCreateRequest:
       type: object
       required:

@@ -13,21 +13,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
+	"github.com/mohae/deepcopy"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
@@ -103,6 +104,26 @@ func (rs *resourceService) checkResourcePermission(ctx context.Context,
 	}, []string{op})
 }
 
+// Preview 按草稿类别选择预览实现。名称和保存版本在写入时校验。
+func (rs *resourceService) Preview(ctx context.Context, req *interfaces.ResourceRequest) (*interfaces.ResourcePreview, error) {
+	if req == nil || strings.TrimSpace(req.CatalogID) == "" {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter_CatalogID)
+	}
+	if req.Category != interfaces.ResourceCategoryLogicalView {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails("resource category does not support draft preview")
+	}
+	if req.LogicalType != interfaces.LogicalType_Query {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails("logical_type must be query for a logical view preview")
+	}
+	service := GetLogicalViewService()
+	if service == nil {
+		return nil, logicalViewServiceUnavailable(ctx)
+	}
+	return service.PreviewQueryView(ctx, req)
+}
+
 // Create creates a new Resource.
 func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Create resource")
@@ -141,28 +162,30 @@ func (rs *resourceService) Create(ctx context.Context, req *interfaces.ResourceR
 	if resourceBuiltin != parentCatalog.Builtin {
 		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).WithErrorDetails("resource built_in must match its catalog built_in value")
 	}
-	if req.Category != interfaces.ResourceCategoryDataset && req.Category != interfaces.ResourceCategoryLogicalView {
+	if req.Category != interfaces.ResourceCategoryDataset && req.Category != interfaces.ResourceCategoryLogicalView && req.Category != interfaces.ResourceCategoryAPI {
 		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_CategoryNotCreatable).
-			WithErrorDetails("only dataset and logical_view resources can be created by users; physical resources require discovery")
+			WithErrorDetails("only dataset, logical_view and api resources can be created by users; other physical resources require discovery")
 	}
 	resource, err := rs.InternalCreate(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 	span.SetStatus(codes.Ok, "")
-	return resource, nil
+	return redactResource(resource), nil
 }
 
 // prepareNewResource 按类别准备并初始化记录；HTTP 基础字段和公开 Dataset 类型规则仍由请求层负责。
 // 内部物理资源保留连接器给出的源 Schema，不执行用户建模的默认值或能力校验。
 func (rs *resourceService) prepareNewResource(ctx context.Context, req *interfaces.ResourceRequest) (*interfaces.Resource, error) {
+	if req.Category != interfaces.ResourceCategoryAPI && (req.APIEffectType != "" || req.APIDefinition != nil) {
+		return nil, unsupportedResourceUpdateError(ctx, "API definition fields are only accepted for API resources")
+	}
+	if req.Category != interfaces.ResourceCategoryAPI && req.Validation != nil {
+		return nil, unsupportedResourceUpdateError(ctx, "validation is only accepted for API resources")
+	}
 	id := req.ID
 	if id == "" {
-		generatedID, err := uuid.NewV7()
-		if err != nil {
-			return nil, fmt.Errorf("generate resource UUIDv7: %w", err)
-		}
-		id = generatedID.String()
+		id = uuid.NewV7().String()
 	}
 
 	now := time.Now().UnixMilli()
@@ -176,7 +199,7 @@ func (rs *resourceService) prepareNewResource(ctx context.Context, req *interfac
 		Category:         req.Category,
 		Builtin:          req.Builtin != nil && *req.Builtin,
 		Enabled:          true,
-		Status:           req.Status,
+		Status:           interfaces.ResourceStatusActive,
 		Schema:           req.Schema,
 		SourceIdentifier: req.SourceIdentifier,
 		SourceMetadata:   req.SourceMetadata,
@@ -220,15 +243,22 @@ func (rs *resourceService) prepareNewResource(ctx context.Context, req *interfac
 		if err := rs.validateIndexConfigAnalyzers(ctx, resource.SchemaDefinition, resource.IndexConfig); err != nil {
 			return nil, err
 		}
-	case interfaces.ResourceCategoryLogicalView:
-		logicalType, fields, err := PrepareLogicalView(ctx, req)
+	case interfaces.ResourceCategoryAPI:
+		resource.SourceIdentifier = resource.ID
+		var err error
+		resource, err = PrepareAPIResourceCreate(ctx, resource, req)
 		if err != nil {
 			return nil, err
 		}
-		resource.LogicalType = logicalType
-		resource.LogicalViewDefinition = req.LogicalViewDefinition
-		resource.SchemaDefinition = fields
-		resource.SourceMetadata = req.SourceMetadata
+	case interfaces.ResourceCategoryLogicalView:
+		prepared, err := PrepareLogicalView(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		resource.LogicalType = prepared.LogicalType
+		resource.LogicalViewDefinition = prepared.Definition
+		resource.SchemaDefinition = prepared.SchemaDefinition
+		resource.SourceMetadata = prepared.SourceMetadata
 		resource.Schema = ""
 		resource.SourceIdentifier = id
 		if err := validatePropertyFeatures(ctx, resource.SchemaDefinition); err != nil {
@@ -240,6 +270,22 @@ func (rs *resourceService) prepareNewResource(ctx context.Context, req *interfac
 		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_CreateFailed).WithErrorDetails("failed to encode resource definition")
 	}
 	return resource, nil
+}
+
+func invalidAPIResourceError(ctx context.Context, details string) error {
+	return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+		WithErrorDetails(details)
+}
+
+func decodeResourceSummaryType(summary *interfaces.ResourceSummary) {
+	summary.LogicalType = ""
+	summary.APIEffectType = ""
+	switch summary.Category {
+	case interfaces.ResourceCategoryLogicalView:
+		summary.LogicalType = summary.LogicType
+	case interfaces.ResourceCategoryAPI:
+		summary.APIEffectType = summary.LogicType
+	}
 }
 
 // mapFilterabilityError 仅转换过滤能力错误，不读取业务对象或选择执行通道。
@@ -277,6 +323,9 @@ func (rs *resourceService) GetByID(ctx context.Context, id string) (*interfaces.
 		span.SetStatus(codes.Error, "Resource not found")
 		return nil, httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		resource = deepcopy.Copy(resource).(*interfaces.Resource)
+	}
 	decodeResourceLogicFields(resource)
 	completeResourceFilterability(resource)
 	populateResourceColumnCount(resource)
@@ -302,13 +351,16 @@ func (rs *resourceService) GetByID(ctx context.Context, id string) (*interfaces.
 	}
 
 	accountInfos := []*interfaces.AccountInfo{&resource.Creator, &resource.Updater}
+	if err := rs.populateResourceSources(ctx, []*interfaces.Resource{resource}); err != nil {
+		return nil, err
+	}
 	err = rs.ums.GetAccountNames(ctx, accountInfos)
 	if err != nil {
 		span.RecordError(err)
 		logger.Warnf("Failed to populate resource account names: %v", err)
 	}
 	span.SetStatus(codes.Ok, "")
-	return resource, nil
+	return redactResource(resource), nil
 }
 
 func (rs *resourceService) CheckResourcePermission(ctx context.Context, resourceID string, op string) error {
@@ -326,8 +378,9 @@ func (rs *resourceService) CheckResourcePermission(ctx context.Context, resource
 			verrors.VegaBackend_Resource_InternalError_GetFailed).WithErrorDetails(err.Error())
 	}
 	if resource == nil {
-		return httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden).
-			WithErrorDetails(fmt.Sprintf("Access denied: insufficient permissions for[%v]", op))
+		span.SetStatus(codes.Error, "Resource not found")
+		return httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound).
+			WithErrorDetails(fmt.Sprintf("resource %s not found", resourceID))
 	}
 
 	return rs.checkResourcePermission(ctx, resource.ID, resource.Builtin, op)
@@ -408,6 +461,9 @@ func (rs *resourceService) GetByIDs(ctx context.Context, ids []string, includeRo
 	resources := make([]*interfaces.Resource, 0, len(resourcesByID))
 	for _, id := range ids {
 		if resource, exists := resourcesByID[id]; exists {
+			if resource.Category == interfaces.ResourceCategoryAPI {
+				resource = deepcopy.Copy(resource).(*interfaces.Resource)
+			}
 			resources = append(resources, resource)
 		}
 	}
@@ -443,12 +499,18 @@ func (rs *resourceService) GetByIDs(ctx context.Context, ids []string, includeRo
 		accountInfos = append(accountInfos, &resource.Creator, &resource.Updater)
 	}
 
+	if err := rs.populateResourceSources(ctx, resources); err != nil {
+		return nil, err
+	}
 	err = rs.ums.GetAccountNames(ctx, accountInfos)
 	if err != nil {
 		span.RecordError(err)
 		logger.Warnf("Failed to populate resource account names: %v", err)
 	}
 	rs.populateResourceRowCounts(ctx, resources, includeRowCount)
+	for i, resource := range resources {
+		resources[i] = redactResource(resource)
+	}
 
 	span.SetStatus(codes.Ok, "")
 	return resources, nil
@@ -486,6 +548,86 @@ func (rs *resourceService) populateResourceRowCounts(ctx context.Context, resour
 	}
 }
 
+// populateResourceSources supplements already authorized views with current source names.
+func (rs *resourceService) populateResourceSources(ctx context.Context, resources []*interfaces.Resource) error {
+	ids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, resource := range resources {
+		for _, id := range logicalViewSourceIDs(resource) {
+			resource.SourceResources = append(resource.SourceResources, interfaces.ResourceSource{ID: id})
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sources, err := rs.ra.GetSummariesByIDs(ctx, ids)
+	if err != nil {
+		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_GetFailed)
+	}
+	existingIDs := make([]string, 0, len(sources))
+	for _, id := range ids {
+		if source := sources[id]; source != nil && (!source.Builtin || interfaces.IsBuiltinAdmin(ctx)) {
+			existingIDs = append(existingIDs, id)
+		}
+	}
+	var visible map[string]interfaces.PermissionResourceOps
+	if len(existingIDs) != 0 {
+		visible, err = rs.ps.FilterVisibleResources(ctx, interfaces.AUTH_RESOURCE_TYPE_RESOURCE,
+			existingIDs, []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}, interfaces.VISIBILITY_MATCH_ALL)
+		if err != nil {
+			return err
+		}
+	}
+	for _, resource := range resources {
+		for i := range resource.SourceResources {
+			ref := &resource.SourceResources[i]
+			if _, ok := visible[ref.ID]; ok && sources[ref.ID] != nil {
+				ref.Name = sources[ref.ID].Name
+			}
+		}
+	}
+	return nil
+}
+
+func logicalViewSourceIDs(resource *interfaces.Resource) []string {
+	switch resource.LogicalType {
+	case interfaces.LogicalType_Derived:
+		if definition, ok := resource.LogicalViewDefinition.(*interfaces.DerivedLogicalViewDefinition); ok &&
+			definition != nil && definition.SourceResourceID != "" {
+			return []string{definition.SourceResourceID}
+		}
+	case interfaces.LogicalType_Query:
+		if definition, ok := resource.LogicalViewDefinition.(*interfaces.QueryLogicalViewDefinition); ok && definition != nil {
+			return definition.SourceResourceIDs
+		}
+	}
+	return nil
+}
+
+func redactResource(resource *interfaces.Resource) *interfaces.Resource {
+	if resource == nil || resource.Category != interfaces.ResourceCategoryLogicalView || resource.LogicalType != interfaces.LogicalType_Query {
+		return redactAPIResource(resource)
+	}
+	// Query preparation retains physical table and column metadata for internal reads.
+	public := *resource
+	public.SourceMetadata = nil
+	public.LogicalViewDefinition = nil
+	if properties, ok := resource.SourceMetadata["properties"]; ok {
+		public.SourceMetadata = map[string]any{"properties": properties}
+	}
+	if definition, ok := resource.LogicalViewDefinition.(*interfaces.QueryLogicalViewDefinition); ok && definition != nil {
+		public.LogicalViewDefinition = &interfaces.QueryLogicalViewDefinition{
+			QueryFormat: definition.QueryFormat,
+			Query:       definition.Query,
+		}
+	}
+	return &public
+}
+
 // decodeResourceLogicFields maps stored values to the fields owned by the resource category.
 func decodeResourceLogicFields(resource *interfaces.Resource) {
 	if resource == nil {
@@ -493,11 +635,40 @@ func decodeResourceLogicFields(resource *interfaces.Resource) {
 	}
 	resource.LogicalType = ""
 	resource.LogicalViewDefinition = nil
+	resource.SourceResources = nil
+	resource.APIEffectType = ""
+	resource.APIDefinition = nil
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		// Storage represents an absent index configuration as {}.
+		if resource.IndexConfig != nil && reflect.DeepEqual(*resource.IndexConfig, interfaces.ResourceIndexConfig{}) {
+			resource.IndexConfig = nil
+		}
+		resource.APIEffectType = resource.LogicType
+		if resource.LogicDefinitionStr != "" {
+			_ = jsoncodec.Unmarshal([]byte(resource.LogicDefinitionStr), &resource.APIDefinition)
+		}
+	}
 	if resource.Category == interfaces.ResourceCategoryLogicalView {
 		resource.LogicalType = resource.LogicType
-		if resource.LogicDefinitionStr != "" {
-			// Preserve the existing read behavior; view validation handles invalid stored definitions.
-			_ = common.UnmarshalPreciseJSON([]byte(resource.LogicDefinitionStr), &resource.LogicalViewDefinition)
+		stored := []byte(resource.LogicDefinitionStr)
+		switch resource.LogicalType {
+		case interfaces.LogicalType_Query:
+			var definition *interfaces.QueryLogicalViewDefinition
+			if err := jsoncodec.Unmarshal(stored, &definition); err == nil && definition != nil {
+				resource.LogicalViewDefinition = definition
+			}
+		case interfaces.LogicalType_Derived:
+			var definition *interfaces.DerivedLogicalViewDefinition
+			if err := jsoncodec.Unmarshal(stored, &definition); err == nil && definition != nil && definition.SourceResourceID != "" {
+				resource.LogicalViewDefinition = definition
+			} else {
+				_ = jsoncodec.Unmarshal(stored, &resource.LogicalViewDefinition)
+				if legacy, ok := resource.LogicalViewDefinition.(map[string]any); ok {
+					delete(legacy, "source_resource_ids")
+				}
+			}
+		default:
+			_ = jsoncodec.Unmarshal(stored, &resource.LogicalViewDefinition)
 		}
 	}
 }
@@ -514,19 +685,38 @@ func completeResourceFilterability(resource *interfaces.Resource) {
 
 // encodeResourceLogicFields leaves other categories' stored values intact.
 func encodeResourceLogicFields(resource *interfaces.Resource) error {
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		if resource.APIDefinition == nil {
+			return fmt.Errorf("api_definition is required")
+		}
+		encoded, err := json.Marshal(resource.APIDefinition)
+		if err != nil {
+			return err
+		}
+		resource.LogicType = resource.APIEffectType
+		resource.LogicDefinitionStr = string(encoded)
+		return nil
+	}
 	if resource.Category != interfaces.ResourceCategoryLogicalView {
 		return nil
 	}
-	encoded, err := json.Marshal(resource.LogicalViewDefinition)
+	definition := resource.LogicalViewDefinition
+	if derived, ok := definition.(*interfaces.DerivedLogicalViewDefinition); ok && derived != nil && derived.SourceResourceID != "" {
+		// Retain the direct dependency field in the stored JSON for structured views.
+		definition = struct {
+			*interfaces.DerivedLogicalViewDefinition
+			SourceResourceIDs []string `json:"source_resource_ids"`
+		}{derived, []string{derived.SourceResourceID}}
+	}
+	encoded, err := json.Marshal(definition)
 	if err != nil {
 		return err
 	}
-	definition := string(encoded)
-	if definition == "null" {
+	if string(encoded) == "null" {
 		return fmt.Errorf("logical_view_definition is required")
 	}
 	resource.LogicType = resource.LogicalType
-	resource.LogicDefinitionStr = definition
+	resource.LogicDefinitionStr = string(encoded)
 	return nil
 }
 
@@ -654,9 +844,7 @@ func (rs *resourceService) List(ctx context.Context, params interfaces.Resources
 
 		for _, id := range batchIDs {
 			if summary, exists := summariesByID[id]; exists {
-				if summary.Category == interfaces.ResourceCategoryLogicalView {
-					summary.LogicalType = summary.LogicType
-				}
+				decodeResourceSummaryType(summary)
 				summaries = append(summaries, summary)
 			}
 		}
@@ -694,9 +882,7 @@ func (rs *resourceService) InternalList(ctx context.Context, params interfaces.R
 		return nil, err
 	}
 	for _, summary := range summaries {
-		if summary.Category == interfaces.ResourceCategoryLogicalView {
-			summary.LogicalType = summary.LogicType
-		}
+		decodeResourceSummaryType(summary)
 	}
 	span.SetStatus(codes.Ok, "")
 	return summaries, nil
@@ -732,6 +918,9 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 	}
 	decodeResourceLogicFields(resource)
 	completeResourceFilterability(resource)
+	if resource.Category == interfaces.ResourceCategoryAPI && req.ExpectedUpdateTime > 0 && resource.UpdateTime != req.ExpectedUpdateTime {
+		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_UpdateConflict)
+	}
 	if resource.Builtin && !interfaces.IsBuiltinAdmin(ctx) {
 		return httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden).
 			WithErrorDetails("built-in resources are restricted to the built-in administrator")
@@ -755,12 +944,12 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 		AddDefaultStringAndTextFeatures(req.SchemaDefinition, indexConfig)
 	}
 
-	buildRelevantChanged, err := rs.validateResourceUpdateScope(ctx, resource, req)
+	buildRelevantChanged, prepared, err := rs.validateResourceUpdateScope(ctx, resource, req)
 	if err != nil {
 		span.SetStatus(codes.Error, "Invalid resource update scope")
 		return err
 	}
-	if req.SchemaDefinition != nil && resource.Category != interfaces.ResourceCategoryLogicalView {
+	if req.SchemaDefinition != nil && resource.Category != interfaces.ResourceCategoryLogicalView && resource.Category != interfaces.ResourceCategoryAPI {
 		filterabilityEnabled := false
 		for _, property := range req.SchemaDefinition {
 			if *property.Filterable {
@@ -825,7 +1014,15 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 		}
 	}
 	previousFingerprint := ""
-	keyFieldsChanged := req.IndexConfig != nil && indexConfigKeyFieldsChanged(resource.IndexConfig, req.IndexConfig)
+	var primaryKeysChanged, incrementalKeysChanged bool
+	if req.IndexConfig != nil {
+		var previousConfig interfaces.ResourceIndexConfig
+		if resource.IndexConfig != nil {
+			previousConfig = *resource.IndexConfig
+		}
+		primaryKeysChanged = !slices.Equal(previousConfig.PrimaryKeyFields, req.IndexConfig.PrimaryKeyFields)
+		incrementalKeysChanged = !slices.Equal(previousConfig.IncrementalFields, req.IndexConfig.IncrementalFields)
+	}
 	if buildRelevantChanged {
 		previousFingerprint, err = resourceLocalIndexMappingFingerprint(resource)
 		if err != nil {
@@ -836,11 +1033,18 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 	}
 
 	switch resource.Category {
+	case interfaces.ResourceCategoryAPI:
+		sourceIdentifier := resource.SourceIdentifier
+		resource, err = PrepareAPIResourceUpdate(ctx, resource, req)
+		if err != nil {
+			return err
+		}
+		resource.SourceIdentifier = sourceIdentifier
 	case interfaces.ResourceCategoryLogicalView:
-		resource.SchemaDefinition = req.SchemaDefinition
-		resource.LogicalType = req.LogicalType
-		resource.LogicalViewDefinition = req.LogicalViewDefinition
-		resource.SourceMetadata = req.SourceMetadata
+		resource.SchemaDefinition = prepared.SchemaDefinition
+		resource.LogicalType = prepared.LogicalType
+		resource.LogicalViewDefinition = prepared.Definition
+		resource.SourceMetadata = prepared.SourceMetadata
 	default:
 		resource.SchemaDefinition = applyMutableSchemaFields(
 			resource.SchemaDefinition,
@@ -909,13 +1113,15 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 
 	now := time.Now().UnixMilli()
 	resource.Updater = accountInfo
-	resource.UpdateTime = now
+	resource.UpdateTime = max(now, resource.UpdateTime+1)
 
 	completeResourceFilterability(resource)
-	if err := encodeResourceLogicFields(resource); err != nil {
-		span.SetStatus(codes.Error, "Encode resource definition failed")
-		return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
-			WithErrorDetails("failed to encode resource definition")
+	if resource.Category != interfaces.ResourceCategoryAPI {
+		if err := encodeResourceLogicFields(resource); err != nil {
+			span.SetStatus(codes.Error, "Encode resource definition failed")
+			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
+				WithErrorDetails("failed to encode resource definition")
+		}
 	}
 
 	tx, err := rs.db.BeginTx(ctx, nil)
@@ -956,30 +1162,28 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 			return err
 		}
 	}
-	indexContractChanged := buildRelevantChanged && previousFingerprint != currentFingerprint &&
-		resource.LocalIndexStatus == interfaces.ResourceLocalIndexStatusAvailable
-	if indexContractChanged {
-		updated, err := rs.ra.UpdateLocalIndexState(ctx, tx, resource.ID,
-			interfaces.ResourceLocalIndexStatusStale, resource.LocalIndexName, "")
+	nextIndexStatus := resource.LocalIndexStatus
+	if HasAvailableLocalIndex(resource) {
+		switch {
+		case buildRelevantChanged && previousFingerprint != currentFingerprint:
+			nextIndexStatus = interfaces.ResourceLocalIndexStatusStale
+		case resource.Category == interfaces.ResourceCategoryTable && primaryKeysChanged:
+			nextIndexStatus = interfaces.ResourceLocalIndexStatusReadOnly
+		}
+	}
+	clearCheckpoint := resource.SyncMark != "" && (primaryKeysChanged || incrementalKeysChanged)
+	if nextIndexStatus != resource.LocalIndexStatus || clearCheckpoint {
+		updated, err := rs.ra.UpdateLocalIndexState(ctx, tx, resource.ID, nextIndexStatus, resource.LocalIndexName, "",
+			resource.UpdateTime, resource.UpdateTime)
 		if err != nil || !updated {
-			span.SetStatus(codes.Error, "Mark resource local index stale failed")
+			span.SetStatus(codes.Error, "Update resource local index state failed")
 			if err != nil {
-				otellog.LogError(ctx, "Mark resource local index stale failed", err)
+				otellog.LogError(ctx, "Update resource local index state failed", err)
 			}
 			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
-				WithErrorDetails("failed to mark resource local index stale")
+				WithErrorDetails("failed to update resource local index state")
 		}
-		resource.LocalIndexStatus = interfaces.ResourceLocalIndexStatusStale
-		resource.SyncMark = ""
-	} else if keyFieldsChanged {
-		if resource.SyncMark != "" {
-			updated, err := rs.ra.UpdateLocalIndexState(ctx, tx, resource.ID,
-				resource.LocalIndexStatus, resource.LocalIndexName, "")
-			if err != nil || !updated {
-				return httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_UpdateFailed).
-					WithErrorDetails("failed to clear resource incremental checkpoint")
-			}
-		}
+		resource.LocalIndexStatus = nextIndexStatus
 		resource.SyncMark = ""
 	}
 	if err := tx.Commit(); err != nil {
@@ -1006,48 +1210,6 @@ func (rs *resourceService) Update(ctx context.Context, req *interfaces.ResourceR
 	return nil
 }
 
-// jsonNumbersEqual compares JSON-backed values without treating float64 and
-// json.Number representations of the same number as a schema change.
-func jsonNumbersEqual(current, next any) bool {
-	currentValue, err := comparableJSONValue(current)
-	if err != nil {
-		return false
-	}
-	nextValue, err := comparableJSONValue(next)
-	return err == nil && reflect.DeepEqual(currentValue, nextValue)
-}
-
-func comparableJSONValue(value any) (any, error) {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	var decoded any
-	if err := common.UnmarshalPreciseJSON(encoded, &decoded); err != nil {
-		return nil, err
-	}
-	return normalizeJSONNumbers(decoded), nil
-}
-
-func normalizeJSONNumbers(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		if number, ok := new(big.Rat).SetString(string(v)); ok {
-			return struct{ Number string }{number.RatString()}
-		}
-		return v
-	case []any:
-		for i := range v {
-			v[i] = normalizeJSONNumbers(v[i])
-		}
-	case map[string]any:
-		for key := range v {
-			v[key] = normalizeJSONNumbers(v[key])
-		}
-	}
-	return value
-}
-
 func hasMissingVectorFeatureDimensions(schema []*interfaces.Property) bool {
 	for _, property := range schema {
 		for _, feature := range property.Features {
@@ -1063,17 +1225,6 @@ func hasMissingVectorFeatureDimensions(schema []*interfaces.Property) bool {
 		}
 	}
 	return false
-}
-
-func indexConfigKeyFieldsChanged(current, requested *interfaces.ResourceIndexConfig) bool {
-	if requested == nil {
-		return false
-	}
-	if current == nil {
-		return len(requested.PrimaryKeyFields) > 0 || len(requested.IncrementalFields) > 0
-	}
-	return !slices.Equal(current.PrimaryKeyFields, requested.PrimaryKeyFields) ||
-		!slices.Equal(current.IncrementalFields, requested.IncrementalFields)
 }
 
 func resourceLocalIndexMappingFingerprint(resource *interfaces.Resource) (string, error) {
@@ -1109,6 +1260,9 @@ func (rs *resourceService) SetEnabled(ctx context.Context, id string, enabled bo
 		span.SetStatus(codes.Error, "Resource not found")
 		return nil, httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		resource = deepcopy.Copy(resource).(*interfaces.Resource)
+	}
 	decodeResourceLogicFields(resource)
 	completeResourceFilterability(resource)
 	if resource.Builtin && !interfaces.IsBuiltinAdmin(ctx) {
@@ -1117,21 +1271,28 @@ func (rs *resourceService) SetEnabled(ctx context.Context, id string, enabled bo
 	}
 	if resource.Enabled == enabled {
 		span.SetStatus(codes.Ok, "")
-		return resource, nil
+		return redactResource(resource), nil
 	}
 
 	accountInfo := interfaces.AccountInfo{}
 	if v := ctx.Value(interfaces.ACCOUNT_INFO_KEY); v != nil {
 		accountInfo = v.(interfaces.AccountInfo)
 	}
-	if err := rs.ra.UpdateEnabled(ctx, resource.ID, enabled, time.Now().UnixMilli(), accountInfo); err != nil {
+	expectedUpdateTime := resource.UpdateTime
+	updateTime := max(time.Now().UnixMilli(), expectedUpdateTime+1)
+	rowsAffected, err := rs.ra.UpdateEnabled(ctx, resource.ID, enabled, expectedUpdateTime, updateTime, accountInfo)
+	if err != nil {
 		span.SetStatus(codes.Error, "Set resource enabled failed")
 		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
 			verrors.VegaBackend_Resource_InternalError_UpdateFailed).WithErrorDetails(err.Error())
 	}
+	if rowsAffected == 0 {
+		span.SetStatus(codes.Error, "Resource update conflict")
+		return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_UpdateConflict)
+	}
 
 	span.SetStatus(codes.Ok, "")
-	return resource, nil
+	return redactResource(resource), nil
 }
 
 // UpdateStatus updates a Resource's status.
@@ -1364,12 +1525,16 @@ func (rs *resourceService) InternalUpdateLocalIndexName(ctx context.Context, tx 
 	return rs.ra.UpdateLocalIndexName(ctx, tx, id, localIndexName)
 }
 
-func (rs *resourceService) InternalUpdateLocalIndexState(ctx context.Context, tx *sql.Tx, id string,
-	localIndexStatus string, localIndexName string, syncMark string) (bool, error) {
-	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "ResourceService.InternalUpdateLocalIndexState")
+func (rs *resourceService) InternalPublishLocalIndex(ctx context.Context, tx *sql.Tx, id, indexName, syncMark string,
+	expectedUpdateTime int64) (bool, error) {
+	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "ResourceService.InternalPublishLocalIndex")
 	defer span.End()
 
-	return rs.ra.UpdateLocalIndexState(ctx, tx, id, localIndexStatus, localIndexName, syncMark)
+	// Discovery also uses this version. Advance it so a scan based on the
+	// previously published index cannot commit after the replacement.
+	updateTime := max(time.Now().UnixMilli(), expectedUpdateTime+1)
+	return rs.ra.UpdateLocalIndexState(ctx, tx, id, interfaces.ResourceLocalIndexStatusAvailable,
+		indexName, syncMark, expectedUpdateTime, updateTime)
 }
 
 func (rs *resourceService) InternalUpdateSemanticMetadata(ctx context.Context,
@@ -1377,6 +1542,9 @@ func (rs *resourceService) InternalUpdateSemanticMetadata(ctx context.Context,
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "ResourceService.InternalUpdateSemanticMetadata")
 	defer span.End()
 
+	if resource != nil && resource.Category == interfaces.ResourceCategoryAPI {
+		return invalidAPIResourceError(ctx, "API resource schema and definition are managed by users")
+	}
 	completeResourceFilterability(resource)
 	if err := encodeResourceLogicFields(resource); err != nil {
 		span.SetStatus(codes.Error, "Encode resource definition failed")
@@ -1400,6 +1568,9 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 	if resource == nil {
 		span.SetStatus(codes.Error, "Resource is required")
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
+	}
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		return invalidAPIResourceError(ctx, "API resources do not support discovery updates")
 	}
 	ownedTx := false
 	if tx == nil {
@@ -1426,6 +1597,9 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 		span.SetStatus(codes.Error, "Resource not found")
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
+	if current.Category == interfaces.ResourceCategoryAPI {
+		return invalidAPIResourceError(ctx, "API resources do not support discovery updates")
+	}
 	storedProperties := make(map[string]*interfaces.Property, len(current.SchemaDefinition))
 	for _, property := range current.SchemaDefinition {
 		storedProperties[property.Name] = property
@@ -1445,6 +1619,7 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 			WithErrorDetails(fmt.Sprintf("invalid discovered resource index configuration: %v", err))
 	}
 
+	resource.UpdateTime = max(resource.UpdateTime, expectedUpdateTime+1)
 	rowsAffected, err := rs.ra.UpdateDiscoveryMetadata(ctx, tx, resource, expectedUpdateTime)
 	if err != nil {
 		return err
@@ -1452,9 +1627,9 @@ func (rs *resourceService) InternalUpdateDiscoveryMetadata(ctx context.Context, 
 	if rowsAffected == 0 {
 		return httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_UpdateConflict)
 	}
-	if (previousFingerprintErr != nil || previousFingerprint != currentFingerprint) && current.LocalIndexStatus == interfaces.ResourceLocalIndexStatusAvailable {
+	if (previousFingerprintErr != nil || previousFingerprint != currentFingerprint) && HasAvailableLocalIndex(current) {
 		updated, err := rs.ra.UpdateLocalIndexState(ctx, tx, current.ID,
-			interfaces.ResourceLocalIndexStatusStale, current.LocalIndexName, "")
+			interfaces.ResourceLocalIndexStatusStale, current.LocalIndexName, "", resource.UpdateTime, resource.UpdateTime)
 		if err != nil || !updated {
 			span.SetStatus(codes.Error, "Mark discovered resource local index stale failed")
 			return httperrors.NewHTTPError(ctx, http.StatusInternalServerError,
@@ -1604,55 +1779,81 @@ func (rs *resourceService) rejectResourceOperationWhenActiveDiscoverTask(ctx con
 }
 
 func (rs *resourceService) validateResourceUpdateScope(ctx context.Context,
-	resource *interfaces.Resource, req *interfaces.ResourceRequest) (bool, error) {
+	resource *interfaces.Resource, req *interfaces.ResourceRequest) (bool, *interfaces.PreparedLogicalView, error) {
 	if req.CatalogID != resource.CatalogID {
-		return false, unsupportedResourceUpdateError(ctx, "catalog_id cannot be updated")
+		return false, nil, unsupportedResourceUpdateError(ctx, "catalog_id cannot be updated")
 	}
 	if req.Category == "" {
-		return false, unsupportedResourceUpdateError(ctx, "category is required")
+		return false, nil, unsupportedResourceUpdateError(ctx, "category is required")
 	}
 	if req.Category != resource.Category {
-		return false, unsupportedResourceUpdateError(ctx, "category cannot be updated")
+		return false, nil, unsupportedResourceUpdateError(ctx, "category cannot be updated")
+	}
+	if resource.Category != interfaces.ResourceCategoryAPI && (req.APIEffectType != "" || req.APIDefinition != nil) {
+		return false, nil, unsupportedResourceUpdateError(ctx, "API definition fields are only accepted for API resources")
+	}
+	if resource.Category != interfaces.ResourceCategoryAPI && req.Validation != nil {
+		return false, nil, unsupportedResourceUpdateError(ctx, "validation is only accepted for API resources")
+	}
+	if resource.Category == interfaces.ResourceCategoryAPI {
+		if req.LogicalType != "" || req.LogicalViewDefinition != nil {
+			return false, nil, invalidAPIResourceError(ctx, "logical-view fields are not accepted for API resources")
+		}
+		if req.IndexConfig != nil || req.Schema != "" && req.Schema != resource.Schema ||
+			req.SourceMetadata != nil && !common.JSONNumbersEqual(req.SourceMetadata, resource.SourceMetadata) {
+			return false, nil, invalidAPIResourceError(ctx, "API source metadata and local-index configuration cannot be changed")
+		}
+		return false, nil, nil
 	}
 	if resource.Category == interfaces.ResourceCategoryLogicalView {
 		if req.LogicalType != resource.LogicalType {
-			return false, unsupportedResourceUpdateError(ctx, "logical_type cannot be changed")
+			return false, nil, unsupportedResourceUpdateError(ctx, "logical_type cannot be changed")
 		}
-		req.SourceMetadata = nil
-		logicalType, viewFields, err := PrepareLogicalView(ctx, req)
+		if req.ExpectedUpdateTime > 0 && req.ExpectedUpdateTime != resource.UpdateTime {
+			return false, nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_UpdateConflict)
+		}
+		prepared, err := PrepareLogicalView(ctx, req)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
-		if logicalType != resource.LogicalType {
-			return false, unsupportedResourceUpdateError(ctx, "logical_type cannot be changed")
+		if prepared.LogicalType != resource.LogicalType {
+			return false, nil, unsupportedResourceUpdateError(ctx, "logical_type cannot be changed")
 		}
-		requestedFilterability := make(map[string]*bool, len(req.SchemaDefinition))
-		for _, property := range req.SchemaDefinition {
-			requestedFilterability[property.Name] = property.Filterable
-		}
-		for _, property := range viewFields {
-			if value := requestedFilterability[property.Name]; value != nil {
-				property.Filterable = value
+		// Query view preparation has already validated and set the output filterability.
+		queryView := prepared.LogicalType == interfaces.LogicalType_Query
+		if !queryView {
+			requestedFilterability := make(map[string]*bool, len(req.SchemaDefinition))
+			for _, property := range req.SchemaDefinition {
+				requestedFilterability[property.Name] = property.Filterable
 			}
-			property.SetDefaultFilterable()
+			for _, property := range prepared.SchemaDefinition {
+				if value := requestedFilterability[property.Name]; value != nil {
+					property.Filterable = value
+				}
+				property.SetDefaultFilterable()
+			}
 		}
-		req.SchemaDefinition = viewFields
 		// Filterability restricts query use without changing materialized data.
 		comparableSchemas := make([][]*interfaces.Property, 2)
-		for i, schema := range [][]*interfaces.Property{resource.SchemaDefinition, viewFields} {
+		for i, schema := range [][]*interfaces.Property{resource.SchemaDefinition, prepared.SchemaDefinition} {
 			comparableSchemas[i] = make([]*interfaces.Property, len(schema))
 			for j, property := range schema {
 				copy := *property
 				copy.Filterable = nil
+				if queryView {
+					// A query view's field labels and descriptions are presentation metadata.
+					copy.DisplayName = ""
+					copy.Description = ""
+				}
 				comparableSchemas[i][j] = &copy
 			}
 		}
-		return !jsonNumbersEqual(resource.LogicalViewDefinition, req.LogicalViewDefinition) ||
-			!jsonNumbersEqual(comparableSchemas[0], comparableSchemas[1]), nil
+		return !common.JSONNumbersEqual(resource.LogicalViewDefinition, prepared.Definition) ||
+			!common.JSONNumbersEqual(comparableSchemas[0], comparableSchemas[1]), prepared, nil
 	}
 	indexConfigChanged := req.IndexConfig != nil && !reflect.DeepEqual(resource.IndexConfig, req.IndexConfig)
 	if req.SchemaDefinition == nil {
-		return indexConfigChanged, nil
+		return indexConfigChanged, nil, nil
 	}
 	// A stored legacy schema can contain a self-referencing ref_property written by the platform before
 	// migration. The request was normalized at ingress; normalize both sides before comparison so an
@@ -1664,12 +1865,12 @@ func (rs *resourceService) validateResourceUpdateScope(ctx context.Context,
 		req.SchemaDefinition,
 		resource.Category == interfaces.ResourceCategoryDataset,
 	)
-	return schemaChanged || indexConfigChanged, err
+	return schemaChanged || indexConfigChanged, nil, err
 }
 
 func (rs *resourceService) validateIndexConfigModels(ctx context.Context, schema []*interfaces.Property,
 	indexConfig *interfaces.ResourceIndexConfig, category string) error {
-	if err := validateIndexConfigKeyFields(ctx, schema, indexConfig); err != nil {
+	if err := ValidateIndexConfigKeyFields(ctx, schema, indexConfig); err != nil {
 		return err
 	}
 	defaultEmbeddingModelID := ""
@@ -1820,14 +2021,17 @@ func fulltextAnalyzerConfigValue(config map[string]any) string {
 	return value
 }
 
-func validateIndexConfigKeyFields(ctx context.Context, schema []*interfaces.Property, indexConfig *interfaces.ResourceIndexConfig) error {
+// ValidateIndexConfigKeyFields 校验资源配置中的主键和增量字段是否仍与当前 schema 一致。
+func ValidateIndexConfigKeyFields(ctx context.Context, schema []*interfaces.Property, indexConfig *interfaces.ResourceIndexConfig) error {
 	if indexConfig == nil {
 		return nil
 	}
 
 	schemaFields := make(map[string]*interfaces.Property, len(schema))
 	for _, prop := range schema {
-		schemaFields[prop.Name] = prop
+		if prop != nil {
+			schemaFields[prop.Name] = prop
+		}
 	}
 	primaryKeys := make(map[string]struct{}, len(indexConfig.PrimaryKeyFields))
 	for _, field := range indexConfig.PrimaryKeyFields {
@@ -2010,7 +2214,7 @@ func validateMutableSchemaUpdate(ctx context.Context, current []*interfaces.Prop
 		requestedComparable.Description = ""
 		requestedComparable.Features = nil
 		requestedComparable.Filterable = nil
-		if !jsonNumbersEqual(currentComparable, requestedComparable) {
+		if !common.JSONNumbersEqual(currentComparable, requestedComparable) {
 			return false, unsupportedResourceUpdateError(ctx, "schema_definition can only update field display_name, description, filterable, and features")
 		}
 		if !mutableFeaturesEqual(currentProp.Features, requestedProp.Features) {
@@ -2042,9 +2246,6 @@ func mutableFeaturesEqual(current, requested []interfaces.PropertyFeature) bool 
 			features[i].Description = ""
 			features[i].IsDefault = false
 			features[i].IsNative = false
-			if len(features[i].Config) == 0 {
-				features[i].Config = nil
-			}
 		}
 		slices.SortFunc(features, func(left, right interfaces.PropertyFeature) int {
 			if result := strings.Compare(left.FeatureType, right.FeatureType); result != 0 {
@@ -2072,16 +2273,9 @@ func mutableFeaturesEqual(current, requested []interfaces.PropertyFeature) bool 
 				config[key] = value
 			}
 		}
-		if len(config) == 0 && len(requestedCopy[i].Config) == 0 {
-			// A legacy nil config and an omitted request config are equivalent once
-			// the server-maintained dimension is excluded from this comparison.
-			currentCopy[i].Config = nil
-			requestedCopy[i].Config = nil
-		} else {
-			currentCopy[i].Config = config
-		}
+		currentCopy[i].Config = config
 	}
-	return jsonNumbersEqual(currentCopy, requestedCopy)
+	return common.JSONNumbersEqual(currentCopy, requestedCopy)
 }
 
 // InitializeJSONIndexAttributes 为 JSON 字段记录托管索引仅保存原值的统一策略。

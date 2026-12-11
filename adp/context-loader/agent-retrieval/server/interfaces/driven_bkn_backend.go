@@ -9,7 +9,8 @@ package interfaces
 import (
 	"context"
 	"encoding/json"
-	"strings"
+
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
 
 // KnOperationType Business knowledge network operator
@@ -43,7 +44,7 @@ const (
 type LogicPropertyType string
 
 const (
-	LogicPropertyTypeTool LogicPropertyType = "tool" // Tool type
+	LogicPropertyTypeCypher LogicPropertyType = "cypher" // One read-only Cypher statement
 )
 
 type ResourceInfo struct {
@@ -69,12 +70,16 @@ type DataProperty struct {
 	Comment             string            `json:"comment,omitempty"`              // Comment
 	MappedField         any               `json:"mapped_field,omitempty"`         // View field info
 	ConditionOperations []KnOperationType `json:"condition_operations,omitempty"` // List of query condition operators supported by this data property
+	// Filterable is bkn-backend's reading of the bound resource: false means the property
+	// can be returned but the data source refuses a condition on it. Absent when the
+	// resource metadata was not read (the export view, or an older bkn-backend).
+	Filterable *bool `json:"filterable,omitempty"`
 
 	// BKN spec 3.0 property declarations (SPECIFICATION.md §6.8), stored and returned by
 	// bkn-backend. A property without declarations carries none of them.
 	Aliases     []string             `json:"aliases,omitempty"`
 	Semantic    string               `json:"semantic,omitempty"`
-	Required    bool                 `json:"required,omitempty"` // Absent means false; bkn-backend omits false
+	Required    bool                 `json:"required,omitzero"` // Absent means false; bkn-backend omits false
 	Constraints *PropertyConstraints `json:"constraints,omitempty"`
 }
 
@@ -86,7 +91,7 @@ type PropertyConstraints struct {
 	Length    *LengthRange `json:"length,omitempty"`
 	Pattern   string       `json:"pattern,omitempty"`
 	Unit      string       `json:"unit,omitempty"`
-	Unique    bool         `json:"unique,omitempty"`
+	Unique    bool         `json:"unique,omitzero"`
 	CRS       string       `json:"crs,omitempty"`
 	Timezone  string       `json:"timezone,omitempty"`
 }
@@ -107,7 +112,7 @@ type LengthRange struct {
 type LogicPropertyDef struct {
 	Name        string              `json:"name"`
 	DisplayName string              `json:"display_name,omitempty"`
-	Type        LogicPropertyType   `json:"type"` // Logic property type: tool
+	Type        LogicPropertyType   `json:"type"` // Logic property type: cypher
 	Comment     string              `json:"comment,omitempty"`
 	DataSource  map[string]any      `json:"data_source,omitempty"`
 	Parameters  []PropertyParameter `json:"parameters,omitempty"`
@@ -119,8 +124,10 @@ type PropertyParameter struct {
 	Type             string `json:"type"`
 	ValueFrom        string `json:"value_from"` // "input", "property", "const"
 	Value            any    `json:"value,omitempty"`
-	IfSystemGenerate bool   `json:"if_system_generate,omitempty"`
+	IfSystemGenerate bool   `json:"if_system_generate,omitzero"`
 	Comment          string `json:"comment,omitempty"`
+	// Default stands in for an input the caller leaves out.
+	Default any `json:"default,omitempty"`
 }
 
 // ObjectType Object type structure definition
@@ -130,7 +137,7 @@ type ObjectType struct {
 	Name            string              `json:"name"`                  // Object name
 	Tags            []string            `json:"tags,omitempty"`        // Tags
 	Comment         string              `json:"comment,omitempty"`     // Comment
-	Score           float64             `json:"_score,omitempty"`      // Score
+	Score           float64             `json:"_score,omitzero"`       // Score
 	DataSource      *ResourceInfo       `json:"data_source"`
 	DataProperties  []*DataProperty     `json:"data_properties,omitempty"`  // Data properties
 	LogicProperties []*LogicPropertyDef `json:"logic_properties,omitempty"` // Logic properties
@@ -141,7 +148,7 @@ type ObjectType struct {
 	// DataSourceMetadataUnavailable is bkn-backend reporting that it could not read the bound
 	// resource for this response, so condition_operations are missing rather than empty: what the
 	// object type can be searched by is unknown, not "nothing".
-	DataSourceMetadataUnavailable bool `json:"data_source_metadata_unavailable,omitempty"`
+	DataSourceMetadataUnavailable bool `json:"data_source_metadata_unavailable,omitzero"`
 	// Lifecycle says whether the object type is still in use (BKN spec 3.0 §4.3); nil is active.
 	// It reaches every answer that carries the object type, so one looked up by id says what
 	// replaces it.
@@ -149,36 +156,10 @@ type ObjectType struct {
 	// Aliases are other names of the object type (BKN spec 3.0 §6.8). search_schema surfaces them.
 	Aliases []string `json:"aliases,omitempty"`
 
-	// RelatedMetrics are published Object Metrics V1 owned by this object type.
-	// get_object_types fills this list for caller-visible definitions.
-	RelatedMetrics []*RelatedMetric `json:"related_metrics,omitempty"`
-	// RelatedMetricCount is the same information one number wide, for the get_kn_detail
-	// summary: enough to decide whether drilling into this object type is worth it.
-	RelatedMetricCount int `json:"related_metric_count,omitempty"`
-
 	// DataPropertyCount and LogicPropertyCount stand in for the property lists when a
 	// get_kn_detail answer was too large to carry them (see ReduceToOutline).
-	DataPropertyCount  int `json:"data_property_count,omitempty"`
-	LogicPropertyCount int `json:"logic_property_count,omitempty"`
-}
-
-// RelatedMetric is one published object-metric version advertised by get_object_types.
-//
-// It carries what an agent needs to *choose* a metric — what it measures, in which
-// unit, sliceable by which dimensions — and stops there. The calculation formula is
-// deliberately absent: the whole point of query_metric is that the agent does not
-// reimplement the formula, it names the metric and lets ontology-query apply it.
-type RelatedMetric struct {
-	ID                 string                    `json:"id"`
-	Version            int                       `json:"version"`
-	Name               string                    `json:"name"`
-	Comment            string                    `json:"comment,omitempty"`
-	MetricType         string                    `json:"metric_type,omitempty"`
-	Unit               string                    `json:"unit,omitempty"`
-	UnitType           string                    `json:"unit_type,omitempty"`
-	OwnerObjectTypeID  string                    `json:"owner_object_type_id"`
-	AnalysisDimensions []ObjectMetricPropertyRef `json:"analysis_dimensions,omitempty"`
-	TimeDimensions     []ObjectMetricPropertyRef `json:"time_dimensions,omitempty"`
+	DataPropertyCount  int `json:"data_property_count,omitzero"`
+	LogicPropertyCount int `json:"logic_property_count,omitzero"`
 }
 
 // RelationType Relation type structure definition
@@ -188,7 +169,7 @@ type RelationType struct {
 	Name       string   `json:"name"`                  // Relation type name
 	Tags       []string `json:"tags,omitempty"`        // Tags
 	Comment    string   `json:"comment,omitempty"`     // Comment
-	Score      float64  `json:"_score,omitempty"`      // Score
+	Score      float64  `json:"_score,omitzero"`       // Score
 
 	SourceObjectTypeID string `json:"source_object_type_id"`        // Source object type ID
 	TargetObjectTypeID string `json:"target_object_type_id"`        // Target object type ID
@@ -267,22 +248,6 @@ func (r *RelationType) MayHaveFallback() bool {
 	return r.Constraints == nil || len(r.Constraints.Characteristics) == 0
 }
 
-// ActionType Action type structure definition
-type ActionType struct {
-	ModuleType string   `json:"module_type,omitempty"` // Module type
-	ID         string   `json:"id"`                    // Action type ID
-	Name       string   `json:"name"`                  // Action type name
-	Tags       []string `json:"tags,omitempty"`        // Tags
-	Comment    string   `json:"comment,omitempty"`     // Comment
-	Score      float64  `json:"_score,omitempty"`      // Score
-
-	ObjectTypeID string `json:"object_type_id"` // Object type ID bound to action type
-	// Lifecycle says whether the action type is still in use (BKN spec 3.0 §4.3); nil is active.
-	Lifecycle *Lifecycle `json:"lifecycle,omitempty"`
-	// Aliases are other names of the action type (BKN spec 3.0 §8.2). search_schema surfaces them.
-	Aliases []string `json:"aliases,omitempty"`
-}
-
 // ConceptGroup BKN concept group structure used by exported knowledge-network detail.
 //
 // Tags and Comment carry the group's semantics. BKN stores them (t_concept_group
@@ -300,7 +265,6 @@ type ConceptGroup struct {
 	ObjectTypeIDs []string        `json:"object_type_ids,omitempty"`
 	ObjectTypes   []*ObjectType   `json:"object_types,omitempty"`
 	RelationTypes []*RelationType `json:"relation_types,omitempty"`
-	ActionTypes   []*ActionType   `json:"action_types,omitempty"`
 }
 
 type KnCondValueFrom string
@@ -343,55 +307,19 @@ type QueryConceptsReq struct {
 	NeedTotal     bool            `json:"need_total"` // Whether total count is needed, default false
 	// ExcludeDeprecated asks bkn-backend to leave deprecated concepts out. A bkn-backend before
 	// the field ignores it and returns them.
-	ExcludeDeprecated bool `json:"exclude_deprecated,omitempty"`
-}
-
-// Concepts Retrieved concepts list
-type Concepts struct {
-	Entries     []any `json:"entries"`
-	TotalCount  int64 `json:"total_count,omitempty"`
-	SearchAfter []any `json:"search_after,omitempty"`
-	OverallMs   int64 `json:"overall_ms"`
+	ExcludeDeprecated bool `json:"exclude_deprecated,omitzero"`
 }
 
 // ObjectTypeConcepts Object type concepts list
 type ObjectTypeConcepts struct {
-	Entries    []*ObjectType `json:"entries"`               // Object type data
-	TotalCount int64         `json:"total_count,omitempty"` // Total count
+	Entries    []*ObjectType `json:"entries"`              // Object type data
+	TotalCount int64         `json:"total_count,omitzero"` // Total count
 }
 
 // RelationTypeConcepts Relation type concepts list
 type RelationTypeConcepts struct {
-	Entries    []*RelationType `json:"entries"`               // Relation type data
-	TotalCount int64           `json:"total_count,omitempty"` // Total count
-}
-
-// ActionTypeConcepts Action type concepts list
-type ActionTypeConcepts struct {
-	Entries    []*ActionType `json:"entries"`               // Action type data
-	TotalCount int64         `json:"total_count,omitempty"` // Total count
-}
-
-// MetricType Metric type structure definition
-type MetricType struct {
-	ID                 string `json:"id"`                            // Metric ID
-	Version            int    `json:"version,omitempty"`             // Published object-metric version
-	Name               string `json:"name"`                          // Metric name
-	Comment            string `json:"comment,omitempty"`             // Metric comment
-	UnitType           string `json:"unit_type,omitempty"`           // Unit type
-	Unit               string `json:"unit,omitempty"`                // Unit
-	MetricType         string `json:"metric_type"`                   // Metric type
-	ScopeType          string `json:"scope_type"`                    // Scope type
-	ScopeRef           string `json:"scope_ref"`                     // Scope ref
-	TimeDimension      any    `json:"time_dimension,omitempty"`      // Time dimension
-	CalculationFormula any    `json:"calculation_formula,omitempty"` // Legacy calculation formula, absent on V1 metrics
-	AnalysisDimensions any    `json:"analysis_dimensions,omitempty"` // Analysis dimensions
-}
-
-// MetricTypeConcepts Metric type concepts list
-type MetricTypeConcepts struct {
-	Entries    []*MetricType `json:"entries"`               // Metric type data
-	TotalCount int64         `json:"total_count,omitempty"` // Total count
+	Entries    []*RelationType `json:"entries"`              // Relation type data
+	TotalCount int64           `json:"total_count,omitzero"` // Total count
 }
 
 // KnowledgeNetworkDetail Knowledge network detail with full schema
@@ -402,23 +330,10 @@ type KnowledgeNetworkDetail struct {
 	ConceptGroups []*ConceptGroup `json:"concept_groups"` // Concept groups
 	ObjectTypes   []*ObjectType   `json:"object_types"`   // Object types
 	RelationTypes []*RelationType `json:"relation_types"` // Relation types
-	ActionTypes   []*ActionType   `json:"action_types"`   // Action types
-	// MountedCapabilities counts what the network mounted, by kind. This tool answers "what is
-	// this network", and without it the answer stopped at the concept model: a network with three
-	// Skills and twenty one tools read as one that had none, and an agent had no reason to go
-	// looking. The platform's own export format carries these as part of the network, so leaving
-	// them out here made two surfaces disagree about what a knowledge network is.
-	//
-	// Counts, not the catalogue, for the same reason RelatedMetricCount is: enough to know the
-	// layer is there and worth a call to search_capabilities, without carrying an input schema per
-	// tool into every "describe this network" answer.
-	MountedCapabilities *MountedCapabilityCounts `json:"mounted_capabilities,omitempty"`
-
-	// The three counts appear only on the navigation shell -- see ReduceToNavigationShell.
+	// The two counts appear only on the navigation shell -- see ReduceToNavigationShell.
 	// On every other answer the arrays are the count, so repeating it would be noise.
-	ObjectTypeCount   int `json:"object_type_count,omitempty"`
-	RelationTypeCount int `json:"relation_type_count,omitempty"`
-	ActionTypeCount   int `json:"action_type_count,omitempty"`
+	ObjectTypeCount   int `json:"object_type_count,omitzero"`
+	RelationTypeCount int `json:"relation_type_count,omitzero"`
 	// Notice appears whenever the answer carries less than the level asked for: on the
 	// navigation shell, and on an outline (see FitWithin).
 	Notice string `json:"notice,omitempty"`
@@ -426,53 +341,17 @@ type KnowledgeNetworkDetail struct {
 	navigationShell bool
 }
 
-// MountedCapabilityCounts is how many capabilities of each kind a network has mounted.
-//
-// It is a property of the network rather than of the caller, like RelatedMetricCount: which
-// capabilities this account may see or run is search_capabilities' question, and answering it in
-// two places would be two answers to maintain.
-type MountedCapabilityCounts struct {
-	Total    int `json:"total"`
-	Skill    int `json:"skill"`
-	Function int `json:"function"`
-	MCPTool  int `json:"mcp_tool"`
-}
-
-// AttachMountedCapabilities records what the network mounted, by kind.
-//
-// Left absent rather than zeroed when the bindings could not be read: absent means unknown, a
-// present zero means the network really has mounted nothing. Collapsing the two would tell an
-// agent a network is empty because a lookup failed.
-func (d *KnowledgeNetworkDetail) AttachMountedCapabilities(refs []*CapabilityRef) {
-	if d == nil {
-		return
+// MarshalJSON marks concept lists omitted by the navigation shell as null.
+func (d KnowledgeNetworkDetail) MarshalJSON() ([]byte, error) {
+	type detail KnowledgeNetworkDetail
+	if !d.navigationShell {
+		return jsoncodec.Marshal(detail(d))
 	}
-	d.MountedCapabilities = CountMountedCapabilities(refs)
-}
-
-// CountMountedCapabilities tallies bindings by kind, ignoring anything malformed.
-//
-// A binding with no capability id is not a mount anyone can act on, and counting it would promise
-// a capability search_capabilities will never return.
-func CountMountedCapabilities(refs []*CapabilityRef) *MountedCapabilityCounts {
-	counts := &MountedCapabilityCounts{}
-	for _, ref := range refs {
-		if ref == nil || strings.TrimSpace(ref.CapabilityID) == "" {
-			continue
-		}
-		switch ref.CapabilityType {
-		case CapabilityTypeSkill:
-			counts.Skill++
-		case CapabilityTypeFunction:
-			counts.Function++
-		case CapabilityTypeMCPTool:
-			counts.MCPTool++
-		default:
-			continue
-		}
-		counts.Total++
-	}
-	return counts
+	return jsoncodec.Marshal(struct {
+		detail
+		ObjectTypes   *[]*ObjectType   `json:"object_types"`
+		RelationTypes *[]*RelationType `json:"relation_types"`
+	}{detail: detail(d)})
 }
 
 // MaxSummaryObjectTypes is the size past which get_kn_detail answers with the
@@ -523,10 +402,8 @@ func (d *KnowledgeNetworkDetail) ReduceToNavigationShell() {
 	}
 	d.ObjectTypeCount = len(d.ObjectTypes)
 	d.RelationTypeCount = len(d.RelationTypes)
-	d.ActionTypeCount = len(d.ActionTypes)
 	d.ObjectTypes = nil
 	d.RelationTypes = nil
-	d.ActionTypes = nil
 	d.navigationShell = true
 }
 
@@ -590,7 +467,6 @@ func (d *KnowledgeNetworkDetail) Slim(level string) {
 		}
 		g.ObjectTypes = nil
 		g.RelationTypes = nil
-		g.ActionTypes = nil
 	}
 	for _, o := range d.ObjectTypes {
 		if o != nil {
@@ -602,25 +478,12 @@ func (d *KnowledgeNetworkDetail) Slim(level string) {
 			r.Score = 0
 		}
 	}
-	for _, a := range d.ActionTypes {
-		if a != nil {
-			a.Score = 0
-			a.Aliases = nil
-		}
-	}
 	// Property and relation declarations are search_schema's to surface; no level of this answer
 	// carries them, except lifecycle and the fallback marking (see OmitRelationDeclarations).
 	OmitPropertyDeclarations(d.ObjectTypes)
 	OmitRelationDeclarations(d.RelationTypes)
 	if level == DetailLevelFull {
 		return
-	}
-	for _, a := range d.ActionTypes {
-		if a == nil {
-			continue
-		}
-		a.ModuleType = ""
-		a.Comment = ""
 	}
 	for _, o := range d.ObjectTypes {
 		if o == nil {
@@ -668,11 +531,15 @@ type ObjectTypesResp struct {
 	KnID        string        `json:"kn_id"`
 	ObjectTypes []*ObjectType `json:"object_types"`
 	Missing     []string      `json:"missing,omitempty"`
+	// MissingFields lists the names a call asked for in fields that an object type does not have
+	// or the caller may not see.
+	MissingFields []MissingField `json:"missing_fields,omitempty"`
 
 	// The two below appear only when the caller listed instead of naming ids.
 	// TotalCount is how many object types the caller may see in this network, so a
-	// page can be read as "20 of 1000" rather than "20, and who knows".
-	TotalCount int64 `json:"total_count,omitempty"`
+	// page can be read as "20 of 1000" rather than "20, and who knows". It is set on
+	// every listing, so an empty one says 0 (#3414), and nil when ids were named.
+	TotalCount *int64 `json:"total_count,omitempty"`
 	// NextOffset is the offset that continues the walk, absent on the last page.
 	// The caller should not compute it: what it means is this service's business,
 	// and a caller that derives it will be wrong the day the walk changes.
@@ -754,7 +621,7 @@ type RelationTypesResp struct {
 
 	// The three below appear only when the caller listed instead of naming ids, and
 	// mean what they mean on ObjectTypesResp.
-	TotalCount int64  `json:"total_count,omitempty"`
+	TotalCount *int64 `json:"total_count,omitempty"`
 	NextOffset *int   `json:"next_offset,omitempty"`
 	Notice     string `json:"notice,omitempty"`
 }
@@ -846,8 +713,8 @@ func (d *KnowledgeNetworkDetail) FilterRelationTypes(ids []string) (matched []*R
 // ListKnReq lists the query parameters of the knowledge network.
 type ListKnReq struct {
 	NamePattern string `json:"name_pattern,omitempty"` // Fuzzy-filter by name.
-	Limit       int    `json:"limit,omitempty"`        // Number of single pages, default 20.
-	Offset      int    `json:"offset,omitempty"`       // Offset, used to turn pages.
+	Limit       int    `json:"limit,omitzero"`         // Number of single pages, default 20.
+	Offset      int    `json:"offset,omitzero"`        // Offset, used to turn pages.
 	Sort        string `json:"sort,omitempty"`         // Sortfield, default update_time.
 	Direction   string `json:"direction,omitempty"`    // Asc / desc, default desc.
 }
@@ -881,10 +748,10 @@ type CypherQueryReq struct {
 	ObjectProperties map[string][]string `json:"object_properties,omitempty"`
 	// Explain asks for the query's plan instead of its rows: the query is
 	// compiled and authorized as it would be to run, and nothing is read.
-	Explain bool `json:"explain,omitempty"`
+	Explain bool `json:"explain,omitzero"`
 	// TimeoutSec asks bkn-backend for a statement timeout shorter than its
 	// configured one, in seconds; zero leaves the configured one.
-	TimeoutSec int `json:"timeout_sec,omitempty"`
+	TimeoutSec int `json:"timeout_sec,omitzero"`
 }
 
 // CypherQueryColumn is one output column of a Cypher query.
@@ -909,7 +776,7 @@ type CypherQueryResp struct {
 	Plan json.RawMessage `json:"plan,omitempty"`
 	// Limited says the query wrote no LIMIT and stopped at the default
 	// number of rows, so more may match.
-	Limited            bool                     `json:"limited,omitempty"`
+	Limited            bool                     `json:"limited,omitzero"`
 	TraceDescriptor    json.RawMessage          `json:"-"`
 	PermissionImpacts  []ObjectPermissionImpact `json:"-"`
 	PermissionGuidance []*PermissionGuidance    `json:"permission_guidance,omitempty"`
@@ -920,7 +787,7 @@ type CypherQueryResp struct {
 type ObjectPermissionImpact struct {
 	ObjectTypeID     string   `json:"object_type_id"`
 	Properties       []string `json:"properties,omitempty"`
-	RowFilterApplied bool     `json:"row_filter_applied,omitempty"`
+	RowFilterApplied bool     `json:"row_filter_applied,omitzero"`
 }
 
 type BknBackendAccess interface {
@@ -951,39 +818,47 @@ type BknBackendAccess interface {
 	SearchRelationTypes(ctx context.Context, query *QueryConceptsReq) (releationTypes *RelationTypeConcepts, err error)
 	// GetRelationTypeDetail Get relation type details
 	GetRelationTypeDetail(ctx context.Context, knID string, rtIDs []string, includeDetail bool) ([]*RelationType, error)
-
-	// SearchActionTypes Search action types
-	SearchActionTypes(ctx context.Context, query *QueryConceptsReq) (actionTypes *ActionTypeConcepts, err error)
-	// GetActionTypeDetail Get action type details
-	GetActionTypeDetail(ctx context.Context, knID string, atIDs []string, includeDetail bool) ([]*ActionType, error)
-
-	// SearchMetricTypes searches published Object Metrics V1 definitions.
-	SearchMetricTypes(ctx context.Context, query *QueryConceptsReq) (metricTypes *MetricTypeConcepts, err error)
-
-	// ListMetricsByObjectTypes enumerates caller-visible published Object Metrics V1
-	// definitions owned by the given object types.
-	//
-	// SearchMetricTypes performs text recall over the same registry; this operation
-	// returns all visible metrics owned by the requested object types.
-	ListMetricsByObjectTypes(ctx context.Context, knID string, otIDs []string) ([]*RelatedMetric, error)
-
-	// ListKNCapabilities returns the Skills and Function tools bound to one knowledge network
-	// branch. capabilityType narrows the answer to "skill" or "function"; empty returns both.
-	//
-	// An empty list means the branch has bound nothing, and callers must treat it as an empty
-	// scope rather than an unrestricted one. That is the whole point of the switch away from
-	// object-type recall: the old "no relation type means the whole network" rule made an
-	// unconfigured network look maximally permissive.
-	ListKNCapabilities(ctx context.Context, knID, branch, capabilityType string) ([]*CapabilityRef, error)
 }
 
-// BranchBknBackendAccess is required when metric discovery names a non-main
+// PropertySearchBknBackendAccess finds the data properties of some object types a question is
+// about. search_schema uses it to give a wide object type's relevant properties in full; a client
+// without it leaves every property in.
+type PropertySearchBknBackendAccess interface {
+	SearchObjectTypeProperties(ctx context.Context, knID string, req *PropertySearchReq) (*PropertySearchResp, error)
+}
+
+// PropertySearchReq is the body of bkn-backend's object type property search.
+type PropertySearchReq struct {
+	Query          string   `json:"query"`
+	ObjectTypeIDs  []string `json:"object_type_ids"`
+	LimitPerObject int      `json:"limit_per_object,omitempty"`
+}
+
+// PropertySearchResp lists, per object type, the properties found, best first. An object type
+// without any is left out.
+type PropertySearchResp struct {
+	Entries []*ObjectTypePropertyHits `json:"entries"`
+	// Semantic is true when bkn-backend compared meanings with a query vector. False, or absent
+	// from an older bkn-backend, means it matched words only.
+	Semantic bool `json:"semantic"`
+}
+
+type ObjectTypePropertyHits struct {
+	ObjectTypeID string         `json:"object_type_id"`
+	Properties   []*PropertyHit `json:"properties"`
+}
+
+type PropertyHit struct {
+	Name  string  `json:"name"`
+	Score float64 `json:"score"`
+}
+
+// BranchBknBackendAccess is required when discovery names a non-main
 // branch. Legacy readers continue to serve the default main branch only.
 type BranchBknBackendAccess interface {
 	GetKnowledgeNetworkDetailBranch(ctx context.Context, knID, branch string) (*KnowledgeNetworkDetail, error)
 	ListObjectTypesBranch(ctx context.Context, knID, branch string, offset, limit int) (*ObjectTypePage, error)
 	GetObjectTypeDetailBranch(ctx context.Context, knID, branch string, otIDs []string, includeDetail bool) ([]*ObjectType, error)
-	ListMetricsByObjectTypesBranch(ctx context.Context, knID, branch string, otIDs []string) ([]*RelatedMetric, error)
 }
 
 // KNProxyResolver is implemented by BKN clients used on managed execution
@@ -1016,20 +891,7 @@ type ValueType struct {
 type ValueTypeEnum struct {
 	Value      string `json:"value"`
 	Display    string `json:"display"`
-	Deprecated bool   `json:"deprecated,omitempty"`
-}
-
-// CapabilityRef is one capability a knowledge network branch has bound. Only the reference
-// travels: the master data lives in the execution factory, and Context Loader reads it there
-// directly, so having bkn-backend fill in names would only add a hop.
-//
-// A skill is identified by CapabilityID alone; a function needs BoxID too, because a tool id is
-// scoped to its box.
-type CapabilityRef struct {
-	ID             string `json:"id"`
-	CapabilityType string `json:"capability_type"`
-	BoxID          string `json:"box_id"`
-	CapabilityID   string `json:"capability_id"`
+	Deprecated bool   `json:"deprecated,omitzero"`
 }
 
 // KNProxyBinding identifies one exact server-derived capability grant source.
@@ -1043,22 +905,12 @@ type KNProxyBinding struct {
 }
 
 const (
-	KNProxyChildTypeCapability = "capability_binding"
-	// KNProxyChildTypeActionType binds an action type to the Tool box or MCP
-	// server its action source names. Context Loader uses it only to read that
-	// target's invocation contract; running the action stays with ontology-query.
-	KNProxyChildTypeActionType = "action_type"
 	// KNProxyChildTypeLogicProperty binds an object type's logic property to the
 	// Tool box its tool data source names. Context Loader uses it only to read
 	// that tool's definition; running it stays with ontology-query.
 	KNProxyChildTypeLogicProperty = "logic_property"
 	KNProxyTargetTypeToolBox      = "tool_box"
-	KNProxyTargetTypeFunction     = "function"
-	KNProxyTargetTypeMCP          = "mcp"
-	// KNProxyTargetTypeSkill is a Skill mounted on the network. The proxy only
-	// reads it, relying on its execute grant; running a Skill stays caller-scoped.
-	KNProxyTargetTypeSkill  = "skill"
-	KNProxyOperationExecute = "execute"
+	KNProxyOperationExecute       = "execute"
 )
 
 // KNProxyAccount is the runtime subset of BKN's managed proxy mapping.
@@ -1070,15 +922,6 @@ type KNProxyAccount struct {
 	Version          int64  `json:"version"`
 	SyncStatus       string `json:"sync_status"`
 }
-
-// Capability types a knowledge network can bind.
-const (
-	CapabilityTypeSkill    = "skill"
-	CapabilityTypeFunction = "function"
-	// CapabilityTypeMCPTool is one tool of an MCP Server, addressed by (mcp_id, tool_name) and
-	// executed through the MCP proxy rather than the toolbox proxy.
-	CapabilityTypeMCPTool = "mcp_tool"
-)
 
 // OmitPropertyDeclarations clears the BKN spec 3.0 property declarations and the object type and
 // property aliases from the given object types. Only search_schema surfaces them; get_kn_detail

@@ -15,11 +15,11 @@ import (
 	"sync"
 
 	sq "github.com/Masterminds/squirrel"
-	"github.com/bytedance/sonic"
 	libCommon "github.com/openbkn-ai/bkn-foundry/comm-go/common"
 	libdb "github.com/openbkn-ai/bkn-foundry/comm-go/db"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/i18n"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -84,7 +84,7 @@ func (ota *objectTypeAccess) CheckObjectTypeExistByID(ctx context.Context, knID 
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var name string
 	err = ota.db.QueryRow(sqlStr, vals...).Scan(&name)
@@ -124,7 +124,7 @@ func (ota *objectTypeAccess) CheckObjectTypeExistByName(ctx context.Context, knI
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var otID string
 	err = ota.db.QueryRow(sqlStr, vals...).Scan(
@@ -176,7 +176,7 @@ func (ota *objectTypeAccess) GetObjectTypeIdentitiesByIDsOrNames(ctx context.Con
 			common.LogSafeError(ctx, "Failed to build object type identity query", err)
 			return nil, err
 		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 		rows, err := ota.db.Query(sqlStr, vals...)
 		if err != nil {
 			common.LogSafeError(ctx, "Query object type identities failed", err)
@@ -220,13 +220,13 @@ func (ota *objectTypeAccess) CreateObjectType(ctx context.Context, tx *sql.Tx, o
 	tagsStr := libCommon.TagSlice2TagString(objectType.Tags)
 
 	// 2.0 Serialize the data source.
-	dataSourceBytes, err := sonic.Marshal(objectType.DataSource)
+	dataSourceBytes, err := jsoncodec.Marshal(objectType.DataSource)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal DataSource, err", err)
 		return err
 	}
 	// 2.1 Serialize data properties.
-	dataPropertiesBytes, err := sonic.Marshal(objectType.DataProperties)
+	dataPropertiesBytes, err := jsoncodec.Marshal(storedDataProperties(objectType.DataProperties))
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal DataProperties, err", err)
 		return err
@@ -242,15 +242,20 @@ func (ota *objectTypeAccess) CreateObjectType(ctx context.Context, tx *sql.Tx, o
 		return err
 	}
 	// 2.2 Serialize logical properties.
-	logicPropertiesBytes, err := sonic.Marshal(objectType.LogicProperties)
+	logicPropertiesBytes, err := jsoncodec.Marshal(objectType.LogicProperties)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal LogicProperties, err", err)
 		return err
 	}
 	// 2.3 Serialize the primary key array.
-	primaryKeysBytes, err := sonic.Marshal(objectType.PrimaryKeys)
+	primaryKeysBytes, err := jsoncodec.Marshal(objectType.PrimaryKeys)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal PrimaryKeys, err", err)
+		return err
+	}
+	kinds, event, err := encodeKinds(objectType)
+	if err != nil {
+		common.LogSafeError(ctx, "Failed to marshal Kinds, err", err)
 		return err
 	}
 
@@ -281,6 +286,8 @@ func (ota *objectTypeAccess) CreateObjectType(ctx context.Context, tx *sql.Tx, o
 			"f_updater_type",
 			"f_update_time",
 			"f_revision",
+			"f_kinds",
+			"f_event",
 		).
 		Values(
 			objectType.OTID,
@@ -307,7 +314,9 @@ func (ota *objectTypeAccess) CreateObjectType(ctx context.Context, tx *sql.Tx, o
 			objectType.Updater.ID,
 			objectType.Updater.Type,
 			objectType.UpdateTime,
-			interfaces.NewDefinitionRevision()).
+			interfaces.NewDefinitionRevision(),
+			kinds,
+			event).
 		ToSql()
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to build the sql of insert object type, error", err)
@@ -315,7 +324,7 @@ func (ota *objectTypeAccess) CreateObjectType(ctx context.Context, tx *sql.Tx, o
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if tx != nil {
 		_, err = tx.Exec(sqlStr, vals...)
@@ -347,7 +356,7 @@ func (ota *objectTypeAccess) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 			"f_id", "f_name", "f_tags", "f_comment", "f_icon", "f_color", "f_bkn_raw_content",
 			"f_kn_id", "f_branch", "f_data_source", "f_data_properties", "f_aliases", "f_lifecycle_status", "f_deprecation", "f_logic_properties",
 			"f_primary_keys", "f_display_key", "f_incremental_key", "f_creator", "f_creator_type",
-			"f_create_time", "f_updater", "f_updater_type", "f_update_time", "f_revision",
+			"f_create_time", "f_updater", "f_updater_type", "f_update_time", "f_revision", "f_kinds", "f_event",
 		)
 		for _, objectType := range objectTypes[start:end] {
 			values, err := objectTypeInsertValues(objectType)
@@ -362,7 +371,7 @@ func (ota *objectTypeAccess) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 			common.LogSafeError(ctx, "Failed to build the sql of batch insert object types", err)
 			return err
 		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 		if tx != nil {
 			_, err = tx.Exec(sqlStr, vals...)
 		} else {
@@ -377,12 +386,35 @@ func (ota *objectTypeAccess) CreateObjectTypes(ctx context.Context, tx *sql.Tx,
 	return nil
 }
 
+// storedDataProperties is the data property list as a definition stores it: without
+// filterable and mapped_field_missing, which a response projects from the bound
+// resource's schema. A client that saves back the detail it read would otherwise store a
+// copy that goes stale when the resource changes, and the views that read the stored
+// definition would repeat it. The caller's properties are not changed.
+func storedDataProperties(properties []*interfaces.DataProperty) []*interfaces.DataProperty {
+	if properties == nil {
+		return nil
+	}
+	stored := make([]*interfaces.DataProperty, len(properties))
+	for i, property := range properties {
+		if property == nil || (property.Filterable == nil && !property.MappedFieldMissing) {
+			stored[i] = property
+			continue
+		}
+		copied := *property
+		copied.Filterable = nil
+		copied.MappedFieldMissing = false
+		stored[i] = &copied
+	}
+	return stored
+}
+
 func objectTypeInsertValues(objectType *interfaces.ObjectType) ([]any, error) {
-	dataSourceBytes, err := sonic.Marshal(objectType.DataSource)
+	dataSourceBytes, err := jsoncodec.Marshal(objectType.DataSource)
 	if err != nil {
 		return nil, err
 	}
-	dataPropertiesBytes, err := sonic.Marshal(objectType.DataProperties)
+	dataPropertiesBytes, err := jsoncodec.Marshal(storedDataProperties(objectType.DataProperties))
 	if err != nil {
 		return nil, err
 	}
@@ -394,11 +426,15 @@ func objectTypeInsertValues(objectType *interfaces.ObjectType) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	logicPropertiesBytes, err := sonic.Marshal(objectType.LogicProperties)
+	logicPropertiesBytes, err := jsoncodec.Marshal(objectType.LogicProperties)
 	if err != nil {
 		return nil, err
 	}
-	primaryKeysBytes, err := sonic.Marshal(objectType.PrimaryKeys)
+	primaryKeysBytes, err := jsoncodec.Marshal(objectType.PrimaryKeys)
+	if err != nil {
+		return nil, err
+	}
+	kinds, event, err := encodeKinds(objectType)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +444,7 @@ func objectTypeInsertValues(objectType *interfaces.ObjectType) ([]any, error) {
 		dataSourceBytes, dataPropertiesBytes, aliases, lifecycleStatus, deprecation, logicPropertiesBytes, primaryKeysBytes, objectType.DisplayKey,
 		objectType.IncrementalKey, objectType.Creator.ID, objectType.Creator.Type, objectType.CreateTime,
 		objectType.Updater.ID, objectType.Updater.Type, objectType.UpdateTime, interfaces.NewDefinitionRevision(),
+		kinds, event,
 	}, nil
 }
 
@@ -442,7 +479,7 @@ func (ota *objectTypeAccess) CreateObjectTypeStatus(ctx context.Context, tx *sql
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	if tx != nil {
 		_, err = tx.Exec(sqlStr, vals...)
@@ -484,7 +521,7 @@ func (ota *objectTypeAccess) CreateObjectTypeStatuses(ctx context.Context, tx *s
 			common.LogSafeError(ctx, "Failed to build the sql of batch insert object type statuses", err)
 			return err
 		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 		if tx != nil {
 			_, err = tx.Exec(sqlStr, vals...)
 		} else {
@@ -524,6 +561,8 @@ func (ota *objectTypeAccess) ListObjectTypes(ctx context.Context, tx *sql.Tx, qu
 		"ot.f_aliases",
 		"ot.f_lifecycle_status",
 		"ot.f_deprecation",
+		"ot.f_kinds",
+		"ot.f_event",
 		"ot.f_logic_properties",
 		"ot.f_primary_keys",
 		"ot.f_display_key",
@@ -569,7 +608,7 @@ func (ota *objectTypeAccess) ListObjectTypes(ctx context.Context, tx *sql.Tx, qu
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var rows *sql.Rows
 	if tx != nil {
@@ -596,6 +635,8 @@ func (ota *objectTypeAccess) ListObjectTypes(ctx context.Context, tx *sql.Tx, qu
 			aliasesBytes         []byte
 			lifecycleStatusBytes []byte
 			deprecationBytes     []byte
+			kindsBytes           []byte
+			eventBytes           []byte
 			logicPropertiesBytes []byte
 			primaryKeysBytes     []byte
 		)
@@ -614,6 +655,8 @@ func (ota *objectTypeAccess) ListObjectTypes(ctx context.Context, tx *sql.Tx, qu
 			&aliasesBytes,
 			&lifecycleStatusBytes,
 			&deprecationBytes,
+			&kindsBytes,
+			&eventBytes,
 			&logicPropertiesBytes,
 			&primaryKeysBytes,
 			&objectType.DisplayKey,
@@ -651,6 +694,7 @@ func (ota *objectTypeAccess) ListObjectTypes(ctx context.Context, tx *sql.Tx, qu
 		// 2.1 Deserialize data properties.
 		objectType.Aliases = common.DecodeStoredAliases(ctx, aliasesBytes)
 		objectType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
+		objectType.Kinds, objectType.Event = decodeKinds(kindsBytes, eventBytes)
 		err = common.UnmarshalStoredJSON(dataPropertiesBytes, &objectType.DataProperties)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal dataProperties after getting object type, err", err)
@@ -698,6 +742,8 @@ func (ota *objectTypeAccess) ListObjectTypeSummaries(ctx context.Context, tx *sq
 		"ot.f_aliases",
 		"ot.f_lifecycle_status",
 		"ot.f_deprecation",
+		"ot.f_kinds",
+		"ot.f_event",
 		"ot.f_creator",
 		"ot.f_creator_type",
 		"ot.f_create_time",
@@ -732,7 +778,7 @@ func (ota *objectTypeAccess) ListObjectTypeSummaries(ctx context.Context, tx *sq
 	if err != nil {
 		return nil, err
 	}
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 	var rows *sql.Rows
 	if tx != nil {
 		rows, err = tx.QueryContext(ctx, sqlStr, vals...)
@@ -751,7 +797,7 @@ func (ota *objectTypeAccess) ListObjectTypeSummaries(ctx context.Context, tx *sq
 			Status:     &interfaces.ObjectTypeStatus{},
 		}
 		var tags string
-		var dataSource, aliases, lifecycleStatus, deprecation []byte
+		var dataSource, aliases, lifecycleStatus, deprecation, kinds, event []byte
 		if err := rows.Scan(
 			&item.OTID,
 			&item.OTName,
@@ -765,6 +811,8 @@ func (ota *objectTypeAccess) ListObjectTypeSummaries(ctx context.Context, tx *sq
 			&aliases,
 			&lifecycleStatus,
 			&deprecation,
+			&kinds,
+			&event,
 			&item.Creator.ID,
 			&item.Creator.Type,
 			&item.CreateTime,
@@ -789,6 +837,7 @@ func (ota *objectTypeAccess) ListObjectTypeSummaries(ctx context.Context, tx *sq
 		// aliases and lifecycle too.
 		item.Aliases = common.DecodeStoredAliases(ctx, aliases)
 		item.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatus, deprecation))
+		item.Kinds, item.Event = decodeKinds(kinds, event)
 		result = append(result, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -822,7 +871,7 @@ func (ota *objectTypeAccess) ListObjectTypeLogicProperties(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 	rows, err := ota.db.QueryContext(ctx, sqlStr, vals...)
 	if err != nil {
 		return nil, err
@@ -874,7 +923,7 @@ func (ota *objectTypeAccess) GetObjectTypesTotal(ctx context.Context, query inte
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	total := 0
 	err = ota.db.QueryRow(sqlStr, vals...).Scan(&total)
@@ -912,6 +961,8 @@ func (ota *objectTypeAccess) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, 
 		"ot.f_aliases",
 		"ot.f_lifecycle_status",
 		"ot.f_deprecation",
+		"ot.f_kinds",
+		"ot.f_event",
 		"ot.f_logic_properties",
 		"ot.f_primary_keys",
 		"ot.f_display_key",
@@ -942,7 +993,7 @@ func (ota *objectTypeAccess) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, 
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	objectType := interfaces.ObjectType{
 		ModuleType: interfaces.MODULE_TYPE_OBJECT_TYPE,
@@ -955,6 +1006,8 @@ func (ota *objectTypeAccess) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, 
 		aliasesBytes         []byte
 		lifecycleStatusBytes []byte
 		deprecationBytes     []byte
+		kindsBytes           []byte
+		eventBytes           []byte
 		logicPropertiesBytes []byte
 		primaryKeysBytes     []byte
 	)
@@ -980,6 +1033,8 @@ func (ota *objectTypeAccess) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, 
 		&aliasesBytes,
 		&lifecycleStatusBytes,
 		&deprecationBytes,
+		&kindsBytes,
+		&eventBytes,
 		&logicPropertiesBytes,
 		&primaryKeysBytes,
 		&objectType.DisplayKey,
@@ -1027,6 +1082,7 @@ func (ota *objectTypeAccess) GetObjectTypeByID(ctx context.Context, tx *sql.Tx, 
 	// 2.1 Deserialize data properties.
 	objectType.Aliases = common.DecodeStoredAliases(ctx, aliasesBytes)
 	objectType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
+	objectType.Kinds, objectType.Event = decodeKinds(kindsBytes, eventBytes)
 	err = common.UnmarshalStoredJSON(dataPropertiesBytes, &objectType.DataProperties)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to unmarshal dataProperties after getting object type, err", err)
@@ -1076,6 +1132,8 @@ func (ota *objectTypeAccess) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx
 		"ot.f_aliases",
 		"ot.f_lifecycle_status",
 		"ot.f_deprecation",
+		"ot.f_kinds",
+		"ot.f_event",
 		"ot.f_logic_properties",
 		"ot.f_primary_keys",
 		"ot.f_display_key",
@@ -1127,7 +1185,7 @@ func (ota *objectTypeAccess) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var rows *sql.Rows
 	if tx != nil {
@@ -1154,6 +1212,8 @@ func (ota *objectTypeAccess) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx
 			aliasesBytes         []byte
 			lifecycleStatusBytes []byte
 			deprecationBytes     []byte
+			kindsBytes           []byte
+			eventBytes           []byte
 			logicPropertiesBytes []byte
 			primaryKeysBytes     []byte
 		)
@@ -1173,6 +1233,8 @@ func (ota *objectTypeAccess) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx
 			&aliasesBytes,
 			&lifecycleStatusBytes,
 			&deprecationBytes,
+			&kindsBytes,
+			&eventBytes,
 			&logicPropertiesBytes,
 			&primaryKeysBytes,
 			&objectType.DisplayKey,
@@ -1210,6 +1272,7 @@ func (ota *objectTypeAccess) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx
 		// 2.1 Deserialize data properties.
 		objectType.Aliases = common.DecodeStoredAliases(ctx, aliasesBytes)
 		objectType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
+		objectType.Kinds, objectType.Event = decodeKinds(kindsBytes, eventBytes)
 		err = common.UnmarshalStoredJSON(dataPropertiesBytes, &objectType.DataProperties)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal dataProperties after getting object type, err", err)
@@ -1249,13 +1312,13 @@ func (ota *objectTypeAccess) UpdateObjectType(ctx context.Context, tx *sql.Tx, o
 	// Convert tags to a string.
 	tagsStr := libCommon.TagSlice2TagString(objectType.Tags)
 	// 2.0 Serialize the data source.
-	dataSourceBytes, err := sonic.Marshal(objectType.DataSource)
+	dataSourceBytes, err := jsoncodec.Marshal(objectType.DataSource)
 	if err != nil {
 		logger.Errorf("Failed to marshal DataSource, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 	// 2.1 Serialize data properties.
-	dataPropertiesBytes, err := sonic.Marshal(objectType.DataProperties)
+	dataPropertiesBytes, err := jsoncodec.Marshal(storedDataProperties(objectType.DataProperties))
 	if err != nil {
 		logger.Errorf("Failed to marshal DataProperties, err: %v", common.SafeErrorSummary(err))
 		return err
@@ -1271,15 +1334,20 @@ func (ota *objectTypeAccess) UpdateObjectType(ctx context.Context, tx *sql.Tx, o
 		return err
 	}
 	// 2.2 Serialize logical properties.
-	logicPropertiesBytes, err := sonic.Marshal(objectType.LogicProperties)
+	logicPropertiesBytes, err := jsoncodec.Marshal(objectType.LogicProperties)
 	if err != nil {
 		logger.Errorf("Failed to marshal LogicProperties, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 	// 2.3 Serialize the primary key array.
-	primaryKeysBytes, err := sonic.Marshal(objectType.PrimaryKeys)
+	primaryKeysBytes, err := jsoncodec.Marshal(objectType.PrimaryKeys)
 	if err != nil {
 		logger.Errorf("Failed to marshal PrimaryKeys, err: %v", common.SafeErrorSummary(err))
+		return err
+	}
+	kinds, event, err := encodeKinds(objectType)
+	if err != nil {
+		logger.Errorf("Failed to marshal Kinds, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 
@@ -1303,6 +1371,8 @@ func (ota *objectTypeAccess) UpdateObjectType(ctx context.Context, tx *sql.Tx, o
 		"f_updater_type":     objectType.Updater.Type,
 		"f_update_time":      objectType.UpdateTime,
 		"f_revision":         interfaces.NewDefinitionRevision(),
+		"f_kinds":            kinds,
+		"f_event":            event,
 	}
 	sqlStr, vals, err := sq.Update(OT_TABLE_NAME).
 		SetMap(data).
@@ -1316,7 +1386,7 @@ func (ota *objectTypeAccess) UpdateObjectType(ctx context.Context, tx *sql.Tx, o
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var (
 		ret     sql.Result
@@ -1369,7 +1439,7 @@ func (ota *objectTypeAccess) UpdateObjectTypes(ctx context.Context, tx *sql.Tx,
 	columns := []string{
 		"f_name", "f_tags", "f_comment", "f_icon", "f_color", "f_bkn_raw_content",
 		"f_data_source", "f_data_properties", "f_aliases", "f_lifecycle_status", "f_deprecation", "f_logic_properties", "f_primary_keys",
-		"f_display_key", "f_incremental_key", "f_updater", "f_updater_type", "f_update_time",
+		"f_display_key", "f_incremental_key", "f_updater", "f_updater_type", "f_update_time", "f_kinds", "f_event",
 	}
 	for start := 0; start < len(objectTypes); {
 		end := start
@@ -1424,7 +1494,7 @@ func (ota *objectTypeAccess) UpdateObjectTypes(ctx context.Context, tx *sql.Tx,
 		statement.WriteByte(')')
 
 		sqlStr := statement.String()
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(args)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(args)))
 		var err error
 		if tx != nil {
 			_, err = tx.Exec(sqlStr, args...)
@@ -1442,11 +1512,11 @@ func (ota *objectTypeAccess) UpdateObjectTypes(ctx context.Context, tx *sql.Tx,
 }
 
 func objectTypeUpdateValues(objectType *interfaces.ObjectType) ([]any, error) {
-	dataSourceBytes, err := sonic.Marshal(objectType.DataSource)
+	dataSourceBytes, err := jsoncodec.Marshal(objectType.DataSource)
 	if err != nil {
 		return nil, err
 	}
-	dataPropertiesBytes, err := sonic.Marshal(objectType.DataProperties)
+	dataPropertiesBytes, err := jsoncodec.Marshal(storedDataProperties(objectType.DataProperties))
 	if err != nil {
 		return nil, err
 	}
@@ -1458,11 +1528,15 @@ func objectTypeUpdateValues(objectType *interfaces.ObjectType) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	logicPropertiesBytes, err := sonic.Marshal(objectType.LogicProperties)
+	logicPropertiesBytes, err := jsoncodec.Marshal(objectType.LogicProperties)
 	if err != nil {
 		return nil, err
 	}
-	primaryKeysBytes, err := sonic.Marshal(objectType.PrimaryKeys)
+	primaryKeysBytes, err := jsoncodec.Marshal(objectType.PrimaryKeys)
+	if err != nil {
+		return nil, err
+	}
+	kinds, event, err := encodeKinds(objectType)
 	if err != nil {
 		return nil, err
 	}
@@ -1470,7 +1544,7 @@ func objectTypeUpdateValues(objectType *interfaces.ObjectType) ([]any, error) {
 		objectType.OTName, libCommon.TagSlice2TagString(objectType.Tags), objectType.Comment,
 		objectType.Icon, objectType.Color, objectType.BKNRawContent, dataSourceBytes, dataPropertiesBytes, aliases, lifecycleStatus, deprecation,
 		logicPropertiesBytes, primaryKeysBytes, objectType.DisplayKey, objectType.IncrementalKey,
-		objectType.Updater.ID, objectType.Updater.Type, objectType.UpdateTime,
+		objectType.Updater.ID, objectType.Updater.Type, objectType.UpdateTime, kinds, event,
 	}, nil
 }
 
@@ -1484,7 +1558,7 @@ func (ota *objectTypeAccess) UpdateDataProperties(ctx context.Context, tx *sql.T
 	)
 
 	// 2.1 Serialize data properties.
-	dataPropertiesBytes, err := sonic.Marshal(objectType.DataProperties)
+	dataPropertiesBytes, err := jsoncodec.Marshal(storedDataProperties(objectType.DataProperties))
 	if err != nil {
 		logger.Errorf("Failed to marshal DataProperties, err: %v", common.SafeErrorSummary(err))
 		return err
@@ -1510,7 +1584,7 @@ func (ota *objectTypeAccess) UpdateDataProperties(ctx context.Context, tx *sql.T
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	ret, err := tx.Exec(sqlStr, vals...)
 	if err != nil {
@@ -1551,7 +1625,7 @@ func (ota *objectTypeAccess) DeleteObjectTypesByIDs(ctx context.Context, tx *sql
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var ret sql.Result
 	if tx != nil {
@@ -1607,7 +1681,7 @@ func (ota *objectTypeAccess) DeleteObjectTypeStatusByIDs(ctx context.Context, tx
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var ret sql.Result
 	if tx != nil {
@@ -1657,7 +1731,7 @@ func (ota *objectTypeAccess) DeleteObjectTypesByKnID(ctx context.Context, tx *sq
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var ret sql.Result
 	if tx != nil {
@@ -1701,7 +1775,7 @@ func (ota *objectTypeAccess) DeleteObjectTypeStatusByKnID(ctx context.Context, t
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var ret sql.Result
 	if tx != nil {
@@ -1748,7 +1822,7 @@ func (ota *objectTypeAccess) GetObjectTypeIDsByKnID(ctx context.Context, knID st
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ota.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -1843,6 +1917,16 @@ func processQueryCondition(query interfaces.ObjectTypesQueryParams, subBuilder s
 		subBuilder = subBuilder.Where(sq.Eq{"ot.f_id": query.OTIDS})
 	}
 
+	if query.Kind != "" {
+		// f_kinds holds a JSON array of strings, so a kind is matched with its quotes.
+		subBuilder = subBuilder.Where(sq.Expr("instr(ot.f_kinds, ?) > 0", `"`+query.Kind+`"`))
+	}
+
+	if query.ExcludeKind != "" {
+		// An object type without kinds has NULL or an empty value there.
+		subBuilder = subBuilder.Where(sq.Expr("COALESCE(instr(ot.f_kinds, ?), 0) = 0", `"`+query.ExcludeKind+`"`))
+	}
+
 	return subBuilder
 }
 
@@ -1871,6 +1955,8 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 		"f_aliases",
 		"f_lifecycle_status",
 		"f_deprecation",
+		"f_kinds",
+		"f_event",
 		"f_logic_properties",
 		"f_primary_keys",
 		"f_display_key",
@@ -1891,7 +1977,7 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ota.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -1912,6 +1998,8 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 			aliasesBytes         []byte
 			lifecycleStatusBytes []byte
 			deprecationBytes     []byte
+			kindsBytes           []byte
+			eventBytes           []byte
 			logicPropertiesBytes []byte
 			primaryKeysBytes     []byte
 		)
@@ -1930,6 +2018,8 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 			&aliasesBytes,
 			&lifecycleStatusBytes,
 			&deprecationBytes,
+			&kindsBytes,
+			&eventBytes,
 			&logicPropertiesBytes,
 			&primaryKeysBytes,
 			&objectType.DisplayKey,
@@ -1959,6 +2049,7 @@ func (ota *objectTypeAccess) GetAllObjectTypesByKnID(ctx context.Context, knID s
 		// 2.1 Deserialize data properties.
 		objectType.Aliases = common.DecodeStoredAliases(ctx, aliasesBytes)
 		objectType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
+		objectType.Kinds, objectType.Event = decodeKinds(kindsBytes, eventBytes)
 		err = common.UnmarshalStoredJSON(dataPropertiesBytes, &objectType.DataProperties)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal dataProperties after getting object type, err", err)
@@ -2014,6 +2105,44 @@ func (ota *objectTypeAccess) ListAliasedObjectTypes(ctx context.Context, knID st
 			return nil, err
 		}
 		objectType.Aliases = common.DecodeStoredAliases(ctx, aliases)
+		result = append(result, objectType)
+	}
+	span.SetStatus(codes.Ok, "")
+	return result, rows.Err()
+}
+
+// ListHandlingEventClasses lists the ID, name, kinds and event configuration of every object type
+// of the branch whose event configuration names an action type: in a handling, or the action of
+// its escalation. One stored with a single handling_action is among them.
+func (ota *objectTypeAccess) ListHandlingEventClasses(ctx context.Context, knID string, branch string) ([]*interfaces.ObjectType, error) {
+	ctx, span := oteltrace.StartNamedClientSpan(ctx, "ListHandlingEventClasses")
+	defer span.End()
+
+	sqlStr, vals, err := sq.Select("f_id", "f_name", "f_kinds", "f_event").From(OT_TABLE_NAME).
+		Where(sq.Eq{"f_kn_id": knID}).
+		Where(sq.Eq{"f_branch": branch}).
+		Where(sq.Like{"f_event": "%action_type_id%"}).
+		ToSql()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := ota.db.Query(sqlStr, vals...)
+	if err != nil {
+		common.LogSafeError(ctx, "Query event classes that name action types failed", err)
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var result []*interfaces.ObjectType
+	for rows.Next() {
+		objectType := &interfaces.ObjectType{ModuleType: interfaces.MODULE_TYPE_OBJECT_TYPE}
+		var kinds, event []byte
+		if err = rows.Scan(&objectType.OTID, &objectType.OTName, &kinds, &event); err != nil {
+			return nil, err
+		}
+		objectType.Kinds, objectType.Event = decodeKinds(kinds, event)
+		if len(objectType.Event.ActionTypeReferences()) == 0 {
+			continue
+		}
 		result = append(result, objectType)
 	}
 	span.SetStatus(codes.Ok, "")

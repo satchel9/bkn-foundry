@@ -11,13 +11,13 @@ import (
 	"os"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/IBM/sarama"
-	"github.com/bytedance/sonic"
-	"github.com/google/uuid"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/hydra"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/mq"
 )
@@ -185,20 +185,12 @@ func NewWarnLog(logType string, op string, operator AuditOperator, obj AuditObje
 
 // NewWarnLogWithError creates a warning audit log from an HTTP error.
 func NewWarnLogWithError(logType string, op string, operator AuditOperator, obj AuditObject, err *httperrors.BaseError) {
-	auditLog := AuditLog{
-		Type:      logType,
-		Level:     WARN,
-		Operation: op,
-		OpTime:    time.Now().UnixNano(),
-		Operator:  operator,
-		Object:    obj,
-		Status:    FAILED,
-		Detail: map[string]string{
-			"detail": err.Error(),
-		},
+	// Use the error's JSON representation for audit data.
+	detail, encodeErr := jsoncodec.MarshalString(err)
+	if encodeErr != nil {
+		detail = err.ErrorCode
 	}
-
-	auditLogChan <- &auditLog
+	NewWarnLog(logType, op, operator, obj, FAILED, detail)
 }
 
 // initAuditLogHandler processes audit logs.
@@ -211,10 +203,7 @@ func initAuditLogHandler(mqSetting *mq.MQSetting) {
 		auditLog := <-auditLogChan
 
 		// Populate derived audit fields.
-		if err := transformLog(auditLog); err != nil {
-			logger.Errorf("generate audit log ID failed: %v", err)
-			continue
-		}
+		transformLog(auditLog)
 
 		// Send the audit log.
 		sendLog(auditLog)
@@ -222,12 +211,8 @@ func initAuditLogHandler(mqSetting *mq.MQSetting) {
 }
 
 // transformLog populates derived audit fields.
-func transformLog(auditLog *AuditLog) error {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	auditLog.ID = id.String()
+func transformLog(auditLog *AuditLog) {
+	auditLog.ID = uuid.NewV7().String()
 	auditLog.LogFrom = DEFAULT_AUDIT_LOG_FROM
 
 	var logInfoArr []string
@@ -246,13 +231,12 @@ func transformLog(auditLog *AuditLog) error {
 	auditLog.Description = strings.Join(logInfoArr, " ")
 
 	auditLog.Detail["status"] = auditLog.Status
-	return nil
 }
 
 // sendLog sends an audit log to Kafka.
 func sendLog(auditLog *AuditLog) {
 
-	auditLogStr, err := sonic.MarshalString(auditLog)
+	auditLogStr, err := jsoncodec.MarshalString(auditLog)
 	if err != nil {
 		logger.Errorf("marshal auditLog failed: %v", err)
 		return

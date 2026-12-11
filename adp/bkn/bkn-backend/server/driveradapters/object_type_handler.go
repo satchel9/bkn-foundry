@@ -28,6 +28,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/visitor"
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/permission"
 )
 
 func (r *restHandler) HandleObjectTypeGetOverrideByIn(c *gin.Context) {
@@ -647,7 +648,7 @@ func (r *restHandler) UpdateDataProperties(c *gin.Context) {
 	}
 
 	// Update the resource by ID.
-	err = r.ots.UpdateDataProperties(ctx, objectType, requestData.Entries)
+	err = r.ots.UpdateDataProperties(ctx, objectType, requestData.Entries, strictMode)
 	if err != nil {
 		httpErr := err.(*httperrors.HTTPError)
 
@@ -783,6 +784,15 @@ func (r *restHandler) DeleteObjectTypes(c *gin.Context) {
 			return
 		}
 
+		// A relation type a kind keeps for an object type being deleted goes with it.
+		relationTypes, err = r.withoutKindRelations(ctx, knID, branch, otIDs, relationTypes)
+		if err != nil {
+			httpErr := err.(*httperrors.HTTPError)
+			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+			rest.ReplyError(c, httpErr)
+			return
+		}
+
 		// Return an error when a relation type references the object type.
 		if len(relationTypes) > 0 {
 			// Collect names of referencing relation types.
@@ -804,7 +814,9 @@ func (r *restHandler) DeleteObjectTypes(c *gin.Context) {
 			rest.ReplyError(c, httpErr)
 			return
 		}
+	}
 
+	if !forceDelete && r.ats != nil && r.dynamicModelAvailable() {
 		// Verify that no action type references the object type.
 		actionTypes, _, err := r.ats.ListActionTypes(ctx, interfaces.ActionTypesQueryParams{
 			KNID:          knID,
@@ -966,6 +978,18 @@ func (r *restHandler) ListObjectTypes(c *gin.Context, visitor hydra.Visitor) {
 		Tag:         tag,
 		Branch:      branch,
 		KNID:        knID,
+		Kind:        c.Query("kind"),
+		ExcludeKind: c.Query("exclude_kind"),
+	}
+	// An object type list is filtered by a kind a module provides: event classes, or the others.
+	for _, filter := range [][2]string{{"kind", parameter.Kind}, {"exclude_kind", parameter.ExcludeKind}} {
+		if filter[1] != "" && filter[1] != interfaces.ObjectTypeKindEvent {
+			httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
+				WithErrorDetails(filter[0] + " must be event")
+			oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+			rest.ReplyError(c, httpErr)
+			return
+		}
 	}
 	parameter.Sort = pageParam.Sort
 	parameter.Direction = pageParam.Direction
@@ -1005,7 +1029,17 @@ func (r *restHandler) GetObjectTypesByIn(c *gin.Context) {
 	// Internal endpoints read user_id from the header and defer authorization to the permission check.
 	// Construct a visitor for the internal request.
 	visitor := visitor.GenerateVisitor(c)
+	setMetricExecutionModelRead(c)
 	r.GetObjectTypes(c, visitor, false)
+}
+
+// Only internal object and relation detail handlers accept this request purpose.
+func setMetricExecutionModelRead(c *gin.Context) {
+	if c.GetHeader("X-Bkn-Model-Purpose") == "metric-execution" &&
+		c.DefaultQuery("branch", interfaces.MAIN_BRANCH) == interfaces.MAIN_BRANCH &&
+		c.Query("kn_version") != interfaces.DRAFT_BRANCH {
+		c.Request = c.Request.WithContext(permission.WithMetricExecutionModelRead(c.Request.Context()))
+	}
 }
 
 // Get object type by ID (external).
@@ -1099,6 +1133,29 @@ func (r *restHandler) GetObjectTypes(c *gin.Context, visitor hydra.Visitor, filt
 	logger.Debug("Handler GetObjectTypes Success")
 	emitObjectTypeSchemaRead(ctx, c, visitor, "bkn.schema.object_type.get", knID, branch, otIDs, result, int64(len(result)))
 	rest.ReplyOK(c, http.StatusOK, httpResult)
+}
+
+func (r *restHandler) GetObjectTypeMappingSchema(c *gin.Context) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+	visitor, err := r.verifyOAuth(ctx, c)
+	if err != nil {
+		return
+	}
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: visitor.ID, Type: string(visitor.Type)})
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+	knID := c.Param("kn_id")
+	branch, ok := r.readBranch(&ctx, c, knID)
+	if !ok {
+		return
+	}
+	schema, err := r.ots.GetObjectTypeMappingSchema(ctx, knID, branch, c.Param("ot_ids"))
+	if err != nil {
+		replyKNVersionError(c, err)
+		return
+	}
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
+	rest.ReplyOK(c, http.StatusOK, schema)
 }
 
 func (r *restHandler) GetObjectTypeSampleDataByIn(c *gin.Context) {
@@ -1345,5 +1402,75 @@ func (r *restHandler) SearchObjectTypes(c *gin.Context, visitor hydra.Visitor) {
 
 	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	logger.Debug("Handler SearchObjectTypes Success")
+	rest.ReplyOK(c, http.StatusOK, result)
+}
+
+// SearchObjectTypePropertiesByIn finds the data properties of some object types a query is about
+// (internal). Context Loader uses it to give a wide object type's relevant properties in full.
+func (r *restHandler) SearchObjectTypePropertiesByIn(c *gin.Context) {
+	ctx, span := oteltrace.StartServerSpan(c)
+	defer span.End()
+
+	v := visitor.GenerateVisitor(c)
+	ctx = context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{ID: v.ID, Type: string(v.Type)})
+	oteltrace.AddHttpAttrs4API(span, oteltrace.GetAttrsByGinCtx(c))
+
+	knID := c.Param("kn_id")
+	branch, branchOK := r.searchBranch(&ctx, c, knID)
+	if !branchOK {
+		return
+	}
+	span.SetAttributes(attr.Key("kn_id").String(knID), attr.Key("branch").String(branch))
+
+	reply := func(httpErr *httperrors.HTTPError) {
+		oteltrace.AddHttpAttrs4HttpError(span, httpErr)
+		rest.ReplyError(c, httpErr)
+	}
+	invalid := func(details string) {
+		reply(httperrors.NewHTTPError(ctx, http.StatusBadRequest, berrors.BknBackend_ObjectType_InvalidParameter).
+			WithErrorDetails(details))
+	}
+
+	query := interfaces.PropertySearchQuery{}
+	if err := c.ShouldBindJSON(&query); err != nil {
+		invalid(err.Error())
+		return
+	}
+	query.KNID, query.Branch = knID, branch
+	query.Query = strings.TrimSpace(query.Query)
+	switch {
+	case query.Query == "":
+		invalid("query is required")
+		return
+	case len(query.ObjectTypeIDs) == 0:
+		invalid("object_type_ids is required")
+		return
+	case len(query.ObjectTypeIDs) > interfaces.PropertySearchMaxObjectTypes:
+		invalid(fmt.Sprintf("object_type_ids takes at most %d ids", interfaces.PropertySearchMaxObjectTypes))
+		return
+	case query.LimitPerObject < 0 || query.LimitPerObject > interfaces.PropertySearchMaxLimitPerObject:
+		invalid(fmt.Sprintf("limit_per_object must be between 1 and %d", interfaces.PropertySearchMaxLimitPerObject))
+		return
+	}
+	if query.LimitPerObject == 0 {
+		query.LimitPerObject = interfaces.PropertySearchDefaultLimitPerObject
+	}
+
+	_, exist, err := r.kns.CheckKNExistByID(ctx, knID, branch)
+	if err != nil {
+		reply(err.(*httperrors.HTTPError))
+		return
+	}
+	if !exist {
+		reply(httperrors.NewHTTPError(ctx, http.StatusNotFound, berrors.BknBackend_KnowledgeNetwork_NotFound))
+		return
+	}
+
+	result, err := r.ots.SearchObjectTypeProperties(ctx, &query)
+	if err != nil {
+		reply(err.(*httperrors.HTTPError))
+		return
+	}
+	oteltrace.AddHttpAttrs4Ok(span, http.StatusOK)
 	rest.ReplyOK(c, http.StatusOK, result)
 }

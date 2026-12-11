@@ -7,15 +7,19 @@ package archivesvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/bkn-trace/agent-observability/src/domain/valueobject/observabilityvo"
 )
 
 const (
-	MaxTraceArchiveCandidates     = 100
-	MaxTraceArchiveCandidateBytes = 8 << 20
+	MaxTraceArchiveTechnicalDocuments = 10000
+	MaxTraceArchiveCandidates         = 100
+	MaxTraceArchiveCandidateBytes     = 8 << 20
 	// Leave room for base64-encoded checkpoint data under MariaDB's default 16 MiB packet.
 	MaxTraceArchiveBatchBytes    = 10 << 20
 	MaxTraceArchiveResponseBytes = 16 << 20
@@ -23,7 +27,7 @@ const (
 
 var ErrArchivePayloadTooLarge = errors.New("trace archive payload exceeds its byte budget")
 
-// PayloadBudgetError contains only archive identity and bounded size metadata.
+// PayloadBudgetError contains only archive identity and bounded byte or document-count metadata.
 // Actual is a lower bound when AtLeast is true (for a bounded upstream read).
 type PayloadBudgetError struct {
 	InteractionID string `json:"interaction_id"`
@@ -110,4 +114,21 @@ func (source TraceBundleSource) FreezeBatch(ctx context.Context, kind observabil
 	}
 	batch.Candidates = result
 	return batch, nil
+}
+
+// StreamedTraceCore is the small snapshot needed to append technical records
+// and clean up a streamed interaction after its archive is verified.
+type StreamedTraceCore struct {
+	OccurredAt     time.Time
+	CleanupPayload []byte
+	TraceIDs       []string
+}
+
+type StreamedTraceCoreSource interface {
+	StreamArchiveCore(context.Context, string, time.Time, io.Writer) (StreamedTraceCore, error)
+}
+
+type StreamedTraceTechnicalSource interface {
+	StreamArchiveTechnical(context.Context, string, []string, io.Writer) (json.RawMessage, error)
+	PurgeArchiveTechnical(context.Context, json.RawMessage, []string, []string) error
 }

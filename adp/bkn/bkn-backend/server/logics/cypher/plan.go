@@ -55,6 +55,16 @@ type Plan struct {
 	// Carried is a carried stage the statement joins; see Query.Carried.
 	Carried *PlanCarried
 
+	// Branches, when set, read the rows of a pattern whose relationships may
+	// be of several relation types (-[:A|B]->): each is the plan of one
+	// choice of relation types, and their matched rows are put together
+	// before Select, GroupBy, Having, Distinct, OrderBy, Skip, Limit and
+	// Totals apply to all of them. Tables, Joins and Where are then the query
+	// as written, each such relationship standing as its first relation type,
+	// for what describes the query; only the branches are read. See
+	// alternatives.go.
+	Branches []PlanBranch
+
 	// SQLOnly marks a plan only the SQL path answers: totals over groups,
 	// CASE and coalesce. The bind-join executor takes no new capabilities.
 	SQLOnly bool
@@ -100,6 +110,11 @@ type PlanTable struct {
 	// It is not a node: it has no object type, no variable and no row policy
 	// of its own, and it is read only through the join it belongs to.
 	Backing bool
+	// BranchOnly marks a table of a branched plan that only one branch reads:
+	// a backing table of one of its relation types, or a node a branch adds
+	// to find no relationship of any type. It is not part of the query as
+	// written.
+	BranchOnly bool
 }
 
 // PlanJoin joins two tables on the key pairs of a relation type.
@@ -115,7 +130,10 @@ type PlanJoin struct {
 	Left           int
 	Right          int
 	RelationTypeID string
-	Direction      Direction
+	// Alternatives are the relation types the relationship may be, first
+	// RelationTypeID, when it may be several; the plan's branches read them.
+	Alternatives []string
+	Direction    Direction
 	// Variable is the relationship's name when the query binds it.
 	Variable string
 	Readings [][]PlanJoinKey
@@ -488,12 +506,29 @@ func Compile(query *Query, schema *Schema, options CompileOptions) (*Plan, error
 	if err := bindNullChecks(query, options.Parameters); err != nil {
 		return nil, err
 	}
+	if hasUntyped(query) {
+		expanded, err := expandUntyped(query, schema)
+		if err != nil {
+			return nil, err
+		}
+		query = expanded
+	}
 	if query.Intersection != nil {
 		return compileIntersection(query.Intersection, schema, options)
 	}
 	if query.Union != nil {
 		return compileUnion(query.Union, schema, options)
 	}
+	if hasAlternatives(query.Pattern) {
+		return compileAlternatives(query, schema, options)
+	}
+	return compilePattern(query, schema, options)
+}
+
+// compilePattern plans a query that is one pattern: no UNION, no comparison
+// of two lists, and every relationship planned as one relation type -- the
+// first, where it lists several.
+func compilePattern(query *Query, schema *Schema, options CompileOptions) (*Plan, error) {
 	p := &planner{
 		schema:     schema,
 		parameters: options.Parameters,
@@ -508,6 +543,9 @@ func Compile(query *Query, schema *Schema, options CompileOptions) (*Plan, error
 		snapshotUsed:       map[string]bool{},
 	}
 	if err := p.planPattern(query.Pattern); err != nil {
+		return nil, err
+	}
+	if err := p.aliasedSnapshots(query.Return); err != nil {
 		return nil, err
 	}
 	if query.Carried != nil {
@@ -571,6 +609,9 @@ func (p *planner) planPattern(pattern Pattern) error {
 		if err := p.addJoin(edge, edge.Left, edge.Right); err != nil {
 			return err
 		}
+		// A relationship of several relation types stands here as the first;
+		// the join records them all for what describes the query.
+		p.plan.Joins[len(p.plan.Joins)-1].Alternatives = edge.Alternatives
 	}
 	return p.keepRelationshipsDistinct(pattern)
 }
@@ -615,13 +656,25 @@ func (p *planner) keepRelationshipsDistinct(pattern Pattern) error {
 // another hop, and a condition cannot ask that after the fact. Like the rule
 // itself this looks inside one MATCH only -- two undirected hops in separate
 // clauses never had to be distinct.
+//
+// Hops are compared by the relation type they resolved to, not by what the
+// query wrote: one relation type may be written by id in one hop and by name in
+// the other, and two relation types may share a name.
 func (p *planner) refuseUndirectedRepeats(pattern Pattern) error {
+	relationTypes := make([]string, len(pattern.Edges))
+	for i, edge := range pattern.Edges {
+		relationType, err := p.relationTypeOf(edge, edge.Left, edge.Right)
+		if err != nil {
+			return err
+		}
+		relationTypes[i] = relationType.RTID
+	}
 	for i, edge := range pattern.Edges {
 		if edge.Direction != Undirected {
 			continue
 		}
 		for j, other := range pattern.Edges {
-			if i == j || other.Clause != edge.Clause || other.Type != edge.Type {
+			if i == j || other.Clause != edge.Clause || relationTypes[j] != relationTypes[i] {
 				continue
 			}
 			return planErrorf(edge.Pos,
@@ -744,9 +797,9 @@ func (p *planner) addTable(node NodeRef) error {
 // leaves that open, so every reading the object types allow is kept and the
 // row matches if any of them holds.
 func (p *planner) addJoin(edge EdgeRef, left, right int) error {
-	relationType, err := p.schema.ResolveRelationType(edge.Type)
+	relationType, err := p.relationTypeOf(edge, left, right)
 	if err != nil {
-		return &PlanError{Pos: edge.Pos, Err: err}
+		return err
 	}
 	switch relationType.Type {
 	case interfaces.RELATION_TYPE_DIRECT:
@@ -850,9 +903,43 @@ func (p *planner) bindRelationship(edge EdgeRef, relationType *interfaces.Relati
 	return nil
 }
 
+// relationTypeOf resolves the relation type an edge names. A name several
+// relation types share settles on the one that joins the object types at the
+// edge's ends the way its arrow reads.
+func (p *planner) relationTypeOf(edge EdgeRef, left, right int) (*interfaces.RelationType, error) {
+	if edge.Type == "" {
+		// expandUntyped gives every relationship of the queries it accepts a
+		// type; one still without a type is in a query it does not accept.
+		return nil, planErrorf(edge.Pos, untypedShapeHint)
+	}
+	relationType, err := p.schema.ResolveRelationType(edge.Type, func(rt *interfaces.RelationType) bool {
+		for _, forwards := range p.readings(edge.Direction) {
+			source, target := left, right
+			if !forwards {
+				source, target = right, left
+			}
+			if p.objectType[source].OTID == rt.SourceObjectTypeID &&
+				p.objectType[target].OTID == rt.TargetObjectTypeID {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return nil, &PlanError{Pos: edge.Pos, Err: err}
+	}
+	return relationType, nil
+}
+
 // readings lists the ways an edge may be read: one for a directed pattern,
 // both for an undirected one.
 func (p *planner) readings(direction Direction) []bool {
+	return directionReadings(direction)
+}
+
+// directionReadings lists, as readings does, the ways a direction reads an
+// edge: forwards from its left node, backwards, or both.
+func directionReadings(direction Direction) []bool {
 	switch direction {
 	case Outgoing:
 		return []bool{true}
@@ -1070,7 +1157,38 @@ func (p *planner) planExpressionComparison(node ExpressionComparison) (PlanPredi
 		}
 		return nil, planErrorf(side.expressionPosition(), "comparing a number with a value that is not one")
 	}
+	if err := p.checkAggregateDate(sides, planned); err != nil {
+		return nil, err
+	}
 	return PlanExpressionComparison{Left: planned[0], Operator: node.Operator, Right: planned[1]}, nil
+}
+
+// checkAggregateDate holds min or max over a property to what a comparison
+// with the property itself is held to: a date constant only against dates, and
+// a string against a date property only when it is a date.
+func (p *planner) checkAggregateDate(sides [2]Expression, planned [2]PlanExpression) error {
+	for i := range sides {
+		aggregate, ok := planned[i].(PlanAggregate)
+		if !ok || aggregate.Star || aggregate.Argument != nil || aggregate.Property == "" ||
+			(aggregate.Function != "MIN" && aggregate.Function != "MAX") {
+			continue
+		}
+		constant, ok := planned[1-i].(PlanValueLiteral)
+		if !ok {
+			continue
+		}
+		var written Operand
+		if parameter, ok := sides[1-i].(ParameterRef); ok {
+			written.Parameter = &parameter
+		}
+		if err := p.checkTemporal(aggregate.Table, aggregate.Property, constant.Value); err != nil {
+			return err
+		}
+		if err := p.checkDateString(aggregate.Table, aggregate.Property, constant.Value, written); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // planComparedValue plans one side of a computed comparison. Unlike a term of
@@ -1105,6 +1223,23 @@ func (p *planner) planComparedValue(side Expression) (PlanExpression, numberKind
 				"comparing a computed value with %s, which is boolean; compare it on its own", node)
 		}
 		return PlanValueColumn{Table: table, Column: column, Property: node.Property}, kind, nil
+	case Aggregate:
+		if node.Function != "MIN" && node.Function != "MAX" {
+			return p.planExpression(side)
+		}
+		// min and max give what they are over, so max(s.shipped_on) is a
+		// date and compares as one; only arithmetic needs a number.
+		planned, kind, err := p.planAggregateOver(node)
+		if err != nil {
+			return nil, kindUnknown, err
+		}
+		if planned.Argument == nil {
+			if _, declared := p.propertyKind(planned.Table, planned.Property); strings.ToLower(declared) == dtype.DATATYPE_BOOLEAN {
+				return nil, kindUnknown, planErrorf(node.Pos,
+					"comparing a computed value with %s, which is boolean; compare it on its own", node)
+			}
+		}
+		return *planned, kind, nil
 	default:
 		return p.planExpression(side)
 	}
@@ -2003,6 +2138,11 @@ func (p *planner) planRelationshipCount(aggregate Aggregate, relationship joinVa
 			planned.Keys = append(planned.Keys, PlanAggregateKey{Table: table, Column: column, Property: property})
 		}
 	}
+	if len(join.Alternatives) > 1 {
+		// Two ends linked under two of its relation types are two
+		// relationships: the branch that matched each tells them apart.
+		planned.Keys = append(planned.Keys, PlanAggregateKey{Table: 0, Column: branchColumn})
+	}
 	return planned, nil
 }
 
@@ -2155,6 +2295,9 @@ func (plan *Plan) subPlans() []*Plan {
 	}
 	if plan.Union != nil {
 		subs = append(subs, plan.Union.Parts...)
+	}
+	for _, branch := range plan.Branches {
+		subs = append(subs, branch.Plan)
 	}
 	var walk func(PlanPredicate)
 	walk = func(predicate PlanPredicate) {

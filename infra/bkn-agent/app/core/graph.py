@@ -13,14 +13,15 @@ from app import dao, evidence, observability
 from app.config import config
 from app.core import builtin_tools, context_loader
 from app.core.checkpoint import open_checkpointer
-from app.core.llm import build_chat_model
+from app.core.first_call_thinking import FirstCallThinking
+from app.core.llm import build_chat_model, current_thinking_mode
 from app.core.structured import StructuredOutputError, structured_extract_with_path
 from app.core.prompt import resolve_prompt
 from app.core.agent_settings import instruction_block, shared_limits
 from app.core.context_budget import context_middleware
 from app.core.tool_budget import budget_instruction, budget_middleware
 from app.core.public_chat import PublicChat, classify_failure
-from app.core.skills import load_skills
+from app.extension import load_skills
 from app.core.tools import apply_tool_call_cap, instrument_tool_calls, load_tools
 from app.commons.i18n import build_error_content
 from app.errors import err, not_found
@@ -174,6 +175,12 @@ async def stream_chat(
         )
         max_out = limits.max_output_tokens if limits else None
         model = build_chat_model(agent.model, max_output_tokens=max_out)
+        # Under `first` the model above thinks not; this one takes each question's first call.
+        first_thinking = (
+            [FirstCallThinking(build_chat_model(agent.model, max_output_tokens=max_out, thinking="enabled"))]
+            if current_thinking_mode() == "first"
+            else []
+        )
         max_tool_calls = limits.max_tool_calls if limits else None
         tool_calls_left: dict = {}
         tools = apply_tool_call_cap(tools, max_tool_calls, account_id, account_type, tool_calls_left)
@@ -236,6 +243,7 @@ async def stream_chat(
                         checkpointer=checkpointer,
                         # Legacy callers keep the unbounded history they had.
                         middleware=[
+                            *first_thinking,
                             *(
                                 context_middleware(
                                     shared_limits(agent),
@@ -261,9 +269,11 @@ async def stream_chat(
                             turn_messages = [("user", req.message)]
                             if public:
                                 state = await graph.aget_state(cfg)
-                                turn_messages = public.interrupted_messages(
-                                    state.values.get("messages", [])
-                                ) + turn_messages
+                                history = state.values.get("messages", [])
+                                # Earlier questions' replies and tool calls come
+                                # back in summarization's update; not this run's.
+                                public.remember(history)
+                                turn_messages = public.interrupted_messages(history) + turn_messages
                             out_of_steps = False
                             # The public surface keeps part of the time budget to
                             # close the turn with an answer; legacy callers never
@@ -289,7 +299,10 @@ async def stream_chat(
                                             chunk, meta = item
                                         if public and meta.get("langgraph_node") not in (None, "model"):
                                             # Summarization calls a model inside middleware;
-                                            # that text is not part of the answer.
+                                            # that text is not part of the answer, but the
+                                            # call is one this run made, so its usage counts.
+                                            if meta.get("lc_source") == "summarization" and isinstance(chunk, AIMessage):
+                                                public.count_usage(chunk)
                                             continue
                                         if public and isinstance(chunk, AIMessageChunk):
                                             thinking = chunk.additional_kwargs.get("reasoning_content")

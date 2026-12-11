@@ -2,7 +2,7 @@ from typing import Annotated, Any, Literal, Optional
 
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import validator_for
-from pydantic import AfterValidator, BaseModel, Field, field_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_serializer, field_validator, model_validator
 from sqlalchemy import BigInteger, Boolean, Index, Integer, String, Text
 from sqlalchemy.dialects.mysql import JSON
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -131,6 +131,9 @@ class TaskRow(Base):
     f_account_id: Mapped[str] = mapped_column(String(50))
     f_create_time: Mapped[int] = mapped_column(BigInteger)
     f_update_time: Mapped[int] = mapped_column(BigInteger)
+    # What a long run has got to, as its page shows it (a what-if stage): kept
+    # apart from the output, which only a finished run has.
+    f_progress: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
 
 # ---- API schemas ----
@@ -174,8 +177,7 @@ class ContextLoaderToolRef(_ToolRefBase):
 
     Deliberately carries no url: the endpoint comes from CONTEXT_LOADER_MCP_URL,
     so an agent definition can be exported and imported across environments
-    without embedding an environment address, which a type=mcp reference with a
-    hard-coded url cannot do.
+    without embedding an environment address.
     """
 
     type: Literal["context_loader"]
@@ -195,8 +197,8 @@ class ContextLoaderToolRef(_ToolRefBase):
 
 class BuiltinToolRef(_ToolRefBase):
     """Tools implemented inside bkn-agent (app/core/builtin_tools.py), built per
-    execution from its request context. Independent of MCP and the execution
-    factory; the provider is registered in code, not addressed by url."""
+    execution from its request context. The provider is registered in code, not
+    addressed by url."""
 
     type: Literal["builtin"]
     provider: str = Field(min_length=1, max_length=100)
@@ -221,6 +223,13 @@ ToolRef = Annotated[
 ]
 
 
+# Sanity bound for limits.max_output_tokens, in tokens. It only rejects absurd
+# values: the real ceiling is the chosen model's context size, which
+# mf-model-api enforces per call (400 "max_tokens_limit: <n>k"). Not a storage
+# limit; stored values and version snapshots are raw token counts.
+MAX_OUTPUT_TOKENS_UPPER_BOUND = 1_000_000
+
+
 class AgentLimits(BaseModel):
     max_turns: Optional[int] = Field(default=None, ge=1, le=200)
     max_tool_calls: Optional[int] = Field(default=None, ge=0, le=500)
@@ -228,10 +237,20 @@ class AgentLimits(BaseModel):
     # Output token cap for a single model call. Unset means the provider default,
     # commonly around 4096, which truncates long JSON — raise it for large-input
     # scenarios. It is passed through as the OpenAI-compatible max_tokens and is
-    # ultimately bounded by the model's own limit. The lower bound of 10 matches
-    # mf-model-api (logics.py max_tokens: conint(ge=10)): accepting 1..9 would
+    # ultimately bounded by the model's own limit, checked at run time. The
+    # lower bound of 10 matches mf-model-api (logics.py max_tokens:
+    # conint(ge=10)): accepting 1..9 would
     # let the agent be created while every execution failed downstream with 400.
-    max_output_tokens: Optional[int] = Field(default=None, ge=10, le=65536)
+    max_output_tokens: Optional[int] = Field(
+        default=None,
+        ge=10,
+        le=MAX_OUTPUT_TOKENS_UPPER_BOUND,
+        description=(
+            "Output cap of one model call, in tokens (10 to 1000000, a sanity "
+            "bound). The selected model's own limit applies when the Agent runs; "
+            "a value above it fails the run with an upstream max_tokens_limit error."
+        ),
+    )
     # A task with response_format and no tools normally makes a free-form model
     # call first and then a structured call over that turn. True skips the
     # free-form call: the structured call (native, then prompt fallback) reads
@@ -306,7 +325,13 @@ class AgentSpec(BaseModel):
     prompt_vars_schema: Optional[dict[str, Any]] = None
     model: str = ""
     tools: list[ToolRef] = Field(default_factory=list)
-    skills: list[str] = Field(default_factory=list)
+    skills: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Skill mounts. They need the Professional edition: without it, saving or importing "
+            "an agent with a non-empty list is refused with 403 BknAgent.Edition.SkillRequired."
+        ),
+    )
     limits: Optional[AgentLimits] = None
     status: Literal["draft", "published"] = "draft"
 
@@ -394,7 +419,9 @@ ResponseFormat = Annotated[Optional[dict[str, Any]], AfterValidator(_check_json_
 
 
 class ExecutionScope(BaseModel):
-    model_config = {"extra": "forbid"}
+    # A field this version does not know (sent by a newer page) is ignored and not
+    # stored, so the request runs and its retries still match.
+    model_config = {"extra": "ignore"}
     kn_id: str = Field(min_length=1, max_length=128, pattern=_ID_PATTERN)
     # Analysis is inference over backend-collected evidence, never a tool runner.
     purpose: Optional[Literal["eval_root_cause"]] = Field(
@@ -402,9 +429,16 @@ class ExecutionScope(BaseModel):
         description="Root cause analysis for eval_assistant only. Disables all tools and skills; evidence is collected by Eval before execution.",
     )
     # The graph explorer's canvas: snapshot, selection, canvas_id and revision.
-    # Required by an Agent that mounts the graph_explorer builtin provider, which
-    # validates it; other Agents must not receive it.
+    # Read by an Agent that mounts the graph_explorer builtin provider, as an empty
+    # canvas when absent or not valid; other Agents ignore it.
     canvas: Optional[dict[str, Any]] = None
+
+    @field_validator("canvas", mode="before")
+    @classmethod
+    def _canvas_or_none(cls, value: Any) -> Any:
+        """A canvas that is not an object is read as absent rather than refused."""
+        return value if isinstance(value, dict) else None
+
     # Which definitions of the network the run reads. Both are sent to Context
     # Loader as headers and pinned into every scoped tool call like kn_id.
     kn_version: Optional[str] = Field(
@@ -419,9 +453,9 @@ class ExecutionScope(BaseModel):
         default=None,
         ge=0,
         description=(
-            "Draft revision the run must read; only with kn_version=draft (422"
-            " otherwise). A read after the draft moved on fails instead of mixing"
-            " revisions."
+            "Draft revision the run must read. Without kn_version the run reads the"
+            " draft; with a kn_version other than draft it is ignored. A read after"
+            " the draft moved on fails instead of mixing revisions."
         ),
     )
 

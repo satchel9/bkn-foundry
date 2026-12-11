@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/extension/identity"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/authz"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/decisionlog"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/directory"
@@ -86,7 +87,7 @@ func registerAuthz(r *gin.Engine, e *authz.Enforcer, db *gorm.DB, dir *directory
 		}
 		active, err := activeAccount(c, db, req.AccessorID)
 		if err != nil {
-			replyPublicError(c, http.StatusServiceUnavailable)
+			unavailableError(c, err)
 			return
 		}
 		if !active {
@@ -222,7 +223,7 @@ func registerAuthz(r *gin.Engine, e *authz.Enforcer, db *gorm.DB, dir *directory
 		}
 		active, err := activeAccount(c, db, req.AccessorID)
 		if err != nil {
-			replyPublicError(c, http.StatusServiceUnavailable)
+			unavailableError(c, err)
 			return
 		}
 		if !active {
@@ -455,7 +456,7 @@ func registerAuthz(r *gin.Engine, e *authz.Enforcer, db *gorm.DB, dir *directory
 		}
 		active, err := activeAccount(c, db, accessorID)
 		if err != nil {
-			replyPublicError(c, http.StatusServiceUnavailable)
+			unavailableError(c, err)
 			return
 		}
 		if !active {
@@ -565,7 +566,7 @@ func registerAuthzExplain(g *gin.RouterGroup, e *authz.Enforcer, db *gorm.DB) {
 		}
 		active, err := activeAccount(c, db, req.AccessorID)
 		if err != nil {
-			replyPublicError(c, http.StatusServiceUnavailable)
+			unavailableError(c, err)
 			return
 		}
 		if !active {
@@ -1082,7 +1083,10 @@ func activeAccount(c *gin.Context, db *gorm.DB, id string) (bool, error) {
 		Where("id = ? AND enabled = ?", id, true).Count(&count).Error; err != nil {
 		return false, err
 	}
-	return count > 0, nil
+	if count == 0 {
+		return false, nil
+	}
+	return identity.AccountAccess(db.WithContext(c.Request.Context()), id)
 }
 
 func uniqueStrings(values []string) []string {
@@ -1132,6 +1136,20 @@ func bind(c *gin.Context, v any) bool {
 	return true
 }
 
-func serverError(c *gin.Context, _ error) {
+// serverError answers 500. The cause is never sent to the caller, so it is
+// attached to the request for requestLogMiddleware to log.
+func serverError(c *gin.Context, err error) {
+	if err != nil {
+		_ = c.Error(err)
+	}
 	replyInternalError(c)
+}
+
+// unavailableError answers 503 when a decision cannot be made, keeping the
+// cause for requestLogMiddleware the way serverError does.
+func unavailableError(c *gin.Context, err error) {
+	if err != nil {
+		_ = c.Error(err)
+	}
+	replyPublicError(c, http.StatusServiceUnavailable)
 }

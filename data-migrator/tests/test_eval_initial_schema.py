@@ -1,7 +1,7 @@
 # Copyright openbkn.ai
 #
 # Licensed under the OpenBKN License. See LICENSE-OPENBKN.txt in the project root.
-"""Eval tables must be part of the backend fresh-install snapshot."""
+"""Eval tables must be available on fresh installs and upgrades."""
 
 import logging
 import os
@@ -16,7 +16,37 @@ from server.migrate.script_selector import ScriptSelector
 
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = ROOT / "migrations/bkn-backend/mariadb/0.2.2/init.sql"
+UPGRADE = SNAPSHOT.with_name("06-eval-tables.sql")
+# AFTER_EVAL are the upgrade scripts of the version after the eval tables; the
+# last of them ends an upgrade.
+AFTER_EVAL = [
+    SNAPSHOT.with_name("07-kn-event-classes.sql"),
+    SNAPSHOT.with_name("08-kn-event-recognition-actions.sql"),
+    SNAPSHOT.with_name("09-kn-event-handling.sql"),
+    SNAPSHOT.with_name("10-kn-event-handlings-escalation.sql"),
+]
+BACKEND = ROOT / "migrations/bkn-backend/mariadb"
+
+
+def _version_key(path):
+    return tuple(int(part) for part in path.name.split("."))
+
+
+VERSIONS = sorted(
+    (path for path in BACKEND.iterdir() if path.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", path.name)),
+    key=_version_key,
+)
+# NEWEST is the version a fresh install and a finished upgrade end at; versions
+# after the eval tables only add scripts of their own.
+NEWEST = VERSIONS[-1]
+LATER_SCRIPTS = [
+    script
+    for version in VERSIONS if _version_key(version) > _version_key(SNAPSHOT.parent)
+    for script in sorted(version.glob("[0-9][0-9]-*.sql"))
+]
+LATEST = (LATER_SCRIPTS or AFTER_EVAL)[-1]
 EVAL_TABLES = {
+    "t_bkn_eval_trial_request",
     "t_bkn_eval_suite",
     "t_bkn_eval_suite_version",
     "t_bkn_eval_case",
@@ -46,6 +76,45 @@ EVAL_TABLES = {
 }
 
 
+@pytest.mark.parametrize("installed_version,last_script", [
+    ("0.2.1", ""),
+    ("0.2.2", "0.2.2/05-kn-event-rule-checks.sql"),
+])
+def test_backend_upgrade_selects_eval_tables(installed_version, last_script):
+    config = AppConfig(
+        rds=RDSConfig("", 3306, "", "", "mariadb", "internal"),
+        repo_path=str(ROOT / "migrations"),
+    )
+    scripts, version, pending = ScriptSelector(config, logging.getLogger(__name__)).select_upgrade_scripts(
+        "bkn-backend", installed_version, last_script,
+    )
+    assert pending
+    assert version == NEWEST.name
+    selected = [Path(path) for _, paths in scripts for path in paths]
+    assert UPGRADE in selected
+    assert SNAPSHOT not in selected
+    if installed_version == "0.2.2":
+        assert selected == [UPGRADE, *AFTER_EVAL, *LATER_SCRIPTS]
+    completed, _, pending = ScriptSelector(config, logging.getLogger(__name__)).select_upgrade_scripts(
+        "bkn-backend", NEWEST.name, f"{LATEST.parent.name}/{LATEST.name}",
+    )
+    assert completed == []
+    assert not pending
+
+
+def test_eval_upgrade_matches_snapshot_and_preserves_existing_tables():
+    pattern = r"CREATE TABLE IF NOT EXISTS t_bkn_eval_\w+\s*\(.*?\) ENGINE[^;]+;"
+    expected = re.findall(pattern, SNAPSHOT.read_text(), re.S)
+    upgrade = UPGRADE.read_text()
+    assert len(expected) == len(EVAL_TABLES)
+    assert re.findall(pattern, upgrade, re.S) == expected
+    # Only additive, retry-safe DDL may run against manually repaired databases.
+    statements = re.sub(r"--[^\n]*", "", upgrade).split(";")
+    assert [statement.strip() for statement in statements if statement.strip()] == [
+        "USE openbkn", *[statement.removesuffix(";") for statement in expected],
+    ]
+
+
 def test_backend_fresh_install_selects_snapshot_with_all_eval_tables():
     config = AppConfig(
         rds=RDSConfig("", 3306, "", "", "mariadb", "internal"),
@@ -53,9 +122,9 @@ def test_backend_fresh_install_selects_snapshot_with_all_eval_tables():
         repo_path=str(ROOT / "migrations"),
     )
     path, version = ScriptSelector(config, logging.getLogger(__name__)).find_init_sql("bkn-backend")
-    assert Path(path) == SNAPSHOT
-    assert version == "0.2.2"
-    tables = set(re.findall(r"CREATE TABLE(?: IF NOT EXISTS)? (t_bkn_eval_\w+)", SNAPSHOT.read_text()))
+    assert Path(path) == NEWEST / "init.sql"
+    assert version == NEWEST.name
+    tables = set(re.findall(r"CREATE TABLE(?: IF NOT EXISTS)? (t_bkn_eval_\w+)", Path(path).read_text()))
     assert tables == EVAL_TABLES
 
 
@@ -68,8 +137,9 @@ def test_eval_initialization_is_schema_only_without_private_initializer_marker()
     assert "description_snapshot VARCHAR(1000) NOT NULL" in snapshot
 
 
-def test_eval_foreign_keys_reference_tables_created_earlier():
-    snapshot = SNAPSHOT.read_text()
+@pytest.mark.parametrize("schema", [SNAPSHOT, UPGRADE])
+def test_eval_foreign_keys_reference_tables_created_earlier(schema):
+    snapshot = schema.read_text()
     created = set()
     for table, body in re.findall(
         r"CREATE TABLE(?: IF NOT EXISTS)? (t_bkn_eval_\w+)\s*\((.*?)\) ENGINE[^;]+;",
@@ -136,6 +206,6 @@ def test_community_migrator_initializes_eval_in_fresh_mariadb():
                 assert cursor.fetchone()["rows_count"] == 0
             cursor.execute("SELECT f_installed_version AS version FROM deploy.t_schema_migration_task "
                            "WHERE f_service_name = 'bkn-backend'")
-            assert cursor.fetchone()["version"] == "0.2.2"
+            assert cursor.fetchone()["version"] == NEWEST.name
     finally:
         connection.close()

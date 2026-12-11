@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bytedance/sonic"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
 
 func conceptFixture() *KnowledgeNetworkDetail {
@@ -22,10 +22,6 @@ func conceptFixture() *KnowledgeNetworkDetail {
 		RelationTypes: []*RelationType{{
 			ID: "rt_places", Name: "places", ModuleType: "relation_type",
 			Tags: []string{"reviewed"}, Comment: "long prose about the relation",
-		}},
-		ActionTypes: []*ActionType{{
-			ID: "at_cancel", Name: "cancel", ModuleType: "action_type",
-			Tags: []string{"requires_confirmation"}, Comment: "what cancelling does",
 		}},
 		ConceptGroups: []*ConceptGroup{{
 			ID: "cg1", Name: "core", Tags: []string{"sales"},
@@ -41,10 +37,10 @@ func TestSummaryDropsConceptProseAndModuleType(t *testing.T) {
 
 	d.Slim(DetailLevelSummary)
 
-	if d.ObjectTypes[0].Comment != "" || d.RelationTypes[0].Comment != "" || d.ActionTypes[0].Comment != "" {
+	if d.ObjectTypes[0].Comment != "" || d.RelationTypes[0].Comment != "" {
 		t.Errorf("concept prose was kept: %+v", d)
 	}
-	if d.ObjectTypes[0].ModuleType != "" || d.RelationTypes[0].ModuleType != "" || d.ActionTypes[0].ModuleType != "" {
+	if d.ObjectTypes[0].ModuleType != "" || d.RelationTypes[0].ModuleType != "" {
 		t.Errorf("module_type was kept: %+v", d)
 	}
 }
@@ -62,7 +58,7 @@ func TestSummaryKeepsWhatTheCallerChoosesBy(t *testing.T) {
 	if d.Comment == "" {
 		t.Errorf("the network's own description went missing: %+v", d)
 	}
-	if len(d.ObjectTypes[0].Tags) == 0 || len(d.ActionTypes[0].Tags) == 0 {
+	if len(d.ObjectTypes[0].Tags) == 0 {
 		t.Errorf("tags were dropped: %+v", d)
 	}
 }
@@ -88,7 +84,7 @@ func TestFullKeepsTheConceptProse(t *testing.T) {
 
 	d.Slim(DetailLevelFull)
 
-	if d.ObjectTypes[0].Comment == "" || d.RelationTypes[0].Comment == "" || d.ActionTypes[0].Comment == "" {
+	if d.ObjectTypes[0].Comment == "" || d.RelationTypes[0].Comment == "" {
 		t.Errorf("full lost the prose: %+v", d)
 	}
 	if d.ObjectTypes[0].ModuleType == "" {
@@ -101,7 +97,7 @@ func TestTheDroppedFieldsLeaveNoEmptyKeys(t *testing.T) {
 	d := conceptFixture()
 
 	d.Slim(DetailLevelSummary)
-	encoded, err := sonic.ConfigStd.Marshal(d)
+	encoded, err := jsoncodec.Marshal(d)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}

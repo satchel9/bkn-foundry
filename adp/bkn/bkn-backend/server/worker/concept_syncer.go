@@ -11,20 +11,24 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/mitchellh/mapstructure"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 
 	bknsdk "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/bkn-specification/bkn"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common"
+	cond "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/common/condition"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/model_factory"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/vega_backend"
 )
 
@@ -50,6 +54,7 @@ type ConceptSyncer struct {
 	db   *sql.DB
 
 	cachedDefaultModel *interfaces.SmallModel
+	cleanupAfter       knBranch // Last branch given a cleanup batch.
 }
 
 // getDefaultModel caches the model for the current sync round. The syncer
@@ -125,7 +130,7 @@ func (cs *ConceptSyncer) Start() {
 	}
 }
 
-// handleKNs processes business knowledge-network details. TODO: add object, relation, and action-type details and update the concept index.
+// handleKNs synchronizes non-versioned knowledge networks with their concept index.
 func (cs *ConceptSyncer) handleKNs() error {
 	defer func() {
 		if rerr := recover(); rerr != nil {
@@ -158,6 +163,7 @@ func (cs *ConceptSyncer) handleKNs() error {
 		return err
 	}
 
+	var cleanup []conceptCleanupScope
 	for _, knInDB := range knsInDB {
 		need_update := false
 		knInDataset, exist := knsInDataset[knBranch{knInDB.KNID, knInDB.Branch}]
@@ -177,37 +183,39 @@ func (cs *ConceptSyncer) handleKNs() error {
 			need_update = true
 		}
 
-		err := cs.handleKnowledgeNetwork(ctx, knInDB, need_update)
+		err := cs.handleKnowledgeNetwork(ctx, knInDB, need_update, &cleanup)
 		if err != nil {
 			logger.Errorf("Failed to handle knowledge network %s (%s %s): %v", knInDB.KNName, knInDB.KNID, knInDB.Branch, err)
 			continue
 		}
 	}
 
+	cs.reconcileConceptOrphans(ctx, cleanup)
+
 	logger.Info("handle KNs completed")
 	return nil
 }
 
 // handleKnowledgeNetwork processes one knowledge network.
-func (cs *ConceptSyncer) handleKnowledgeNetwork(ctx context.Context, kn *interfaces.KN, need_update bool) error {
+func (cs *ConceptSyncer) handleKnowledgeNetwork(ctx context.Context, kn *interfaces.KN, need_update bool, cleanup *[]conceptCleanupScope) error {
 	logger.Debugf("Handle knowledge network: %s (%s %s), %s", kn.KNName, kn.KNID, kn.Branch)
 
 	// Get the object-type list.
-	objectTypes, ot_need_update, err := cs.handleObjectTypes(ctx, kn.KNID, kn.Branch)
+	objectTypes, ot_need_update, otOrphans, err := cs.handleObjectTypes(ctx, kn.KNID, kn.Branch)
 	if err != nil {
 		logger.Errorf("Failed to handle object types %s %s: %v", kn.KNID, kn.Branch, err)
 		return err
 	}
 
 	// Get the relation-type list.
-	relationTypes, rt_need_update, err := cs.handleRelationTypes(ctx, kn.KNID, kn.Branch)
+	relationTypes, rt_need_update, rtOrphans, err := cs.handleRelationTypes(ctx, kn.KNID, kn.Branch)
 	if err != nil {
 		logger.Errorf("Failed to handle relation types %s %s: %v", kn.KNID, kn.Branch, err)
 		return err
 	}
 
 	// Get the action-type list.
-	actionTypes, at_need_update, err := cs.handleActionTypes(ctx, kn.KNID, kn.Branch)
+	actionTypes, at_need_update, atOrphans, err := cs.handleActionTypes(ctx, kn.KNID, kn.Branch)
 	if err != nil {
 		logger.Errorf("Failed to handle action types %s %s: %v", kn.KNID, kn.Branch, err)
 		return err
@@ -223,6 +231,13 @@ func (cs *ConceptSyncer) handleKnowledgeNetwork(ctx context.Context, kn *interfa
 	if err != nil {
 		logger.Errorf("Failed to handle risk types %s %s: %v", kn.KNID, kn.Branch, err)
 		return err
+	}
+
+	if cleanup != nil && len(otOrphans)+len(rtOrphans)+len(atOrphans) > 0 {
+		*cleanup = append(*cleanup, conceptCleanupScope{
+			branch:     knBranch{kn.KNID, kn.Branch},
+			candidates: slices.Concat(otOrphans, rtOrphans, atOrphans),
+		})
 	}
 
 	if !need_update && !ot_need_update && !rt_need_update && !at_need_update && !cg_need_update && !rtRisk_need_update {
@@ -324,17 +339,17 @@ func (cs *ConceptSyncer) writeKNDetail(ctx context.Context, kn *interfaces.KN) (
 
 // handleObjectTypes gets object types for a knowledge network.
 func (cs *ConceptSyncer) handleObjectTypes(ctx context.Context, knID string,
-	branch string) ([]*interfaces.ObjectType, bool, error) {
+	branch string) ([]*interfaces.ObjectType, bool, []conceptOrphan, error) {
 
 	logger.Debugf("Handle object types for knowledge network %s %s", knID, branch)
 	objectTypesInDB, err := cs.ota.GetAllObjectTypesByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.ObjectType{}, false, err
+		return []*interfaces.ObjectType{}, false, nil, err
 	}
 
 	objectTypesInDataset, err := cs.getAllObjectTypesFromDatasetByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.ObjectType{}, false, err
+		return []*interfaces.ObjectType{}, false, nil, err
 	}
 
 	need_update := false
@@ -346,7 +361,6 @@ func (cs *ConceptSyncer) handleObjectTypes(ctx context.Context, knID string,
 		} else if otInDB.UpdateTime != otInDataset.UpdateTime {
 			add_list = append(add_list, otInDB)
 		}
-		// TODO: Should data present in the dataset but absent from the database be deleted from the dataset?
 	}
 	if len(add_list) > 0 {
 		logger.Debugf("Need add (%d) object types to dataset", len(add_list))
@@ -355,7 +369,13 @@ func (cs *ConceptSyncer) handleObjectTypes(ctx context.Context, knID string,
 
 	err = cs.insertDatasetDataForObjectTypes(ctx, add_list)
 	if err != nil {
-		return []*interfaces.ObjectType{}, false, err
+		return []*interfaces.ObjectType{}, false, nil, err
+	}
+
+	// Property documents of the object types whose own document is current. Those of the
+	// object types just written were written with them.
+	if err := cs.syncPropertyIndex(ctx, knID, branch, objectTypesInDB, add_list); err != nil {
+		return []*interfaces.ObjectType{}, false, nil, err
 	}
 
 	arrObjectTypes := make([]*interfaces.ObjectType, 0, len(objectTypesInDB))
@@ -364,21 +384,21 @@ func (cs *ConceptSyncer) handleObjectTypes(ctx context.Context, knID string,
 	}
 
 	logger.Debugf("Handle object types for knowledge network %s %s done", knID, branch)
-	return arrObjectTypes, need_update, nil
+	return arrObjectTypes, need_update, findConceptOrphans(interfaces.MODULE_TYPE_OBJECT_TYPE, objectTypesInDB, objectTypesInDataset), nil
 }
 
 // handleRelationTypes gets relation types for a knowledge network.
 func (cs *ConceptSyncer) handleRelationTypes(ctx context.Context, knID string,
-	branch string) ([]*interfaces.RelationType, bool, error) {
+	branch string) ([]*interfaces.RelationType, bool, []conceptOrphan, error) {
 	logger.Debugf("Handle relation types for knowledge network %s %s", knID, branch)
 	relationTypesInDB, err := cs.rta.GetAllRelationTypesByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.RelationType{}, false, err
+		return []*interfaces.RelationType{}, false, nil, err
 	}
 
 	relationTypesInDataset, err := cs.getAllRelationTypesFromDatasetByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.RelationType{}, false, err
+		return []*interfaces.RelationType{}, false, nil, err
 	}
 
 	need_update := false
@@ -398,7 +418,7 @@ func (cs *ConceptSyncer) handleRelationTypes(ctx context.Context, knID string,
 
 	err = cs.insertDatasetDataForRelationTypes(ctx, add_list)
 	if err != nil {
-		return []*interfaces.RelationType{}, false, err
+		return []*interfaces.RelationType{}, false, nil, err
 	}
 
 	arrRelationTypes := make([]*interfaces.RelationType, 0, len(relationTypesInDB))
@@ -407,21 +427,21 @@ func (cs *ConceptSyncer) handleRelationTypes(ctx context.Context, knID string,
 	}
 
 	logger.Debugf("Handle relation types for knowledge network %s %s done", knID, branch)
-	return arrRelationTypes, need_update, nil
+	return arrRelationTypes, need_update, findConceptOrphans(interfaces.MODULE_TYPE_RELATION_TYPE, relationTypesInDB, relationTypesInDataset), nil
 }
 
 // handleActionTypes gets action types for a knowledge network.
 func (cs *ConceptSyncer) handleActionTypes(ctx context.Context, knID string,
-	branch string) ([]*interfaces.ActionType, bool, error) {
+	branch string) ([]*interfaces.ActionType, bool, []conceptOrphan, error) {
 	logger.Debugf("Handle action types for knowledge network %s %s", knID, branch)
 	actionTypesInDB, err := cs.ata.GetAllActionTypesByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.ActionType{}, false, err
+		return []*interfaces.ActionType{}, false, nil, err
 	}
 
 	actionTypesInDataset, err := cs.getAllActionTypesFromDatasetByKnID(ctx, knID, branch)
 	if err != nil {
-		return []*interfaces.ActionType{}, false, err
+		return []*interfaces.ActionType{}, false, nil, err
 	}
 
 	need_update := false
@@ -441,7 +461,7 @@ func (cs *ConceptSyncer) handleActionTypes(ctx context.Context, knID string,
 
 	err = cs.insertDatasetDataForActionTypes(ctx, add_list)
 	if err != nil {
-		return []*interfaces.ActionType{}, false, err
+		return []*interfaces.ActionType{}, false, nil, err
 	}
 
 	arrActionTypes := make([]*interfaces.ActionType, 0, len(actionTypesInDB))
@@ -450,7 +470,7 @@ func (cs *ConceptSyncer) handleActionTypes(ctx context.Context, knID string,
 	}
 
 	logger.Debugf("Handle action types for knowledge network %s %s done", knID, branch)
-	return arrActionTypes, need_update, nil
+	return arrActionTypes, need_update, findConceptOrphans(interfaces.MODULE_TYPE_ACTION_TYPE, actionTypesInDB, actionTypesInDataset), nil
 }
 
 // handleRiskTypes gets risk types for a knowledge network.
@@ -575,14 +595,14 @@ func (cs *ConceptSyncer) insertDatasetDataForKN(ctx context.Context, kn *interfa
 	networkDoc.ObjectMetrics = nil
 
 	// Convert to map for dataset
-	docBytes, err := sonic.Marshal(&networkDoc)
+	docBytes, err := jsoncodec.Marshal(&networkDoc)
 	if err != nil {
 		logger.Errorf("Failed to marshal KN: %s", err.Error())
 		return err
 	}
 
 	var doc map[string]any
-	if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+	if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 		logger.Errorf("Failed to unmarshal KN: %s", err.Error())
 		return err
 	}
@@ -590,7 +610,7 @@ func (cs *ConceptSyncer) insertDatasetDataForKN(ctx context.Context, kn *interfa
 	// Set document ID
 	doc["_id"] = docid
 
-	err = cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc)
+	err = cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc})
 	if err != nil {
 		logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 		return err
@@ -643,14 +663,14 @@ func (cs *ConceptSyncer) insertDatasetDataForObjectTypes(ctx context.Context, ob
 		objectType.ModuleType = interfaces.MODULE_TYPE_OBJECT_TYPE
 
 		// Convert to map for dataset
-		docBytes, err := sonic.Marshal(objectType)
+		docBytes, err := jsoncodec.Marshal(objectType)
 		if err != nil {
 			logger.Errorf("Failed to marshal ObjectType: %s", err.Error())
 			return err
 		}
 
 		var doc map[string]any
-		if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+		if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 			logger.Errorf("Failed to unmarshal ObjectType: %s", err.Error())
 			return err
 		}
@@ -665,7 +685,7 @@ func (cs *ConceptSyncer) insertDatasetDataForObjectTypes(ctx context.Context, ob
 			for _, lp := range logicProps {
 				if lpMap, ok := lp.(map[string]any); ok {
 					if params, exists := lpMap["parameters"]; exists {
-						paramsBytes, err := sonic.Marshal(params)
+						paramsBytes, err := jsoncodec.Marshal(params)
 						if err != nil {
 							logger.Errorf("Failed to marshal logic_properties parameters: %s", err.Error())
 							return err
@@ -678,13 +698,104 @@ func (cs *ConceptSyncer) insertDatasetDataForObjectTypes(ctx context.Context, ob
 
 		// Set document ID
 		doc["_id"] = docid
-		if err := cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc); err != nil {
+		if err := cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc}); err != nil {
 			logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 			return err
 		}
 	}
 
+	if err := object_type.WritePropertyIndex(conceptSyncVegaContext(ctx), cs.vbs, cs.propertyEmbedder(), objectTypes); err != nil {
+		logger.Errorf("WritePropertyIndex error: %s", err.Error())
+		return err
+	}
 	return nil
+}
+
+// propertyEmbedder embeds property documents with the default small model, or is nil when it is
+// not enabled.
+func (cs *ConceptSyncer) propertyEmbedder() object_type.EmbedFunc {
+	if !cs.appSetting.ServerSetting.DefaultSmallModelEnabled {
+		return nil
+	}
+	return func(ctx context.Context, texts []string) ([]*cond.VectorResp, error) {
+		model, err := cs.getDefaultModel(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return cs.mfs.GetVector(ctx, model, texts)
+	}
+}
+
+// syncPropertyIndex rewrites the property documents of the object types of one branch whose
+// documents are missing or older than the object type, leaving out those in written, whose
+// documents were just written. It fills in the property documents of the object types indexed
+// before property documents existed, and repairs a property write that failed.
+func (cs *ConceptSyncer) syncPropertyIndex(ctx context.Context, knID, branch string,
+	objectTypes map[string]*interfaces.ObjectType, written []*interfaces.ObjectType) error {
+	skip := make(map[string]bool, len(written))
+	for _, objectType := range written {
+		skip[objectType.OTID] = true
+	}
+	candidates := []*interfaces.ObjectType{}
+	for _, otID := range slices.Sorted(maps.Keys(objectTypes)) {
+		objectType := objectTypes[otID]
+		if !skip[otID] && len(object_type.PropertyDocumentIDs(objectType)) > 0 {
+			candidates = append(candidates, objectType)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	indexed, err := cs.getPropertyIndexTimesByKnID(ctx, knID, branch)
+	if err != nil {
+		return err
+	}
+	stale := []*interfaces.ObjectType{}
+	for _, objectType := range candidates {
+		times, ok := indexed[objectType.OTID]
+		if !ok || len(times) != 1 || !times[objectType.UpdateTime] {
+			stale = append(stale, objectType)
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	logger.Debugf("Need rewrite property documents of (%d) object types of %s %s", len(stale), knID, branch)
+	return object_type.WritePropertyIndex(conceptSyncVegaContext(ctx), cs.vbs, cs.propertyEmbedder(), stale)
+}
+
+// getPropertyIndexTimesByKnID reads the update_time each property document of one branch carries,
+// by object type. An object type whose documents were all written together has one.
+func (cs *ConceptSyncer) getPropertyIndexTimesByKnID(ctx context.Context, knID, branch string) (map[string]map[int64]bool, error) {
+	filterCondition := map[string]any{
+		"operation": "and",
+		"sub_conditions": []map[string]any{
+			{"field": "kn_id", "operation": "==", "value": knID, "value_from": "const"},
+			{"field": "branch", "operation": "==", "value": branch, "value_from": "const"},
+			{"field": "module_type", "operation": "==", "value": interfaces.MODULE_TYPE_DATA_PROPERTY, "value_from": "const"},
+		},
+	}
+	entries, err := cs.queryAllDatasetEntries(ctx, filterCondition, "object_type_id", "update_time")
+	if err != nil {
+		return nil, err
+	}
+	times := map[string]map[int64]bool{}
+	for _, entry := range entries {
+		otID, _ := entry["object_type_id"].(string)
+		if otID == "" {
+			continue
+		}
+		var updateTime int64
+		if err := mapstructure.WeakDecode(entry["update_time"], &updateTime); err != nil {
+			return nil, err
+		}
+		if times[otID] == nil {
+			times[otID] = map[int64]bool{}
+		}
+		times[otID][updateTime] = true
+	}
+	return times, nil
 }
 
 func (cs *ConceptSyncer) insertDatasetDataForActionTypes(ctx context.Context, actionTypes []*interfaces.ActionType) error {
@@ -731,14 +842,14 @@ func (cs *ConceptSyncer) insertDatasetDataForActionTypes(ctx context.Context, ac
 		actionType.ModuleType = interfaces.MODULE_TYPE_ACTION_TYPE
 
 		// Convert to map for dataset
-		docBytes, err := sonic.Marshal(actionType)
+		docBytes, err := jsoncodec.Marshal(actionType)
 		if err != nil {
 			logger.Errorf("Failed to marshal ActionType: %s", err.Error())
 			return err
 		}
 
 		var doc map[string]any
-		if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+		if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 			logger.Errorf("Failed to unmarshal ActionType: %s", err.Error())
 			return err
 		}
@@ -746,7 +857,7 @@ func (cs *ConceptSyncer) insertDatasetDataForActionTypes(ctx context.Context, ac
 
 		// Serialize parameters to JSON string
 		if params, exists := doc["parameters"]; exists {
-			paramsBytes, err := sonic.Marshal(params)
+			paramsBytes, err := jsoncodec.Marshal(params)
 			if err != nil {
 				logger.Errorf("Failed to marshal action_type parameters: %s", err.Error())
 				return err
@@ -756,7 +867,7 @@ func (cs *ConceptSyncer) insertDatasetDataForActionTypes(ctx context.Context, ac
 
 		// Serialize condition to JSON string
 		if cond, exists := doc["condition"]; exists && cond != nil {
-			condBytes, err := sonic.Marshal(cond)
+			condBytes, err := jsoncodec.Marshal(cond)
 			if err != nil {
 				logger.Errorf("Failed to marshal action_type condition: %s", err.Error())
 				return err
@@ -766,7 +877,7 @@ func (cs *ConceptSyncer) insertDatasetDataForActionTypes(ctx context.Context, ac
 
 		// Set document ID
 		doc["_id"] = docid
-		if err := cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc); err != nil {
+		if err := cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc}); err != nil {
 			logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 			return err
 		}
@@ -822,14 +933,14 @@ func (cs *ConceptSyncer) insertDatasetDataForRelationTypes(ctx context.Context, 
 		relationType.ModuleType = interfaces.MODULE_TYPE_RELATION_TYPE
 
 		// Convert to map for dataset
-		docBytes, err := sonic.Marshal(relationType)
+		docBytes, err := jsoncodec.Marshal(relationType)
 		if err != nil {
 			logger.Errorf("Failed to marshal RelationType: %s", err.Error())
 			return err
 		}
 
 		var doc map[string]any
-		if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+		if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 			logger.Errorf("Failed to unmarshal RelationType: %s", err.Error())
 			return err
 		}
@@ -841,7 +952,7 @@ func (cs *ConceptSyncer) insertDatasetDataForRelationTypes(ctx context.Context, 
 
 		// Set document ID
 		doc["_id"] = docid
-		if err := cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc); err != nil {
+		if err := cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc}); err != nil {
 			logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 			return err
 		}
@@ -892,21 +1003,21 @@ func (cs *ConceptSyncer) insertDatasetDataForConceptGroups(ctx context.Context, 
 		conceptGroup.ModuleType = interfaces.MODULE_TYPE_CONCEPT_GROUP
 
 		// Convert to map for dataset
-		docBytes, err := sonic.Marshal(conceptGroup)
+		docBytes, err := jsoncodec.Marshal(conceptGroup)
 		if err != nil {
 			logger.Errorf("Failed to marshal ConceptGroup: %s", err.Error())
 			return err
 		}
 
 		var doc map[string]any
-		if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+		if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 			logger.Errorf("Failed to unmarshal ConceptGroup: %s", err.Error())
 			return err
 		}
 
 		// Set document ID
 		doc["_id"] = docid
-		if err := cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc); err != nil {
+		if err := cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc}); err != nil {
 			logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 			return err
 		}
@@ -957,21 +1068,21 @@ func (cs *ConceptSyncer) insertDatasetDataForRiskTypes(ctx context.Context, risk
 		riskType.ModuleType = interfaces.MODULE_TYPE_RISK_TYPE
 
 		// Convert to map for dataset
-		docBytes, err := sonic.Marshal(riskType)
+		docBytes, err := jsoncodec.Marshal(riskType)
 		if err != nil {
 			logger.Errorf("Failed to marshal RiskType: %s", err.Error())
 			return err
 		}
 
 		var doc map[string]any
-		if err := sonic.Unmarshal(docBytes, &doc); err != nil {
+		if err := jsoncodec.Unmarshal(docBytes, &doc); err != nil {
 			logger.Errorf("Failed to unmarshal RiskType: %s", err.Error())
 			return err
 		}
 
 		// Set document ID
 		doc["_id"] = docid
-		if err := cs.vbs.WriteDatasetDocument(ctx, interfaces.BKN_DATASET_ID, docid, doc); err != nil {
+		if err := cs.vbs.WriteConceptDatasetDocument(conceptSyncVegaContext(ctx), interfaces.DatasetDocument{ID: docid, Document: doc}); err != nil {
 			logger.Errorf("WriteDatasetDocument error: %s", err.Error())
 			return err
 		}
@@ -980,15 +1091,26 @@ func (cs *ConceptSyncer) insertDatasetDataForRiskTypes(ctx context.Context, risk
 	return nil
 }
 
-func (cs *ConceptSyncer) queryAllDatasetEntries(ctx context.Context, filterCondition map[string]any) ([]map[string]any, error) {
+// conceptSyncVegaContext identifies the platform actor for concept index I/O.
+func conceptSyncVegaContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interfaces.ACCOUNT_INFO_KEY, interfaces.AccountInfo{
+		ID: interfaces.ADMIN_ACCOUNT_ID, Type: interfaces.ADMIN_ACCOUNT_TYPE,
+	})
+}
+
+// queryAllDatasetEntries reads every entry matching filterCondition, with outputFields only when
+// some are given.
+func (cs *ConceptSyncer) queryAllDatasetEntries(ctx context.Context, filterCondition map[string]any,
+	outputFields ...string) ([]map[string]any, error) {
 	params := &interfaces.ResourceDataQueryParams{
 		FilterCondition: filterCondition,
 		Sort:            []*interfaces.SortParams{{Field: "id", Direction: "asc"}},
 		Paging:          interfaces.ResourceDataPagingRequest{Mode: "cursor", Limit: conceptSyncPageLimit},
+		OutputFields:    outputFields,
 	}
 	entries := make([]map[string]any, 0)
 	for {
-		response, err := cs.vbs.QueryResourceData(ctx, interfaces.BKN_DATASET_ID, params)
+		response, err := cs.vbs.QueryConceptDatasetData(conceptSyncVegaContext(ctx), params)
 		if err != nil {
 			return nil, err
 		}
@@ -1075,7 +1197,7 @@ func (cs *ConceptSyncer) getAllObjectTypesFromDatasetByKnID(ctx context.Context,
 					if paramsStr, exists := lpMap["parameters"]; exists {
 						if paramsStrStr, ok := paramsStr.(string); ok {
 							var params []interfaces.Parameter
-							if err := sonic.Unmarshal([]byte(paramsStrStr), &params); err != nil {
+							if err := jsoncodec.Unmarshal([]byte(paramsStrStr), &params); err != nil {
 								logger.Errorf("Failed to unmarshal logic_properties parameters: %s", err.Error())
 								return map[string]*interfaces.ObjectType{}, err
 							}
@@ -1182,7 +1304,7 @@ func (cs *ConceptSyncer) getAllActionTypesFromDatasetByKnID(ctx context.Context,
 		if condStr, exists := entry["condition"]; exists {
 			if condStrStr, ok := condStr.(string); ok && condStrStr != "" {
 				var condCfg interfaces.ActionCondCfg
-				if err := sonic.Unmarshal([]byte(condStrStr), &condCfg); err != nil {
+				if err := jsoncodec.Unmarshal([]byte(condStrStr), &condCfg); err != nil {
 					logger.Errorf("Failed to unmarshal action_type condition: %s", err.Error())
 					return map[string]*interfaces.ActionType{}, err
 				}
@@ -1196,7 +1318,7 @@ func (cs *ConceptSyncer) getAllActionTypesFromDatasetByKnID(ctx context.Context,
 		if paramsStr, exists := entry["parameters"]; exists {
 			if paramsStrStr, ok := paramsStr.(string); ok {
 				var params []interfaces.Parameter
-				if err := sonic.Unmarshal([]byte(paramsStrStr), &params); err != nil {
+				if err := jsoncodec.Unmarshal([]byte(paramsStrStr), &params); err != nil {
 					logger.Errorf("Failed to unmarshal action_type parameters: %s", err.Error())
 					return map[string]*interfaces.ActionType{}, err
 				}

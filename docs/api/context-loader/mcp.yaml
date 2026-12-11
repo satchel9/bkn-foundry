@@ -10,33 +10,26 @@ info:
     `bkn_finish_interaction`。每轮 start 都提交完整问题、固定的 `agent_name` 和 `conversation_mode`：没有当前
     Conversation 时用 `new` 且不传 `conversation_id`；按显式 id 延续时用 `continue` 并传入 start 返回的 id。
     宿主提供会话映射时，以宿主映射为准。finish 只提交当前 Interaction 的
-    结果，不关闭可跨轮、跨日复用的 Conversation。业务工具包括 `search_schema`、
-    `query_object_instance`、`query_instance_subgraph`、`get_logic_properties_values`、
-    `get_action_info`、`execute_action`、`get_action_execution`、
-    `list_action_executions`、`list_knowledge_networks`、
-    `get_kn_detail`、`get_object_types`、`get_relation_types`、
-    `list_skills`、`get_skill_content`、`read_skill_file`、
-    `search_capabilities`、`execute_tool`。
+    结果，不关闭可跨轮、跨日复用的 Conversation。全部工具见下文「工具目录」。
     `run_sql`、`list_resources`、`describe_resource` 已移除：它们按调用者
     自己的数据资源授权返回物理列，绕开知识网络的属性级规则。MCP（`tools/list`、
-    `tools/call`、按需网关与沙箱能力面）和 REST（`POST /kn/run_sql`、
+    `tools/call` 与按需网关）和 REST（`POST /kn/run_sql`、
     `POST /kn/list_resources`、`POST /kn/describe_resource`，现返回 404）都不再提供。
-    另有一个默认不装配的 `execute_skill`：它把入口命令送进沙箱执行，只有显式开启
-    （`EXECUTE_SKILL_ENABLED=true`）才出现在 `tools/list` 与 `GET /mcp/info`，
-    未开启时与「没编译进来」无异。该开关是技能执行能力的总闸，同时决定
-    `/kn/execute_skill` 这条 REST 路由是否注册。业务工具必须显式携带服务自描述 schema 中的 `bkn_context`，
+    业务工具必须显式携带服务自描述 schema 中的 `bkn_context`，
     其中只要求权威返回的 `conversation_id` 和 `interaction_id`；Operation key、租约、
     重试和 closure manifest 由 Context Loader 与 BKN Trace Core 管理；
     关闭 Trace 采集时，start_interaction 仍创建会话与交互并返回真实 ID；
     业务工具继续携带这些 ID 执行，但不新增 Operation、回执或证据；
     finish_interaction 仍结束交互。Trace Core 不可用时，无法创建受管控会话，
-    start_interaction 不返回 ID；调用方先重试 start，不会伪造 ID；
-    各工具的语义与参数含义见本目录下对应的 REST 文档。
+    start_interaction 不返回 ID；调用方先重试 start，不会伪造 ID。
 
     **接入方式**：Streamable HTTP，端点 `/api/agent-retrieval/v1/mcp`，
     协议流程 `initialize` → `tools/list` → `tools/call`（JSON-RPC 2.0）。
     鉴权与 REST 一致：`Authorization: Bearer <token>`，OAuth access token 或
-    `bak_` 前缀的 AppKey。宿主适配器可选使用
+    `bak_` 前缀的 AppKey。MCP 端点还接受 `bex_` 前缀的执行凭据：它由 bkn-safe
+    签发给后台运行（例如场景回归），代表发起人本人；每次工具调用都只能针对签发时
+    绑定的那个知识网络，`list_knowledge_networks` 会被拒绝，其他路由一律不接受。
+    宿主适配器可选使用
     `X-OpenBKN-Host-Conversation-Key` 和 `X-OpenBKN-Client-Invocation-Id`，或对应的
     `openbkn.ai/host-conversation-key`、`openbkn.ai/client-invocation-id` MCP `_meta`
     提示会话关联与调用幂等；`client-invocation-id` 可用于 start 和每一次业务工具调用，
@@ -49,8 +42,40 @@ info:
 
     **精简入口**：`/api/agent-retrieval/v1/mcp-compact` 是同一进程里的第二个 MCP
     端点，鉴权、受管生命周期和工具语义与 `/mcp` 相同，面向每次模型调用都携带全部
-    工具定义的宿主。它只公布 14 个工具，其余能力经按需网关使用，见下文
+    工具定义的宿主。它只公布 12 个工具，其余能力经按需网关使用，见下文
     `/mcp-compact` 与 `GET /mcp-compact/info`。
+
+    ### 工具目录
+
+    下表是社区版的全部工具，与服务内嵌的工具元数据一一对应；部署实际公布的目录以
+    `GET /mcp/info` 为准。「精简入口」一列
+    说明该工具在 `/mcp-compact` 上是直接公布、经按需网关使用，还是只在精简入口提供。
+    「参数与返回」一列指向同目录下的 REST 文档，工具的语义与参数含义以其中的同名接口
+    为准；MCP 侧另需 `bkn_context`，查询类工具还可用 `response_format`（`json` 或
+    `toon`）选择结果格式。逐字段的入参与输出 schema 以 `GET /mcp/info` 为准。
+    没有 REST 接口的工具在下文单独说明。
+
+    | 工具 | 分组 | 用途 | 精简入口 | 参数与返回 |
+    | --- | --- | --- | --- | --- |
+    | `bkn_start_interaction` | lifecycle | 为当前用户问题开始一次受管 Interaction，返回业务工具所需的 `bkn_context` | 直接公布 | 本文开头 |
+    | `bkn_finish_interaction` | lifecycle | 回复用户前结束当前 Interaction；Conversation 可继续使用 | 直接公布 | 本文开头 |
+    | `list_knowledge_networks` | discovery | 列出当前账号可见的知识网络，取得其余工具所需的 `kn_id` | 直接公布 | 知识网络浏览 API |
+    | `get_kn_detail` | discovery | 取知识网络 Schema：概念组、对象类与关系类；规模过大的网络只返回导航壳 | 直接公布 | 知识网络浏览 API |
+    | `search_schema` | discovery | 按自然语言检索相关的对象类与关系类 | 直接公布 | Schema 检索 API |
+    | `get_object_types` | discovery | 按 id 取对象类完整定义；不传 id 时分页列举对象类索引 | 经网关 | 知识网络浏览 API |
+    | `get_relation_types` | discovery | 按 id 取关系类完整定义（含 `mapping_rules`）；不传 id 时分页列举 | 经网关 | 知识网络浏览 API |
+    | `search_instance` | query | 用一句自然语言直接召回实例，并附带读懂这些实例所需的对象类精简定义 | 直接公布 | 对象实例查询 API |
+    | `query_object_instance` | query | 已知对象类时按条件过滤实例，支持排序、选择字段与 cursor 翻页 | 直接公布 | 对象实例查询 API |
+    | `query_instance_subgraph` | query | 沿已知关系路径拉取实例子图，支持多跳 | 直接公布 | 实例子图查询 API |
+    | `explore_subgraph` | query | 不预先知道路径时，从起点对象类按方向与跳数探索关联子图 | 经网关 | 实例子图查询 API |
+    | `get_logic_properties_values` | query | 为一批实例计算对象类上定义的逻辑属性（Cypher 取值） | 经网关 | 逻辑属性求值 API（`/kn/logic-property-resolver`） |
+    | `run_cypher` | query | 用对象类名与关系类名写 Cypher，服务端编译为一条只读 SQL 执行；适合聚合、排名与多跳问题 | 直接公布 | Cypher 查询 API |
+    | `search_native_tools` | gateway | 按要做的事查找按需工具，返回候选与可直接执行的 `ready` | 仅精简入口 | `/mcp-compact` |
+    | `describe_native_tool` | gateway | 取一个按需工具的参数 schema 与调用模板 | 仅精简入口 | `/mcp-compact` |
+    | `execute_native_tool` | gateway | 按目标工具名执行一个按需工具 | 仅精简入口 | `/mcp-compact` |
+
+    除 `list_knowledge_networks`、两个生命周期工具和三个网关工具外，
+    其余工具都要求 `kn_id`。
 
     **权限说明（`permission_guidance`）**：`query_object_instance` 与
     `get_logic_properties_values` 在访问权限影响调用时附带该对象，两个入口相同。
@@ -74,19 +99,16 @@ info:
     `permission_request.path_template` / `permission_request.disabled` 决定，
     社区版没有申请流程时应关闭。空结果或空值本身不代表权限不足。
 
-    **Knowledge-network versions**: every tool that takes `kn_id` also takes the optional arguments
-    `kn_version` (`running` by default, `draft`, or a version number of a versioned knowledge network) and
-    `draft_revision` (an integer, only with `kn_version=draft`). Without the arguments, the
-    connection headers `X-Kn-Version` and `X-Kn-Draft-Revision` supply the defaults; an argument
-    overrides the headers as a whole. The legacy `branch` argument still works but must agree with
-    `kn_version` (`main` is the running version, `draft` is the draft). A tool call reads one version
-    only: the first answer of the knowledge-network services fixes it for the rest of the call, and if
-    the draft moves on during a call that did not name its `draft_revision`, the call is repeated once
-    against the new draft. Errors about the version are returned as the usual `Public.*` error with the
-    downstream code in `error_details`: for example a version that does not exist is `Public.NotFound` with
-    `BknBackend.KNVersion.VersionNotFound`, a purged one (HTTP 410) is also `Public.NotFound` with
-    `BknBackend.KNVersion.VersionPurged`, and a draft that changed is `Public.Conflict` with
-    `BknBackend.KNVersion.DraftRevisionMismatch`. The REST endpoints of this service take no version.
+    **Knowledge-network versions**: knowledge-network drafts and versions are Professional. While the licence
+    covers them, the input schema of every tool that takes `kn_id` also lists the optional arguments
+    `kn_version` and `draft_revision` (and the connection headers `X-Kn-Version` and `X-Kn-Draft-Revision`
+    supply their defaults). Below Professional the schemas leave both out, and `/mcp-compact/` refuses them
+    like any other undeclared argument. A call to `/mcp/` that still sends them, or the headers, is answered
+    as before: on a network without versions, `kn_version` set to `running` (or `draft` or `1`) reads the
+    network as it is; any other number is refused with `BknBackend.KNVersion.NotVersioned`, and `draft_revision`
+    is refused with `BknBackend.KNVersion.EditionRestricted` (403). Errors from the knowledge-network
+    services are returned as the usual `Public.*` error with the downstream code in `error_details`.
+    The REST endpoints of this service take no version.
   version: 0.1.3
 servers:
   - url: /api/agent-retrieval/v1
@@ -214,11 +236,8 @@ paths:
         `/mcp-compact` 的自描述，结构与 `GET /mcp/info` 相同，区别只有：
 
         - `endpoint` 指向精简入口；
-        - `tools` 只含本入口公布的 11 个工具，schema 与本入口 `tools/list` 一致
+        - `tools` 只含本入口公布的 12 个工具，schema 与本入口 `tools/list` 一致
           （业务工具无输出 schema，`bkn_context` 只声明两个 ID，见 `/mcp-compact`）；
-        - 不返回 `toolkit_version`：该哈希描述的是 `/mcp` 公布的工具面，也是沙箱镜像
-          构建时对齐的对象；本入口经网关可达沙箱执行工具，但不公布它们，要比对版本
-          请用 `GET /mcp/info`。
       responses:
         '200':
           description: 自描述文档
@@ -254,18 +273,17 @@ paths:
         与 `/mcp` 相同的 MCP Streamable HTTP 协议、鉴权与受管生命周期，工具定义更少，
         适合每次模型调用都携带全部工具定义的宿主。
 
-        **公布的工具**（固定 14 个，不随连接变化）：
+        **公布的工具**（固定 12 个，不随连接变化）：
 
         - 生命周期：`bkn_start_interaction`、`bkn_finish_interaction`；
         - 直接查询：`list_knowledge_networks`、`get_kn_detail`、`search_schema`、
-          `search_instance`、`query_object_instance`、`query_metric`、
-          `drill_through_metric`、`run_cypher`、`query_instance_subgraph`；
+          `search_instance`、`query_object_instance`、`run_cypher`、
+          `query_instance_subgraph`；
         - 按需网关：`search_native_tools`、`describe_native_tool`、`execute_native_tool`。
 
-        **按需网关**：`/mcp` 上的其余业务工具（含 `explore_subgraph`、
-        `execute_action`、`search_capabilities`、`execute_tool`、技能工具、沙箱执行工具
-        `run_code` / `run_shell`，以及许可证覆盖的企业版工具）不出现在 `tools/list`，
-        经网关使用：
+        **按需网关**：`/mcp` 上的其余业务工具（`explore_subgraph`、
+        `get_object_types`、`get_relation_types`、`get_logic_properties_values`）
+        不出现在 `tools/list`，经网关使用：
 
         1. `search_native_tools`：用一句话说明要做的事，返回候选工具及其适用场景。
            只有一个候选明显胜出、且它的参数 schema 不超过 4000 字节时，结果里还会带
@@ -274,7 +292,7 @@ paths:
         2. `describe_native_tool`：取目标的参数 schema 与调用模板。上一步给了
            `ready` 就不必再调；候选打平或 schema 过大时才需要这一跳；
         3. `execute_native_tool`：`name` 填目标工具名，`arguments` 填目标参数，
-           `bkn_context` 放在外层。目标按自身名称经过与直接调用相同的许可证闸门和受管
+           `bkn_context` 放在外层。目标按自身名称经过与直接调用相同的受管
            guard，Trace 记录的是目标工具名。
 
         本入口未公布的工具直接用 `tools/call` 调用时，按不存在的工具返回协议标准错误。
@@ -284,6 +302,16 @@ paths:
         - 业务工具不公布输出 schema，也不接受 `response_format`；结果为文本，
           受管回执放在结果的 `_meta["openbkn.ai/receipt"]`，不返回
           `structuredContent`。两个生命周期工具的结果与 `/mcp` 相同。
+        - 七个直接查询工具的成功结果在数据前多一段「结果说明」：第一行写工具名、
+          知识网络、条数和两个覆盖状态——`output_coverage`（`full` 全部展示、
+          `page` 一页、`preview` 为放进一次结果而收窄）与 `data_coverage`（`all`
+          覆盖全集、`partial` 还有下一页或是相关性 Top-K、`unknown` 无法判断）；
+          服务端能确定还有下一页时（`query_object_instance` 返回了 `cursor`，或
+          `query_object_instance` / `list_knowledge_networks` 的 `total_count` 大于
+          已读条数），第二行给出下一次调用的完整参数（不含 `bkn_context`），照抄并带上
+          `bkn_context` 即可。同样的内容以 `{tool_name, kn_id, output_coverage,
+          data_coverage, next_call: {name, arguments}}` 放在
+          `_meta["openbkn.ai/result_control"]`。
         - 输入 schema 中的 `bkn_context` 只声明 `conversation_id` 与
           `interaction_id`；`business_refs` 等其余字段仍被接受。
         - 传入工具未声明的参数时直接拒绝（`unknown_arguments`，附允许的参数列表），
@@ -296,7 +324,7 @@ paths:
 
         | 取值 | 含义 |
         | --- | --- |
-        | `unknown_tool` | 网关里没有这个名字；正文说明挂载函数与技能的正确调用方式 |
+        | `unknown_tool` | 网关里没有这个名字 |
         | `published_directly` | 目标已在本入口直接公布，应直接调用 |
         | `invalid_arguments` | 参数不符合目标 schema；附 `violations`，schema 不超过 8000 字符时一并返回 |
         | `schema_too_large` | 目标的参数 schema 超过 8000 字符，`describe_native_tool` 不返回 |
@@ -409,14 +437,6 @@ components:
         tool_count:
           type: integer
           description: 工具数量。
-        toolkit_version:
-          type: string
-          description: |
-            当前工具面的内容哈希，与沙箱镜像里的 `__toolkit_version__` 同源同算法。
-            镜像滞后于服务端时，症状只是签名对不上、失败信息里看不出根因；
-            比对这两个值即可判定。
-            `GET /mcp-compact/info` 不返回此字段。
-          example: "sha256:55dd56a2d9df5a549923c85826e6cfeec4a49c4f3fce6a25f19bd7c807d24843"
         tools:
           type: array
           items:
@@ -444,8 +464,7 @@ components:
           type: string
           description: |
             分组标识，稳定值，供客户端分组或分支判断。当前取值：
-            `lifecycle` / `discovery` / `query` / `action` / `resource` /
-            `skill` / `tool` / `execution` / `gateway`（`gateway` 只出现在精简入口）。
+            `lifecycle` / `discovery` / `query` / `gateway`（`gateway` 只出现在精简入口）。
             扩展工具未声明时不返回。
         group_title:
           type: string

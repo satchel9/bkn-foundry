@@ -25,8 +25,9 @@ BKN（Business Knowledge Network）是基于 Markdown 的声明式建模语言�
 |------|------|
 | 知识网络（knowledge_network） | 一组定义的顶层容器，对应目录根部的 `network.bkn` |
 | 对象类（object_type） | 业务对象的类型，如订单、物料 |
+| 事件类 | `kinds` 含 `event` 的对象类：每个对象是知识网络事件账本中的一条事件（§6.9）。带发生时间的业务单据（订单、工单）是普通对象类 |
 | 关系类（relation_type） | 连接两个对象类的关系 |
-| 行动类（action_type） | 调用一个工具或 MCP 工具完成的单个操作：操作对象实例、建立或解除关系，或不绑定对象独立调用工具（§8.9） |
+| 行动类（action_type） | （专业版）调用一个工具或 MCP 工具完成的单个操作：操作对象实例、建立或解除关系，或不绑定对象独立调用工具（§8.9） |
 | 风险类（risk_type） | 对执行风险的结构化建模；BKN 文件只承载其名称与说明 |
 | 概念分组（concept_group） | 把相关对象类组织在一起 |
 | 对象指标（object metric V1） | 归属于对象类、带版本的指标定义，以 JSON 归档 |
@@ -45,14 +46,15 @@ bkn_spec: "3.0"
 | 声明 | 读取规则 |
 |------|----------|
 | 不写，或写 `2.0` / `2.0.x` | 2.x 规则。这是 `bkn_spec` 出现之前所有包的读法，**永久保持不变**，包括附录 A 中标注「2.x 现状」的行为 |
+| `2.1` 或 `2.1.x` | 2.x 规则，另外读取事件类：对象类的 `kinds` 与 `### Event`（§6.9），以及记录事件的行动类：`Operation Config` 的 `type: event`（§8.9）与 `Schedule` 的 `Timezone` 列（§8.8）。除此之外与 2.0 相同 |
 | `3.0`、`3` 或 `3.0.x` | 3.0 规则：本文标注「3.0」的条款生效 |
 | 其他任何值 | 拒绝导入，错误信息为 `unsupported bkn_spec`；不会按猜测读取 |
 
 - 版本只在 `network.bkn` 中声明，对整个包生效；定义文件里写 `bkn_spec` 在 2.x 下没有作用，3.0 下按未列出的字段拒绝（§1.3）。
 - 写成不带引号的 `3.0` 也可以：YAML 会把它读成数字 3，解析器按 `3.0` 处理。
-- 网络不含 3.0 声明时，导出器不写 `bkn_spec`，导出的包按 2.x 读取；含 3.0 声明时写 `bkn_spec: "3.0"` 并按 3.0 的写法输出（§14.2）。3.0 导入后入库的数据已经是修正后的含义，
+- 网络不含 3.0 声明时，导出器不写 `bkn_spec`，导出的包按 2.x 读取；含事件类而不含 3.0 声明时写 `bkn_spec: "2.1"`；含 3.0 声明时写 `bkn_spec: "3.0"` 并按 3.0 的写法输出（§14.2）。3.0 同样读写事件类。3.0 导入后入库的数据已经是修正后的含义，
   按当前列布局导出、再按 2.x 读回时含义不变。
-- 不认识 `bkn_spec` 的旧版解析器会忽略这个字段，按 2.x 读取：不报错，只是得不到 3.0 的修正。
+- 不认识 `bkn_spec` 的旧版解析器会忽略这个字段，按 2.x 读取：不报错，只是得不到 3.0 的修正。认识 `bkn_spec` 而不认识 `2.1` 的解析器按「其他任何值」拒绝 2.1 包。
 
 3.0 相对 2.x 的区别：
 
@@ -89,12 +91,12 @@ bkn_spec: "3.0"
 | 小节内的表格与 YAML 块 | 每个小节至多一张表或一个 YAML 块；YAML 必须合法 | 第二张表或第二个块（忽略）；YAML 不合法（小节视为空） |
 | 行动意图 | frontmatter `action_intent` | `action_type` 字段；`Bound Object` 表的 `Action Type` 列 |
 | 行动的工具 | `### Action Source`，列 `BoxID`、`ToolID`、`McpID`、`ToolName` | `### Tool Configuration`；列 `Box ID`、`Toolbox ID`、`Tool ID`、`MCP ID`、`Mcp ID`、`Tool Name` |
-| 逻辑属性 | `####` 子项写法；Source 列 `BoxID`、`ToolID`、`ResultPath` | 无 `####` 的扁平表；列 `Box ID`、`Toolbox ID`、`Tool ID`、`Result Path` |
+| 逻辑属性 | `####` 子项写法；Source 列 `Source Type`、`Source ID`、`Source Name`，语句写在 `**Statement**` 的 `cypher` 代码块 | 无 `####` 的扁平表；已退役的 `tool` 来源列 `Box ID`、`Toolbox ID`、`Tool ID`、`Result Path` |
 | 参数表 | 列 `Name`、`ValueFrom` | 列 `Parameter`、`Value From`、`Binding`；旧列布局 `Parameter \| Source \| Binding`（3.0 原为自动转换，改为拒绝并提示改写） |
 | 条件 YAML（`Trigger Condition`、`Source Condition`、`Target Condition`） | 直接写条件 | 包在 `condition:` 或 `trigger_condition:` 键下 |
 | `Impact Contracts` | `impact_contracts:` 键下的列表 | 省略键、直接写列表 |
 | `### Keys` 中的行 | `Primary Keys:`、`Display Key:`、`Incremental Key:` | 其他行（忽略） |
-| 逻辑属性子项中的粗体标签 | `**Meta**`、`**Source**`、`**Parameters**`、`**Analysis Dimensions**` | 其他标签（忽略） |
+| 逻辑属性子项中的粗体标签 | `**Meta**`、`**Source**`、`**Statement**`、`**Parameters**`、`**Analysis Dimensions**` | 其他标签（忽略） |
 | 关系类的映射小节 | 只写 `Endpoint` 的 `Type` 对应的小节 | 与 `Type` 不符的小节，如 `indirect` 关系写了 `Mapping Rules`（忽略） |
 
 - **生成内容不在收紧范围。** `network.bkn` 的 `## Network Overview`、`## Directory Structure` 与概念分组表的 `Name`、`Description` 列由导出器生成，导入时仍然忽略、不报错，导出的包才能原样导入。手工修改它们没有效果。
@@ -379,12 +381,12 @@ Display Key: material_name
 Incremental Key: updated_at
 ```
 
-已知小节：`Data Source`、`Data Properties`、`Logic Properties`、`Keys`；3.0 另有 `Property Constraints`（§6.8）。
+已知小节：`Data Source`、`Data Properties`、`Logic Properties`、`Keys`；2.1 起另有事件类的 `Event`（§6.9），3.0 另有 `Property Constraints`（§6.8）。
 
 | 小节 | 必需 | 说明 |
 |------|:----:|------|
-| Data Properties | 是 | 缺少该小节时校验报错 |
-| Keys | 是 | 缺少该小节时校验报错 |
+| Data Properties | 是 | 缺少该小节时校验报错；事件类不写（§6.9） |
+| Keys | 是 | 缺少该小节时校验报错；事件类不写（§6.9） |
 | Data Source | 否 | 不写表示对象类不绑定资源 |
 | Logic Properties | 否 | 可写空小节 |
 
@@ -475,57 +477,74 @@ Incremental Key: updated_at
 
 ### 6.7 Logic Properties
 
-每个逻辑属性一个 `####` 子项，子项下用粗体标签分隔四张表：
+逻辑属性是对象类上的一条只读 Cypher 语句：从当前实例出发，沿关系取值，返回一个标量。它在对象类所在的网络内计算，不依赖执行工厂，各版本一致。每个逻辑属性一个 `####` 子项，子项下用粗体标签分隔表与语句块：
 
-```markdown
+````markdown
 ### Logic Properties
 
-#### lead_time_days
+#### active_materials
 
 **Meta**
 
 | Display Name | Type | Description |
 |--------------|------|-------------|
-| 交期天数 | tool | 按供应商计算交期 |
+| 在供物料数 | cypher | 该供应商供应的在用物料数量 |
 
 **Source**
 
-| Source Type | Source ID | Source Name | BoxID | ToolID | ResultPath |
-|-------------|-----------|-------------|-------|--------|------------|
-| tool | | | box_supply | tool_lead_time | $.days |
+| Source Type | Source ID | Source Name |
+|-------------|-----------|-------------|
+| cypher | | |
+
+**Statement**
+
+```cypher
+MATCH (s:supplier {supplier_id: $id})-[:supplies]->(m:material)
+WHERE m.status = 'active'
+RETURN count(m)
+```
 
 **Parameters**
 
 | Name | Type | Source | Operation | ValueFrom | Value | Description |
 |------|------|--------|-----------|-----------|-------|-------------|
-| supplier_id | string | Query | | property | supplier_id | 供应商 |
-| as_of | string | Query | | input | | 查询日期 |
+| id | string | | | property | supplier_id | 供应商主键 |
 
 **Analysis Dimensions**
 
 | Name | Display Name | Type | Description |
 |------|--------------|------|-------------|
-```
+````
 
 `####` 后的文字就是属性名。粗体标签必须独占一行，写作 `**Meta**` 等。逻辑属性最多 1000 个。
 
-**Meta**：`Display Name` 必需，最长 128 个 Unicode 字符；`Type` 只支持 `tool`。对象指标是独立的实例集合资源，不作为对象类逻辑属性的数据源。
+**Meta**：`Display Name` 必需，最长 128 个 Unicode 字符；`Type` 只支持 `cypher`。对象指标是独立的实例集合资源，不作为对象类逻辑属性的数据源。
 
 **Source**：
 
 | 列 | 说明 |
 |----|------|
-| `Source Type` | 只支持 `tool`；与 Meta 的 `Type` 都写时必须一致 |
+| `Source Type` | 只支持 `cypher`；与 Meta 的 `Type` 都写时必须一致 |
 | `Source ID` | 可选的外部来源标识 |
 | `Source Name` | 仅供阅读 |
-| `BoxID` | `tool` 时必需，工具箱 ID；也接受 `Box ID`、`Toolbox ID` |
-| `ToolID` | `tool` 时必需，工具 ID；也接受 `Tool ID` |
-| `ResultPath` | 仅 `tool` 可写，从工具结果中取值的 JSONPath；也接受 `Result Path` |
 
-**Parameters** 与行动类的参数表同义，见 §8.7；3.0 下同样要求 `ValueFrom` 为 `property`、`input` 或 `const`。
-逻辑属性的参数表不接受旧列布局。
+**Statement**：一个 `cypher` 围栏代码块，写语句本身；语句必需，只取块内文字，保留换行与缩进。`BoxID`、`ToolID`、`ResultPath` 不再使用。
+
+语句的约定：
+
+- **只读。** 只能使用 Cypher 手册支持的只读子集，写子句、过程调用被拒绝。
+- **从当前实例出发，按主键匹配。** 单主键用参数 `$id`（写成 `{supplier_id: $id}`）；联合主键每个主键一个参数，参数名与主键属性同名。这是约定，平台不校验；参数绑定到哪个属性由 **Parameters** 决定。
+- **返回一列、至多一行、标量。** 只能 `RETURN` 一列，值为字符串、数字、布尔或 null；0 行得到 `null`；多于 1 行报错，不取第一行，需要汇总时在语句里用 `count()`、`max()` 等聚合；返回节点、关系、map 或列表的语句被拒绝。
+- **参数只替换值。** 语句里的每个 `$name` 必须在 Parameters 里声明，声明的每个参数也必须在语句里使用；参数不接受 null。
+- **权限跟着知识网络授权走。** 调用人须对该逻辑属性绑定的数据属性有完整（full）的知识网络权限，否则这个逻辑属性不返回；语句经 bkn-backend 的 Cypher 查询路径执行，与 run_cypher 相同：先核对调用人在知识网络侧对语句所涉对象类与属性的授权，读底层资源时调用人若没有资源权限，由知识网络代理读取，不要求调用人自身的资源权限。
+
+保存时（网络内的新建、更新、上传）平台先检查语句的语法、只读和参数；严格模式下再对网络做一次 `explain`，确认只返回一列标量。语句里引用的对象类、关系类或属性在网络里还不存在时（例如随同一个包导入），这一步推迟到取值时。
+
+**Parameters** 与行动类的参数表同义，见 §8.7；`ValueFrom` 为 `property`（取当前实例的该数据属性）、`input`（查询时由调用方传入）或 `const`（`Value` 写死的值，不能为空）。逻辑属性的参数表不接受旧列布局。
 
 **Analysis Dimensions**：分析维度，列为 `Name`、`Display Name`、`Type`、`Description`。
+
+**tool 来源已退役。** 2.x 的 `tool` 来源（`BoxID`、`ToolID`、`ResultPath`）不再接受：保存与导入含 `tool` 逻辑属性的对象类或包时被拒绝，并提示改写为 `cypher`。平台不转换已有数据。
 
 没有任何 `####` 子项时，解析器把小节内的第一张表当作扁平写法读取（列 `Name`、`Display Name`、
 `Type`、`Description`），这种写法只有元数据，没有来源与参数。
@@ -549,7 +568,7 @@ Incremental Key: updated_at
 
 | 组 | Semantic | 含义 | 允许的 Type | 规则 | 示例（对象类.属性） |
 |----|----------|------|-------------|------|---------------------|
-| 时间 | `event_time` | 事件发生的时间 | `date`、`datetime`、`timestamp` | 含它的对象类即事件类 | 订单.下单时间；风险事件.发生时间 |
+| 时间 | `event_time` | 事件发生的时间 | `date`、`datetime`、`timestamp` | | 订单.下单时间；风险事件.发生时间 |
 | 时间 | `end_time` | 事件结束的时间 | 同上 | 必须与 `event_time` 同时出现 | 住院记录.出院时间；工单.关闭时间 |
 | 时间 | `valid_from` | 有效期开始 | 同上 | 可单独出现 | 合同.生效日期；价格.起始日期 |
 | 时间 | `valid_to` | 有效期结束；值为空表示长期有效 | 同上 | 可单独出现 | 合同.到期日期；证件.有效期至 |
@@ -650,6 +669,95 @@ aliases: [病人, 就诊人]
 `latitude` 与 `longitude` 不成对、`location` 与 `latitude` / `longitude` 同时出现；
 `Required` 不是 `true` / `false` / 空；约束的键不是已定义的数据属性、出现未知键、与 Type 不匹配、
 `pattern` 无法编译、`min` 大于 `max`；引用的值类型不存在或 `base_type` 与 Type 不同；引用了值类型的属性写了 `range`、`length`、`pattern` 或 `unit`；`crs`、`timezone` 取值非法或用在不适用的属性上，`latitude` 与 `longitude` 的 `crs` 不同；别名违反上述规则。
+
+### 6.9 事件类（2.1）
+
+> **状态：2.1。** 声明 `bkn_spec: "2.1"` 或 `"3.0"` 的包可以带事件类；规范库解析、校验与导出 `kinds` 与 `### Event`。bkn-backend 从专业版起提供 `event` 种类：对象类接口读写 `kinds` 与 `event`，保存时按本节规则校验，并维护事件类的数据来源、属性、主键与到关于对象类的关系；上传与导出 2.1、3.0 包时它们随包往返。没有事件能力的平台不认识 `event` 种类，带事件类的包拒绝导入。
+
+frontmatter 的 `kinds` 列出对象类具有的平台行为，每一种由正文中同名的小节配置。现在只有一种：`event`，对象类是**事件类**，每个对象是知识网络事件账本中的一条事件。不写 `kinds` 即普通对象类。
+
+````markdown
+---
+type: object_type
+id: late_order
+name: 订单超期
+tags: []
+kinds: [event]
+---
+
+## ObjectType: 订单超期
+
+每个对象是一条“订单超期”事件。
+
+### Event
+
+```yaml
+event:
+  source: rule
+  subject: order
+  severity: high
+  merge_hours: 24
+  handling_note: 联系供应商确认交期。
+  handlings:
+    - action_type_id: notify_buyer
+      mode: auto
+      parameters:
+        buyer:
+          value_from: property
+          value: buyer_id
+    - action_type_id: open_ticket
+      mode: suggest
+  escalation:
+    after_hours: 72
+    severity: critical
+    action:
+      action_type_id: notify_supervisor
+```
+````
+
+`### Event` 是一个 YAML 块，配置写在唯一的键 `event` 下：
+
+| 键 | 必需 | 说明 |
+|----|:----:|------|
+| `source` | 是 | `rule`：由识别规则发现；`report`：由人或应用登记。事件类建立后不能修改 |
+| `subject` | 是 | 事件关于的对象类 ID：本网络中有且只有一个主键的对象类，不能是事件类自身 |
+| `severity` | 否 | 事件的默认严重程度，最长 16 个字符 |
+| `merge_hours` | 否 | 合并窗口（小时），不小于 0：窗口内关于同一对象的登记记为重复。不写即不合并 |
+| `handling_note` | 否 | 处置说明：发生这类事件时该做什么，最长 500 个字符 |
+| `handlings` | 否 | 处置列表，最多 10 条，每条用一个行动类处置事件，见下表 |
+| `escalation` | 否 | 升级：事件开启后超过指定时长仍未结束时平台采取的措施，见下表 |
+
+`handlings` 的每一条：
+
+| 键 | 必需 | 说明 |
+|----|:----:|------|
+| `action_type_id` | 是 | 处置的行动类 ID：作用于 `subject` 的行动类，不能是记录事件的行动类。同一事件类中不能重复 |
+| `mode` | 是 | `auto`：规则每发现一条新事件，平台对事件关于的对象执行一次，只用于来源为 `rule` 的事件类；`suggest`：只推荐给处理事件的人 |
+| `parameters` | 否 | 行动类输入的取值，按输入名称：`value_from: const` 取 `value` 的固定值，`value_from: property` 取关于对象中名为 `value` 的属性。`auto` 时行动类的每个输入都必须给值 |
+
+`escalation`：
+
+| 键 | 必需 | 说明 |
+|----|:----:|------|
+| `after_hours` | 是 | 从事件开启起算的小时数，大于 0、不超过 720 |
+| `severity` | 否 | 升级后事件的严重程度，最长 16 个字符 |
+| `action` | 否 | 升级时平台自动执行的行动类：`action_type_id` 与 `parameters`，约束与 `mode: auto` 的处置相同；只用于来源为 `rule` 的事件类 |
+
+`severity` 与 `action` 至少写一项。事件到期时仍未结束（没有结束，也没有被驳回或合并）才升级，每个事件最多升级一次；规则首次检查发现的存量事件不升级。
+
+规则：
+
+- `kinds` 写成列表，不重复，取值只有 `event`。`kinds` 含 `event` 时必须写 `### Event`；不含时不能写 `### Event`。
+- 事件类的 `id` 最长 64 个字符。
+- 事件类的 `Data Source`、`Data Properties`、`Logic Properties` 与 `Keys` 由平台生成：数据来源是平台为它维护的数据集，属性是固定的事件属性，主键为 `event_id`，显示属性为 `title`。导出不写这些小节；导入时可以写，与平台生成的不同时拒绝（数据属性的 `Display Name` 与 `Description` 可以不同）。
+- 到关于对象类的关系 `{id}_subject` 由平台随事件类建立、修改与删除，导出不写；包中写了这个关系时拒绝。
+- `event` 种类不能在对象类建立后加上或去掉。
+- `kinds` 与 `### Event` 从 2.1 起有效，3.0 写法相同。不声明版本或声明 `2.0` 的包不认识它们：`kinds` 忽略，`### Event` 归入描述。
+- 来源为 `rule` 的事件类由一个记录事件的行动类按计划检查并记录（§8.9）；包中可以同时带上这个行动类。
+- 处置与升级引用的行动类是专业版内容（§8）。包中的行动类在事件类之后读取，校验网络时检查引用。
+- 2.1 包早期写法 `handling_action`（单条处置）读作只有一条的 `handlings`，导出只写 `handlings`；两者同时出现时拒绝。
+
+**拒绝条件**：`kinds` 不是列表、含未知种类或重复；`kinds` 含 `event` 而没有 `### Event`，或有 `### Event` 而 `kinds` 不含 `event`；`### Event` 不是 YAML 块、没有 `event` 键或含未知键；`source` 不是 `rule` / `report`；没有 `subject`、`subject` 是自身或不是网络中的对象类；`severity`、`handling_note`、`id` 超长；`merge_hours` 小于 0；包中写了 `{id}_subject` 关系；`handlings` 超过 10 条、缺 `action_type_id`、`mode` 非法、同一行动类出现两次，或来源为 `report` 的事件类写了 `mode: auto`；`escalation` 的 `after_hours` 不在 (0, 720] 内、`severity` 超长、`severity` 与 `action` 都没写，或来源为 `report` 的事件类写了 `action`；`parameters` 的 `value_from` 不是 `const` / `property` 或缺取值；校验网络时，处置或升级引用的行动类不存在、不作用于 `subject`、是记录事件的行动类、自动执行时有输入未给值，或取值的属性不是 `subject` 的属性。
 
 ---
 
@@ -870,6 +978,8 @@ ratio:
 
 ## 8. 行动类（action_types/*.bkn）
 
+> **专业版。** 从 0.2.2 起行动类、事件类、对象指标与能力挂载属于专业版。本章的文件格式不变，与公开的 CLI 和 SDK 共用；社区版导入时拒绝带行动类的包，也不提供行动类的创建、执行与调度接口。
+
 ### 8.1 语法
 
 ````markdown
@@ -1000,11 +1110,16 @@ sub_conds:
 | `field` | 属性名；叶子条件必需 |
 | `operation` | 操作符，必需，不区分大小写 |
 | `sub_conds` | `and` / `or` 的子条件，最多 100 个 |
-| `value_from` | 比较值的来源，可选：缺省或 `const` 为固定值，`property` 为同一对象的另一个属性，`input` 为同一次执行的动态输入 |
-| `value` | 比较值；`value_from` 为 `property` 或 `input` 时写属性名或参数名 |
+| `value_from` | 比较值的来源，可选：缺省或 `const` 为固定值，`property` 为同一对象的另一个属性，`input` 为同一次执行的动态输入；记录事件的行动类（§8.9，2.1）另有 `check_time`（检查时间）与 `check_date`（检查日期） |
+| `value` | 比较值；`value_from` 为 `property` 或 `input` 时写属性名或参数名；为 `check_time`、`check_date` 时写可选的 ISO 8601 偏移量，如 `-PT48H`、`-P3D` |
 
 条件只判断一个已指定的实例能否执行，不用来挑选实例（§8.9）。`value_from: property` 只在条件所属的对象上取值；
 `value_from: input` 引用的必须是 `Parameter Binding` 中 `ValueFrom` 为 `input` 的参数。
+
+**检查时间（2.1）。** 记录事件的行动类按计划运行，没有调用方输入，条件只能取 `const`、`property`、`check_time`、`check_date`。
+`check_time` 是本次检查开始的时刻，加上 `value` 中的偏移量（可带正负号，如 `-PT48H`、`P1DT12H`），按 `Schedule` 的时区写成 RFC 3339 时间；
+`check_date` 是检查当天在该时区的日期，加上整日、周、月或年的偏移量（如 `-P3D`），写成 `YYYY-MM-DD`，不能带 `T` 之后的时分秒。
+不写 `value` 即不偏移。其他行动类不能使用这两个取值。
 不需要比较值的操作符（如 `empty`、`not_null`）不能写引用。严格导入（`strict_mode=true`）与所有关系操作还会核对：
 `field` 必须是该对象的属性；`in`、`not_in`、`range`、`out_range`、`between`、`before` 要求引用为数组，其余操作符要求两侧类型兼容；
 `like`、`not_like` 的固定值必须是完整的模式，不能以单独的 `\` 结尾。
@@ -1061,7 +1176,7 @@ sub_conds:
 以保留 `false`、`0`、`null`、数组、对象与大整数：`integer`、`number`、`boolean`、`array`、`object` 参数必须写合法的 JSON，
 且解码后的类型必须与声明类型一致，否则拒绝导入并指出参数名。非字符串参数的 JSON `null` 仍可作为空值。显式声明为字符串类型（`string`、`text`、`keyword`、`date`、`datetime`）的参数可写成带双引号的 JSON 字符串，
 如 `"P1"`、`"123"`，导入时去掉外层引号；未加引号的值按原文读作字符串，`123`、`true`、`null` 等也不会
-被转成其他类型。未写类型的常量保留既有规则：合法 JSON 按 JSON 值解析，其他文本按原文保留（附录 A-12）。导出器总是按 JSON 写出常量。通过 API 保存行动时，显式字符串类型的常量会规范化为字符串；其他已知类型的常量不匹配时拒绝保存并指出参数名。已有行动中的非字符串常量若类型不匹配，执行仍会拒绝；再次保存前须修正该参数。
+被转成其他类型。未写类型的常量保留既有规则：合法 JSON 按 JSON 值解析，其他文本按原文保留。导出器总是按 JSON 写出常量。通过 API 保存行动时，显式字符串类型的常量会规范化为字符串；其他已知类型的常量不匹配时拒绝保存并指出参数名。已有行动中的非字符串常量若类型不匹配，执行仍会拒绝；再次保存前须修正该参数。
 
 **参数名。** 参数名必须非空且不重复；点分的名称（如 `order.id`）表示嵌套位置，两个参数的路径不能互为前缀，
 路径中不能出现空段及 `__proto__`、`constructor`、`prototype`。
@@ -1085,8 +1200,16 @@ sub_conds:
 |----|------|
 | `Type` | `FIX_RATE` 或 `CRON` |
 | `Expression` | 间隔或 cron 表达式 |
+| `Timezone` | 2.1。计划所在的时区，IANA 时区名，如 `Asia/Shanghai`；记录事件的行动类必需 |
 
 只读第一行，可以留空表。
+
+`Timezone` 列从 2.1 起有效，3.0 写法相同；不声明版本或声明 `2.0` 的包忽略这一列。导出时只有计划带时区才写这一列，
+否则仍输出 `Type | Expression` 两列，与 2.x 导出逐字节相同。
+
+记录事件的行动类（§8.9）的计划：`FIX_RATE` 的 `Expression` 是正整数加单位 `m`、`h` 或 `d`（如 `30m`、`2h`、`1d`）；
+`CRON` 的 `Expression` 是五段 cron 表达式（分、时、日、月、星期），在 `Timezone` 中解释，时区不写在表达式里。
+两次检查至少间隔 5 分钟。
 
 ### 8.9 Operation Config
 
@@ -1102,14 +1225,18 @@ sub_conds:
 
 | 字段 | 说明 |
 |------|------|
-| `type` | 必需。`object`（对象操作）、`relation`（关系操作）或 `tool`（工具调用） |
+| `type` | 必需。`object`（对象操作）、`relation`（关系操作）、`tool`（工具调用），或 2.1 起的 `event`（记录事件） |
 | `relation_type_id` | 关系操作必需，所操作的关系类 ID |
 | `relation_operation` | 关系操作必需，`create`（建立关系）或 `delete`（解除关系） |
 | `anchor_role` | 关系操作可选，`source` 或 `target`：`Bound Object` 是关系的起点还是终点 |
 | `other_object_condition` | 关系操作可选，对关系另一端实例的条件，结构同 `Trigger Condition`（§8.5） |
+| `event_class` | 记录事件必需，所记录的事件类 ID（§6.9） |
+| `targets` | 记录事件可选，按查询、函数或指标异常挑选对象，见下文「记录事件」 |
 
 **解析行为。** 小节中必须有 YAML 块，且块中必须有 `operation_config` 键，否则拒绝。字段按上表严格识别，
-写了未列出的字段（包括嵌套条件中的字段）即拒绝，2.x 与 3.0 都是如此。非关系操作写了关系字段同样拒绝。
+写了未列出的字段（包括嵌套条件中的字段）即拒绝，2.x 与 3.0 都是如此。非关系操作写了关系字段同样拒绝；
+不是记录事件的操作写了 `event_class` 或 `targets` 同样拒绝。`type: event` 从 2.1 起有效：不声明版本或声明 `2.0` 的包写了它即拒绝，
+错误信息提示声明 `bkn_spec: "2.1"`。
 
 **三类操作：**
 
@@ -1118,6 +1245,7 @@ sub_conds:
 | `object` | 必须绑定 | 新建（`action_intent: add`）不能写；修改、删除可以写 | 新建时由调用方提供新实例的属性值，不读取已有实例；修改、删除时由调用方明确指定实例的主键 |
 | `relation` | 必须绑定，且是所选关系的一端 | 可以写，作用于 `Bound Object` 一端 | 由调用方明确指定一对起点与终点实例，每次执行一对 |
 | `tool` | 不绑定 | 不能写 | 不涉及对象，只传参数 |
+| `event` | 必须绑定，且是事件类关于的对象类 | 与 `targets` 二选一 | 不由调用方指定：按计划由平台挑选，见下文 |
 
 条件只校验调用方指定的实例能否执行，不会扫描出一批实例去执行；修改、删除与关系操作在调用方未指定目标时拒绝执行。
 新建实例时，调用方只能填写被 `property` 参数引用的属性，未被引用的属性不开放填写；被引用的属性都必须填写，缺少任一个时拒绝执行。
@@ -1134,6 +1262,107 @@ sub_conds:
 **严格导入的额外校验。** 严格导入（`strict_mode=true`）时，对象操作还会核对：`Bound Object` 存在，
 `property` 参数引用的属性存在且类型与参数兼容（整数可以传给 `number` 参数），条件字段与引用的类型（§8.5）。
 关系操作无论是否严格导入，都做这些校验，并核对两端对象类与主键。
+
+**记录事件（2.1）。** `type: event` 的行动类记录一个来源为 `rule` 的事件类（§6.9）：平台按它的 `Schedule` 检查，
+挑选出 `Bound Object` 中当前异常的对象，作为该事件类的一次规则检查记入事件账本——新出现的对象开启事件，
+不再被挑中的对象结束事件。它不调用工具，也不写业务数据。
+
+- `event_class` 必须是网络中来源为 `rule` 的事件类，`Bound Object` 必须是该事件类的 `subject`。
+- 一个事件类最多有一个记录事件的行动类。
+- `action_intent` 为 `add`。不写 `Action Source` 与 `Parameter Binding`（可以输出空表）。
+- 必须写 `Schedule`，且带 `Timezone`（§8.8）。
+- 挑选对象的依据二选一：
+  - 写 `Trigger Condition`：挑选满足条件的对象。条件的取值只能是 `const`、`property`、`check_time`、`check_date`（§8.5）。
+  - 写 `targets`：不写 `Trigger Condition`，`targets` 下只写下表中的一种。
+
+| `targets` 下的键 | 字段 | 挑选的对象 |
+|------------------|------|------------|
+| `cypher` | `query`（只读 Cypher 查询，最长 16 KiB）、`parameters` | 查询返回的 `Bound Object` 对象；查询可直接使用平台提供的 `$check_time` 与 `$check_date` |
+| `function` | `box_id`、`tool_id`、`parameters` | 网络中 Cypher 函数以表返回的对象 |
+| `metric` | `metric_id`、`version`（已发布版本）、`operator`（`<`、`<=`、`>`、`>=`、`==`、`!=`）、`value`、`subject_key` | 指标值与 `value` 比较成立的分组对应的对象；没有分组的指标用 `subject_key` 指明关于哪个对象 |
+
+`parameters` 的每个键是参数名（字母、数字与下划线，最多 32 个），值写 `value_from` 与 `value`：
+`const` 为固定值，`check_time`、`check_date` 的含义与 §8.5 相同。Cypher 查询的参数不能命名为 `check_time` 或 `check_date`。
+
+执行身份、规则版本与试运行结果由平台维护，不写进包中。导出为 2.0 时不含记录事件的行动类（2.0 也不含事件类）。
+
+````markdown
+---
+type: action_type
+id: late_order_check
+name: 识别订单超期
+tags: [采购]
+action_intent: add
+---
+
+## ActionType: 识别订单超期
+
+每天早上找出交期已过 48 小时仍未发货的采购订单。
+
+### Operation Config
+
+```yaml
+operation_config:
+  type: event
+  event_class: late_order
+```
+
+### Bound Object
+
+| Bound Object |
+|--------------|
+| purchase_order |
+
+### Trigger Condition
+
+```yaml
+operation: and
+sub_conds:
+  - field: status
+    operation: ==
+    value: 待发货
+  - field: due_at
+    operation: <
+    value_from: check_time
+    value: -PT48H
+```
+
+### Schedule
+
+| Type | Expression | Timezone |
+|------|------------|----------|
+| CRON | 0 8 * * * | Asia/Shanghai |
+````
+
+按查询挑选时，把 `Trigger Condition` 换成 `targets`：
+
+```yaml
+operation_config:
+  type: event
+  event_class: late_order
+  targets:
+    cypher:
+      query: |-
+        MATCH (o:purchase_order)
+        WHERE o.status = $status AND o.due_at < $since
+        RETURN o
+      parameters:
+        since:
+          value_from: check_time
+          value: -PT48H
+        status:
+          value_from: const
+          value: 待发货
+```
+
+**记录事件的校验**（规范库的网络校验，错误码）：`event_class` 缺失（`invalid_recognition_action`）；
+不是网络中的事件类（`invalid_event_class_ref`）；事件类来源不是 `rule`（`event_class_not_rule`）；
+`Bound Object` 不是事件类的 `subject`（`event_subject_mismatch`）；同一事件类有两个记录事件的行动类（`duplicate_recognition_action`）；
+`action_intent` 不是 `add`（`invalid_recognition_action`）；写了 `Action Source` 或参数（`recognition_action_source`）；
+条件与 `targets` 都写或都没写、`targets` 写了多种或字段不合法、条件取值不合法（`invalid_recognition_basis`）；
+没有计划、缺时区、时区不存在、表达式不合法或间隔小于 5 分钟（`invalid_recognition_schedule`）。
+其他行动类的条件用了 `check_time` 或 `check_date` 时报 `invalid_action_condition`。平台保存时还会核对 cron 表达式的实际间隔、
+函数是否可用与指标版本是否已发布。
 
 关系操作示例：为采购订单指定供应商。
 
@@ -1346,9 +1575,9 @@ SKILL.md  sha256:...
 它只是声明，不携带能力本身：Skill 包、工具箱、MCP 服务、知识库通过各自的渠道迁移，
 类似 package.json 只列依赖、不打包依赖。
 
-行动类与逻辑属性引用的工具（§6.7、§8.6）不必写入 `capabilities`：引用由模型文件本身给出，
+行动类引用的工具（§8.6）不必写入 `capabilities`：引用由模型文件本身给出，
 导出时也不会写进这一段；写进去会在导入时把引用变成显式挂载，和源网络不一致。
-迁移时要搬的完整依赖是 `capabilities` 加上模型中的工具引用（§13.1）。
+迁移时要搬的完整依赖是 `capabilities` 加上行动类的工具引用（§13.1）。
 
 ```yaml
 capabilities:
@@ -1390,11 +1619,11 @@ capabilities:
 
 BKN 包只携带对工具的**引用**，不携带工具的实现：
 
-- Action Source 与逻辑属性的 tool 来源只写环境内的 ID（§6.7、§8.6），执行时按 ID 找工具。
+- Action Source 只写环境内的 ID（§8.6），执行时按 ID 找工具。
 - `capabilities` 写 ID 和名称，但只用于挂载能力绑定，不会改写行动与逻辑属性里的 ID。
 
 因此把包导入到另一个环境之前，需要先把用到的能力搬过去：既包括 `capabilities` 中的条目，
-也包括 Action Source 与逻辑属性 tool 来源引用的工具箱和 MCP 服务，后者不一定出现在 `capabilities` 中。
+也包括 Action Source 引用的工具箱和 MCP 服务，后者不一定出现在 `capabilities` 中。
 
 | 能力 | 搬迁方式 | 导入后 ID |
 |------|----------|-----------|
@@ -1466,14 +1695,15 @@ BKN 包只携带对工具的**引用**，不携带工具的实现：
 - frontmatter 的值原样写出，不加引号（见附录 A-3）。
 - 网络文件附带 `## Network Overview`（各类定义一览表）和 `## Directory Structure`（目录树）。
 - 各类定义按 ID 排序。
-- 对象类总是输出 `Data Source`、`Data Properties`、`Logic Properties`、`Keys` 四个小节，
+- 对象类总是输出 `Data Source`、`Data Properties`、`Logic Properties`、`Keys` 四个小节（2.1 与 3.0 的事件类只输出 `### Event`，§6.9），
   行动类总是输出 `Bound Object`、`Affect Object`、`Trigger Condition`、`Action Source`、
   `Parameter Binding`、`Schedule`，没有内容的输出空表；有操作定义时在 `Bound Object` 之前输出 `Operation Config`，
   `const` 参数的值按 JSON 写出（字符串带双引号，§8.7）。
-- 逻辑属性的 Source 表在来源为 `tool` 时输出 6 列，否则输出 3 列。
+- 逻辑属性的 Source 表输出 3 列；来源为 `cypher` 时，在 Source 之后输出 `**Statement**` 与一个 `cypher` 代码块。已退役的 `tool` 来源仍按 6 列原样输出，导入时被拒绝（§6.7）。
+- **（2.1）** 网络中有事件类（§6.9）而没有 3.0 专有声明时，`network.bkn` 写 `bkn_spec: "2.1"`，事件类只输出 frontmatter 的 `kinds` 与 `### Event`，记录事件的行动类输出 `type: event` 与带 `Timezone` 列的 `Schedule`（§8.8、§8.9），其余内容与 2.x 导出逐字节相同。
 - **（3.0）** 网络中存在任一 3.0 专有声明（§4.3、§6.8、§7.6、§8.2 的 `aliases`、§16）时，`network.bkn` 写
   `bkn_spec: "3.0"` 并输出新列、新小节与 `value_types/`，全部内容按 §1.3 的唯一写法输出（只写 `action_intent`，列顺序固定，`Affect Object` 只在有内容时输出）；否则导出与现在逐字节相同，不写 `bkn_spec`。
-  bkn-backend 导出时可用 `bkn_spec` 参数指定：不传即按上面的规则自动选择；`2.0` 按 2.x 导出，不含 3.0 声明，结果与从未有过声明的网络逐字节相同；`3.0` 按 3.0 导出。
+  bkn-backend 导出时可用 `bkn_spec` 参数指定：不传即按上面的规则自动选择；`2.0` 按 2.x 导出，不含 3.0 声明与事件类（事件类按普通对象类写出，记录事件的行动类不导出），结果与从未有过声明的网络逐字节相同；`2.1` 按 2.1 导出，含事件类，不含 3.0 声明；`3.0` 按 3.0 导出，含事件类。
   按 3.0 导出前，bkn-backend 先做升级预检（即网络体检，`GET /bkns/{kn_id}/check`）：`Source` 为 `property` / `input` / `const`（不区分大小写）的参数视为疑似错位，按旧参数表转换预填建议值（`ValueFrom` 转小写，`input` 行与 `-` 的 `Value` 为空），由人工确认；`ValueFrom` 不是 `property` / `input` / `const`、`Source` 也不是值来源的参数一并列出，没有建议值；写出的包还会按 3.0 规则读回一遍，读不回时拒绝并给出原因。修正前不按 3.0 导出，但可以显式选择按 2.x 导出（不含 3.0 声明）。预检不阻止在平台上保存声明。同一检查也可随时对 2.x 网络运行。
 - **（3.0）** **描述中的 `#` 行首转义。** 描述（网络、定义的描述文字）里以 `#` 开头的行会被当成标题，打乱小节结构。3.0 导出时，行首若是零个或多个 `\` 后接 `#`，在行首再加一个 `\`；3.0 导入时，行首若是一个或多个 `\` 后接 `#`，去掉一个 `\`。这一变换可逆：存储中的描述原样不动，往返逐字节不变，用户在 Studio 里写的标题也不必改写。2.x 导出不转义；旧后端读到 `\#` 时会原样保留反斜杠，只影响显示。
 - **（3.0）** 按 3.0 导出时，frontmatter 使用保留字符串类型的 YAML 序列化（`id`、`name`、`tags`、`aliases`、`reverse_name` 等需要时加引号）；3.0 导入按原文读取这些字段。2.x 导出不变（附录 A-3）。
@@ -1615,11 +1845,10 @@ unit: 元
 | A-4 | 当前列布局下把值的来源写进 `Source` | 2.x 现状：`Source` 写 `property`、属性名写在 `ValueFrom` 的表（bkn-sdk 的 `SPECIFICATION.llm.md` 对逻辑属性就是这样教的）按字面读取。3.0 拒绝导入 | 2.x 下逻辑属性的该参数在执行时被静默丢弃，行动类的该参数自 0.2.2 起在导入时被拒绝；SDK 文档需修正 |
 | A-5 | 未知的 frontmatter 字段与 `###` 小节都被静默处理 | 2.x 现状：字段被丢弃，小节并入描述，都不提示。3.0 拒绝（§1.3） | 拼错的小节名、`enabled` / `risk_level` / `requires_approval` 等字段写了无效且没人知道 |
 | A-6 | 往返丢失字段 | 对象类与关系类的 `icon`、`color`，参数的 `required`、`default`、`if_system_generate` 都没有 BKN 写法 | 导出再导入后这些设置丢失 |
-| A-7 | 工具引用只有 ID | Action Source 与逻辑属性的 tool 来源只写环境内 ID，没有名称 | 跨环境导入后 capabilities 能按名称匹配，行动和逻辑属性仍指向不存在的 ID；现状的规避方式见 §13.1 |
+| A-7 | 工具引用只有 ID | Action Source 的 tool 来源只写环境内 ID，没有名称 | 跨环境导入后 capabilities 能按名称匹配，行动仍指向不存在的 ID；现状的规避方式见 §13.1 |
 | A-9 | 子目录与 frontmatter `type` 可以不一致 | 2.x 现状：解析看子目录，CHECKSUM 看 `type`。3.0 拒绝不一致（§1.3） | 同一文件在两处被当作不同类型 |
 | A-10 | 能力依赖缺少版本与接口信息 | 只有 ID 和名称 | 按名称匹配到的工具与原工具参数不兼容时无法发现 |
 | A-11 | BKN 包不携带能力实现 | 函数代码、OpenAPI 定义、MCP 配置、Skill 包都要另外通过执行工厂搬迁（§13.1） | 跨环境迁移需要多步手工操作，顺序错误时静默失败；规划见 §13.2 |
-| A-12 | 字符串常量按 JSON 解码时不看声明类型 | 写了 `Operation Config` 的行动类中，`string` 等字符串参数的 `const` 写成 `123`、`true`、`null`、`{"a":1}` 这类合法 JSON 文本时，被解码成数字、布尔、空值或对象；不是合法 JSON 的文本才按原文保留。导入校验不核对常量类型 | 字符串参数中，带引号的 JSON 字符串去掉外层引号，其他文本原样保留为字符串；非字符串参数的 JSON 值还须匹配声明类型，否则拒绝导入并指出参数。已有且声明为字符串类型的行动常量在保存、执行和预览时转为 JSON 文本字符串；导出器写出的包不受影响 |
 
 ## 附录 B：相对 2.0.1 的变化
 
@@ -1631,13 +1860,13 @@ unit: 元
 | 数据来源类型 | `data_view` | `resource`（Vega 资源） |
 | 间接关系 | `data_view` 类型 + `### Mapping View` + `View Property` 列 | `indirect` 类型 + `### Backing Resource` + `Resource Property` 列 |
 | 关系映射方式 | `direct`、`data_view` | `direct`、`indirect`、`filtered_cross_join` |
-| 逻辑属性 | 列表式元数据，类型 `metric` / `operator` | 四张表（Meta / Source / Parameters / Analysis Dimensions），只支持 `tool`；对象指标独立建模与查询 |
+| 逻辑属性 | 列表式元数据，类型 `metric` / `operator` | 四张表加一个语句块（Meta / Source / Statement / Parameters / Analysis Dimensions），只支持 `cypher`（0.2.2 起；此前是 `tool`，已退役）；对象指标独立建模与查询 |
 | 参数表 | `Parameter`、`Source`、`Binding` | `Name`、`Type`、`Source`、`Operation`、`ValueFrom`、`Value`、`Description` |
 | 行动执行配置 | `### Tool Configuration` | `### Action Source`（旧标题 2.x 下仍可读，3.0 拒绝，见 A-1） |
 | 行动类小节 | 含 `Pre-conditions`、`Scope of Impact`、`Execution Description` | 不再结构化解析，写了会并入描述 |
 | 行动类 frontmatter | 含 `enabled`、`risk_level`、`requires_approval` | 不再解析，写了会被忽略 |
 | Bound Object 的 Action Type | 含 `query` | 只有 `add`、`modify`、`delete` |
-| 行动的操作定义 | 无；按是否绑定对象推断，执行时可按条件扫描实例 | `### Operation Config` 必需（OpenBKN 0.2.2 起，2.x 包同样适用）：对象、关系或工具调用三类，执行目标须明确指定；参数来源增加 `source_identity`、`target_identity`；`const` 按 JSON 解析（§8.7、§8.9） |
+| 行动的操作定义 | 无；按是否绑定对象推断，执行时可按条件扫描实例 | `### Operation Config` 必需（OpenBKN 0.2.2 起，2.x 包同样适用）：对象、关系或工具调用三类，执行目标须明确指定；参数来源增加 `source_identity`、`target_identity`；`const` 按 JSON 解析，字符串类型参数按文本读取（§8.7、§8.9） |
 | 风险类小节 | `Control Scope`、`Control Policy` 等 | 不再结构化解析，全部并入描述 |
 | 指标 | `metrics/*.bkn` | `object_metrics/{id}@{version}.json`；旧目录报错 |
 | 数据属性 | 5 列 | 增加可选的 `Mask Rule` 列；类型增加 `keyword`、`unsigned integer`、`timestamp`、`vector`、`point`、`shape`、`ip` |
@@ -1647,6 +1876,7 @@ unit: 元
 | 列名 | 声称接受中文列名 | 只接受英文列名 |
 | 实例数据 | `data/*.csv` | 不再属于 BKN 包；数据由资源提供 |
 | 属性与关系声明、值类型、别名 | 无 | 3.0：§6.8、§7.6、§8.2、§16 |
+| 事件类 | 无 | 2.1 起：`kinds` 与 `### Event`（§6.9）；记录事件的行动类 `type: event` 与计划时区（§8.8、§8.9） |
 | 写法收紧 | 同义写法与未知内容静默处理 | 3.0：每样东西只保留一种写法，其余拒绝（§1.3） |
 | 生命周期、主次与可信度 | 无 | 3.0：`lifecycle`（§4.3）、关系 `importance` / `fallback_for` / `verification`（§7.6） |
 
@@ -1938,7 +2168,7 @@ Display Key: order_no
 Incremental Key: updated_at
 ````
 
-要点：有 `event_time`，因此是事件类；问「最近一周的检验申请」按 `ordered_at` 过滤，问「平均出报告时长」用 `reported_at - ordered_at`。
+要点：有 `event_time`，按发生时间展示与过滤；问「最近一周的检验申请」按 `ordered_at` 过滤，问「平均出报告时长」用 `reported_at - ordered_at`。
 `search_schema` 返回 `status` 时会展开五个枚举项，`X` 带 `deprecated: true`，模型筛「已撤销」时写 `status IN ('C', 'X')`。
 
 ### C.9 relation_types/order_for_patient.bkn（direct）

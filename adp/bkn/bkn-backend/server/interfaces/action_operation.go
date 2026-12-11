@@ -32,7 +32,10 @@ type ActionOperationConfig struct {
 	RelationTypeID       string         `json:"relation_type_id,omitempty" mapstructure:"relation_type_id"`
 	RelationOperation    string         `json:"relation_operation,omitempty" mapstructure:"relation_operation"`
 	AnchorRole           string         `json:"anchor_role,omitempty" mapstructure:"anchor_role"`
-	OtherObjectCondition *ActionCondCfg `json:"other_object_condition,omitempty" mapstructure:"other_object_condition"`
+	OtherObjectCondition *ActionCondCfg `json:"other_object_condition,omitzero" mapstructure:"other_object_condition"`
+	// EventClass and Targets belong to a record-event action type (action_event.go).
+	EventClass string              `json:"event_class,omitempty" mapstructure:"event_class"`
+	Targets    *ActionEventTargets `json:"targets,omitzero" mapstructure:"targets"`
 }
 
 // ValidateIdentitySchedule keeps the legacy schedule transport within the
@@ -79,6 +82,12 @@ func ValidateActionOperation(at *ActionType) error {
 	if cfg == nil {
 		return fmt.Errorf("operation_config is required; migrate existing action definitions before use")
 	}
+	if cfg.Type == ActionOperationEvent {
+		return validateEventOperation(at)
+	}
+	if cfg.EventClass != "" || cfg.Targets != nil {
+		return fmt.Errorf("event_class and targets are only valid for record-event operations")
+	}
 	switch cfg.Type {
 	case ActionOperationObject, ActionOperationRelation:
 		if at.ObjectTypeID == "" {
@@ -88,8 +97,11 @@ func ValidateActionOperation(at *ActionType) error {
 			return fmt.Errorf("object creation cannot have an applicability condition")
 		}
 	case ActionOperationTool:
-		if at.ObjectTypeID != "" || at.Condition != nil {
-			return fmt.Errorf("tool operations cannot bind an object type or condition")
+		if at.ObjectTypeID != "" {
+			return fmt.Errorf("tool operations cannot bind an object type")
+		}
+		if at.Condition != nil && at.Condition.ObjectTypeID == "" {
+			return fmt.Errorf("tool operation conditions must declare their own object_type_id")
 		}
 	default:
 		return fmt.Errorf("unsupported operation_config.type %q", cfg.Type)

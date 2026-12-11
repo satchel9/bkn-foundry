@@ -36,7 +36,7 @@ type Config struct {
 	BknBackend           PrivateBaseConfig      `yaml:"bkn_backend"`
 	OntologyQuery        PrivateBaseConfig      `yaml:"ontology_query"`
 	Vega                 PrivateBaseConfig      `yaml:"vega"`                 // Vega data-catalog backend; no caller left since run_sql and the resource tools were removed
-	OperatorIntegration  PrivateBaseConfig      `yaml:"operator_integration"` // Operator integration service configuration
+	OperatorIntegration  PrivateBaseConfig      `yaml:"operator_integration"` // Execution Factory; read only by the Professional assembly
 	BknSafe              PrivateBaseConfig      `yaml:"bkn_safe"`             // bkn-safe auth service (AppKey verification)
 	Auth                 AuthorizationConfig    `yaml:"auth"`                 // KN retrieval authorization configuration
 	RedisConfig          RedisConfig            `yaml:"redis"`
@@ -47,8 +47,18 @@ type Config struct {
 	OTelProviders        *bknotel.Providers     `yaml:"-"`
 	// New configuration - knowledge rearrangement and retrieval related.
 	MFModelAPI PrivateBaseConfig `yaml:"mf_model_api"` // MF-Model API unified service configuration.
+	// ExtraListeners holds the ports of the extra listeners an edition has
+	// registered (extension/listener), keyed by listener name. A registered
+	// listener without an entry here, or with port 0, is not started.
+	ExtraListeners map[string]ExtraListenerConfig `yaml:"extra_listeners"`
 	// PermissionRequest controls the Studio links attached to permission guidance.
 	PermissionRequest PermissionRequestConfig `yaml:"permission_request"`
+}
+
+// ExtraListenerConfig is the deployment's setting for one extra listener.
+type ExtraListenerConfig struct {
+	// Port to listen on; 0 or unset leaves the listener off.
+	Port int `yaml:"port"`
 }
 
 // PermissionRequestConfig describes where a user requests more access in Studio.
@@ -90,7 +100,6 @@ type ObservabilityConfig struct {
 type Project struct {
 	Host        string              `yaml:"host"`
 	Port        int                 `yaml:"port"`
-	SandboxPort int                 `yaml:"sandbox_port" default:"30780"`
 	Language    string              `yaml:"language"`
 	LoggerLevel int                 `yaml:"logger_level"`
 	Name        string              `yaml:"name" default:"agent-retrieval"`
@@ -185,6 +194,16 @@ type KnConceptSearchConfig struct {
 	// EnumExpandLimit is the most enum items search_schema lists on a property. A larger enum
 	// gives its value type and item count, and enum_query looks items up in it.
 	EnumExpandLimit int `yaml:"enum_expand_limit" default:"50"`
+	// WideObjectTypeProperties is how many data properties an object type may have and still be
+	// given in full by search_schema under field_scope=relevant.
+	WideObjectTypeProperties int `yaml:"wide_object_type_properties" default:"20"`
+	// RelevantPropertiesPerObjectType is the most properties found relevant to the query that a
+	// narrowed object type gives in full, besides its primary keys.
+	RelevantPropertiesPerObjectType int `yaml:"relevant_properties_per_object_type" default:"12"`
+	// WideObjectTypePropertiesWithoutVectors replaces WideObjectTypeProperties when the deployment
+	// has no default small model. The property search then matches words only, which misses most
+	// properties a question means but does not name, so narrowing waits for a much wider object type.
+	WideObjectTypePropertiesWithoutVectors int `yaml:"wide_object_type_properties_without_vectors" default:"100"`
 }
 
 // KnInstanceSearchConfig holds the deployment-calibrated knobs of semantic instance retrieval.

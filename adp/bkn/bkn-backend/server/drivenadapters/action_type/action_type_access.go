@@ -7,18 +7,16 @@
 package action_type
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 
 	sq "github.com/Masterminds/squirrel"
-	"github.com/bytedance/sonic"
 	libCommon "github.com/openbkn-ai/bkn-foundry/comm-go/common"
 	libdb "github.com/openbkn-ai/bkn-foundry/comm-go/db"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
@@ -80,7 +78,7 @@ func (ata *actionTypeAccess) CheckActionTypeExistByID(ctx context.Context, knID 
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var name string
 	err = ata.db.QueryRow(sqlStr, vals...).Scan(&name)
@@ -121,7 +119,7 @@ func (ata *actionTypeAccess) CheckActionTypeExistByName(ctx context.Context, knI
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	var atID string
 	err = ata.db.QueryRow(sqlStr, vals...).Scan(
@@ -173,7 +171,7 @@ func (ata *actionTypeAccess) GetActionTypeIdentitiesByIDsOrNames(ctx context.Con
 			common.LogSafeError(ctx, "Failed to build action type identity query", err)
 			return nil, err
 		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 		rows, err := ata.db.Query(sqlStr, vals...)
 		if err != nil {
 			common.LogSafeError(ctx, "Query action type identities failed", err)
@@ -217,35 +215,35 @@ func (ata *actionTypeAccess) CreateActionType(ctx context.Context, tx *sql.Tx, a
 	tagsStr := libCommon.TagSlice2TagString(actionType.Tags)
 
 	// 2.0 Serialize condition.
-	conditionBytes, err := sonic.Marshal(actionType.Condition)
+	conditionBytes, err := jsoncodec.Marshal(actionType.Condition)
 	if err != nil {
 		logger.Errorf("Failed to marshal Condition, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 
 	// 2.1 Serialize affect.
-	affectBytes, err := sonic.Marshal(actionType.Affect)
+	affectBytes, err := jsoncodec.Marshal(actionType.Affect)
 	if err != nil {
 		logger.Errorf("Failed to marshal Affect, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 
 	// 2.2 Serialize action_source.
-	actionSourceBytes, err := sonic.Marshal(actionType.ActionSource)
+	actionSourceBytes, err := jsoncodec.Marshal(actionType.ActionSource)
 	if err != nil {
 		logger.Errorf("Failed to marshal ActionSource, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 
 	// 2.3 Serialize parameters.
-	parameterBytes, err := sonic.Marshal(actionType.Parameters)
+	parameterBytes, err := jsoncodec.Marshal(actionType.Parameters)
 	if err != nil {
 		logger.Errorf("Failed to marshal Parameters, err: %v", common.SafeErrorSummary(err))
 		return err
 	}
 
 	// 2.4 Serialize schedule.
-	scheduleBytes, err := sonic.Marshal(actionType.Schedule)
+	scheduleBytes, err := jsoncodec.Marshal(actionType.Schedule)
 	if err != nil {
 		logger.Errorf("Failed to marshal Schedule, err: %v", common.SafeErrorSummary(err))
 		return err
@@ -295,6 +293,7 @@ func (ata *actionTypeAccess) CreateActionType(ctx context.Context, tx *sql.Tx, a
 			"f_action_source",
 			"f_parameters",
 			"f_schedule",
+			"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 			"f_creator",
 			"f_creator_type",
 			"f_create_time",
@@ -326,6 +325,9 @@ func (ata *actionTypeAccess) CreateActionType(ctx context.Context, tx *sql.Tx, a
 			actionSourceBytes,
 			parameterBytes,
 			scheduleBytes,
+			actionType.EventColumnValues()[0],
+			actionType.EventColumnValues()[1],
+			actionType.EventColumnValues()[2],
 			actionType.Creator.ID,
 			actionType.Creator.Type,
 			actionType.CreateTime,
@@ -340,7 +342,7 @@ func (ata *actionTypeAccess) CreateActionType(ctx context.Context, tx *sql.Tx, a
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	_, err = tx.Exec(sqlStr, vals...)
 	if err != nil {
@@ -367,7 +369,7 @@ func (ata *actionTypeAccess) CreateActionTypes(ctx context.Context, tx *sql.Tx,
 			"f_id", "f_name", "f_tags", "f_comment", "f_icon", "f_color", "f_bkn_raw_content",
 			"f_kn_id", "f_branch", "f_action_type", "f_action_intent", "f_impact_contracts", "f_operation_config", "f_aliases", "f_lifecycle_status", "f_deprecation",
 			"f_object_type_id", "f_condition", "f_affect", "f_action_source", "f_parameters",
-			"f_schedule", "f_creator", "f_creator_type", "f_create_time", "f_updater",
+			"f_schedule", "f_execution_subject", "f_execution_subject_type", "f_rule_version", "f_creator", "f_creator_type", "f_create_time", "f_updater",
 			"f_updater_type", "f_update_time", "f_revision",
 		)
 		for _, actionType := range actionTypes[start:end] {
@@ -383,7 +385,7 @@ func (ata *actionTypeAccess) CreateActionTypes(ctx context.Context, tx *sql.Tx,
 			common.LogSafeError(ctx, "Failed to build the sql of batch insert action types", err)
 			return err
 		}
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 		if _, err = tx.Exec(sqlStr, vals...); err != nil {
 			common.LogSafeError(ctx, "Batch insert action types failed", err)
 			return err
@@ -403,7 +405,9 @@ func actionTypeInsertValues(actionType *interfaces.ActionType) ([]any, error) {
 		actionType.Comment, actionType.Icon, actionType.Color, actionType.BKNRawContent,
 		actionType.KNID, actionType.Branch, actionType.ActionType, actionType.ActionIntent,
 		serialized.impactContracts, serialized.operationConfig, serialized.aliases, serialized.lifecycleStatus, serialized.deprecation, actionType.ObjectTypeID, serialized.condition, serialized.affect,
-		serialized.actionSource, serialized.parameters, serialized.schedule, actionType.Creator.ID,
+		serialized.actionSource, serialized.parameters, serialized.schedule,
+		actionType.EventColumnValues()[0], actionType.EventColumnValues()[1], actionType.EventColumnValues()[2],
+		actionType.Creator.ID,
 		actionType.Creator.Type, actionType.CreateTime, actionType.Updater.ID, actionType.Updater.Type,
 		actionType.UpdateTime, interfaces.NewDefinitionRevision(),
 	}, nil
@@ -425,19 +429,19 @@ type serializedActionTypeFields struct {
 func serializeActionTypeFields(actionType *interfaces.ActionType) (serializedActionTypeFields, error) {
 	var result serializedActionTypeFields
 	var err error
-	if result.condition, err = sonic.Marshal(actionType.Condition); err != nil {
+	if result.condition, err = jsoncodec.Marshal(actionType.Condition); err != nil {
 		return result, err
 	}
-	if result.affect, err = sonic.Marshal(actionType.Affect); err != nil {
+	if result.affect, err = jsoncodec.Marshal(actionType.Affect); err != nil {
 		return result, err
 	}
-	if result.actionSource, err = sonic.Marshal(actionType.ActionSource); err != nil {
+	if result.actionSource, err = jsoncodec.Marshal(actionType.ActionSource); err != nil {
 		return result, err
 	}
-	if result.parameters, err = sonic.Marshal(actionType.Parameters); err != nil {
+	if result.parameters, err = jsoncodec.Marshal(actionType.Parameters); err != nil {
 		return result, err
 	}
-	if result.schedule, err = sonic.Marshal(actionType.Schedule); err != nil {
+	if result.schedule, err = jsoncodec.Marshal(actionType.Schedule); err != nil {
 		return result, err
 	}
 	if result.impactContracts, err = marshalImpactContractsJSON(actionType); err != nil {
@@ -487,6 +491,7 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 		"f_action_source",
 		"f_parameters",
 		"f_schedule",
+		"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 		"f_creator",
 		"f_creator_type",
 		"f_create_time",
@@ -519,7 +524,7 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ata.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -569,6 +574,9 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 			&actionSourceBytes,
 			&parametersBytes,
 			&scheduleBytes,
+			actionType.ExecutionSubjectIDColumn(),
+			actionType.ExecutionSubjectTypeColumn(),
+			&actionType.RuleVersion,
 			&actionType.Creator.ID,
 			&actionType.Creator.Type,
 			&actionType.CreateTime,
@@ -585,7 +593,7 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 		actionType.Tags = libCommon.TagString2TagSlice(tagsStr)
 
 		// 2.0 Deserialize condition.
-		err = unmarshalStoredActionJSON(conditionBytes, &actionType.Condition)
+		err = common.UnmarshalStoredJSON(conditionBytes, &actionType.Condition)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Condition after getting action type, err", err)
 			return []*interfaces.ActionType{}, err
@@ -603,7 +611,7 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 			return []*interfaces.ActionType{}, err
 		}
 		// 2.3 Deserialize parameters.
-		err = unmarshalStoredActionJSON(parametersBytes, &actionType.Parameters)
+		err = common.UnmarshalStoredJSON(parametersBytes, &actionType.Parameters)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Parameters after getting action type, err", err)
 			return []*interfaces.ActionType{}, err
@@ -616,7 +624,7 @@ func (ata *actionTypeAccess) ListActionTypes(ctx context.Context, query interfac
 		}
 		actionType.Aliases = common.DecodeStoredAliases(ctx, aliasesRaw)
 		actionType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
-		if err := unmarshalStoredActionJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
+		if err := common.UnmarshalStoredJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
 			return nil, err
 		}
 		if err = unmarshalImpactContractsJSON(impactContractsRaw, &actionType); err != nil {
@@ -658,6 +666,7 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 		"f_action_source",
 		"f_parameters",
 		"f_schedule",
+		"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 		"f_creator",
 		"f_creator_type",
 		"f_create_time",
@@ -683,7 +692,7 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 	rows, err := ata.db.QueryContext(ctx, sqlStr, vals...)
 	if err != nil {
 		return nil, err
@@ -728,6 +737,9 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 			&actionSourceBytes,
 			&parametersBytes,
 			&scheduleBytes,
+			item.ExecutionSubjectIDColumn(),
+			item.ExecutionSubjectTypeColumn(),
+			&item.RuleVersion,
 			&item.Creator.ID,
 			&item.Creator.Type,
 			&item.CreateTime,
@@ -738,7 +750,7 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 			return nil, err
 		}
 		item.Tags = libCommon.TagString2TagSlice(tags)
-		if err := unmarshalStoredActionJSON(conditionBytes, &item.Condition); err != nil {
+		if err := common.UnmarshalStoredJSON(conditionBytes, &item.Condition); err != nil {
 			return nil, err
 		}
 		if err := common.UnmarshalStoredJSON(affectBytes, &item.Affect); err != nil {
@@ -747,7 +759,7 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 		if err := common.UnmarshalStoredJSON(actionSourceBytes, &item.ActionSource); err != nil {
 			return nil, err
 		}
-		if err := unmarshalStoredActionJSON(parametersBytes, &item.Parameters); err != nil {
+		if err := common.UnmarshalStoredJSON(parametersBytes, &item.Parameters); err != nil {
 			return nil, err
 		}
 		if err := common.UnmarshalStoredJSON(scheduleBytes, &item.Schedule); err != nil {
@@ -755,7 +767,7 @@ func (ata *actionTypeAccess) ListActionTypeSummaries(ctx context.Context,
 		}
 		item.Aliases = common.DecodeStoredAliases(ctx, aliasesRaw)
 		item.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
-		if err := unmarshalStoredActionJSON(operationConfigRaw, &(item).OperationConfig); err != nil {
+		if err := common.UnmarshalStoredJSON(operationConfigRaw, &(item).OperationConfig); err != nil {
 			return nil, err
 		}
 		if err := unmarshalImpactContractsJSON(impactContractsRaw, item); err != nil {
@@ -788,7 +800,7 @@ func (ata *actionTypeAccess) GetActionTypesTotal(ctx context.Context, query inte
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	total := 0
 	err = ata.db.QueryRow(sqlStr, vals...).Scan(&total)
@@ -833,6 +845,7 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 		"f_action_source",
 		"f_parameters",
 		"f_schedule",
+		"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 		"f_creator",
 		"f_creator_type",
 		"f_create_time",
@@ -850,7 +863,7 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ata.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -901,6 +914,9 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 			&actionSourceBytes,
 			&parametersBytes,
 			&scheduleBytes,
+			actionType.ExecutionSubjectIDColumn(),
+			actionType.ExecutionSubjectTypeColumn(),
+			&actionType.RuleVersion,
 			&actionType.Creator.ID,
 			&actionType.Creator.Type,
 			&actionType.CreateTime,
@@ -918,7 +934,7 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 		actionType.Tags = libCommon.TagString2TagSlice(tagsStr)
 
 		// 2.0 Deserialize condition.
-		err = unmarshalStoredActionJSON(conditionBytes, &actionType.Condition)
+		err = common.UnmarshalStoredJSON(conditionBytes, &actionType.Condition)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Condition after getting action type, err", err)
 			return []*interfaces.ActionType{}, err
@@ -936,7 +952,7 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 			return []*interfaces.ActionType{}, err
 		}
 		// 2.3 Deserialize parameters.
-		err = unmarshalStoredActionJSON(parametersBytes, &actionType.Parameters)
+		err = common.UnmarshalStoredJSON(parametersBytes, &actionType.Parameters)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Parameters after getting action type, err", err)
 			return []*interfaces.ActionType{}, err
@@ -949,7 +965,7 @@ func (ata *actionTypeAccess) GetActionTypesByIDs(ctx context.Context, knID strin
 		}
 		actionType.Aliases = common.DecodeStoredAliases(ctx, aliasesRaw)
 		actionType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
-		if err := unmarshalStoredActionJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
+		if err := common.UnmarshalStoredJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
 			return nil, err
 		}
 		if err = unmarshalImpactContractsJSON(impactContractsRaw, &actionType); err != nil {
@@ -976,35 +992,35 @@ func (ata *actionTypeAccess) UpdateActionType(ctx context.Context, tx *sql.Tx, a
 	// Convert tags to a string.
 	tagsStr := libCommon.TagSlice2TagString(actionType.Tags)
 	// 2.0 Serialize condition.
-	conditionBytes, err := sonic.Marshal(actionType.Condition)
+	conditionBytes, err := jsoncodec.Marshal(actionType.Condition)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal Condition, err", err)
 		return err
 	}
 
 	// 2.1 Serialize affect.
-	affectBytes, err := sonic.Marshal(actionType.Affect)
+	affectBytes, err := jsoncodec.Marshal(actionType.Affect)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal Affect, err", err)
 		return err
 	}
 
 	// 2.2 Serialize action_source.
-	actionSourceBytes, err := sonic.Marshal(actionType.ActionSource)
+	actionSourceBytes, err := jsoncodec.Marshal(actionType.ActionSource)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal ActionSource, err", err)
 		return err
 	}
 
 	// 2.3 Serialize parameters.
-	parameterBytes, err := sonic.Marshal(actionType.Parameters)
+	parameterBytes, err := jsoncodec.Marshal(actionType.Parameters)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal Parameters, err", err)
 		return err
 	}
 
 	// 2.4 Serialize schedule.
-	scheduleBytes, err := sonic.Marshal(actionType.Schedule)
+	scheduleBytes, err := jsoncodec.Marshal(actionType.Schedule)
 	if err != nil {
 		common.LogSafeError(ctx, "Failed to marshal Schedule, err", err)
 		return err
@@ -1032,29 +1048,32 @@ func (ata *actionTypeAccess) UpdateActionType(ctx context.Context, tx *sql.Tx, a
 	}
 
 	data := map[string]any{
-		"f_name":             actionType.ATName,
-		"f_tags":             tagsStr,
-		"f_comment":          actionType.Comment,
-		"f_icon":             actionType.Icon,
-		"f_color":            actionType.Color,
-		"f_bkn_raw_content":  actionType.BKNRawContent,
-		"f_action_type":      actionType.ActionType,
-		"f_action_intent":    actionType.ActionIntent,
-		"f_impact_contracts": impactContractsBytes,
-		"f_operation_config": operationConfigBytes,
-		"f_aliases":          aliases,
-		"f_lifecycle_status": lifecycleStatus,
-		"f_deprecation":      deprecation,
-		"f_object_type_id":   actionType.ObjectTypeID,
-		"f_condition":        conditionBytes,
-		"f_affect":           affectBytes,
-		"f_action_source":    actionSourceBytes,
-		"f_parameters":       parameterBytes,
-		"f_schedule":         scheduleBytes,
-		"f_updater":          actionType.Updater.ID,
-		"f_updater_type":     actionType.Updater.Type,
-		"f_update_time":      actionType.UpdateTime,
-		"f_revision":         interfaces.NewDefinitionRevision(),
+		"f_name":                   actionType.ATName,
+		"f_tags":                   tagsStr,
+		"f_comment":                actionType.Comment,
+		"f_icon":                   actionType.Icon,
+		"f_color":                  actionType.Color,
+		"f_bkn_raw_content":        actionType.BKNRawContent,
+		"f_action_type":            actionType.ActionType,
+		"f_action_intent":          actionType.ActionIntent,
+		"f_impact_contracts":       impactContractsBytes,
+		"f_operation_config":       operationConfigBytes,
+		"f_aliases":                aliases,
+		"f_lifecycle_status":       lifecycleStatus,
+		"f_deprecation":            deprecation,
+		"f_object_type_id":         actionType.ObjectTypeID,
+		"f_condition":              conditionBytes,
+		"f_affect":                 affectBytes,
+		"f_action_source":          actionSourceBytes,
+		"f_parameters":             parameterBytes,
+		"f_schedule":               scheduleBytes,
+		"f_execution_subject":      actionType.EventColumnValues()[0],
+		"f_execution_subject_type": actionType.EventColumnValues()[1],
+		"f_rule_version":           actionType.EventColumnValues()[2],
+		"f_updater":                actionType.Updater.ID,
+		"f_updater_type":           actionType.Updater.Type,
+		"f_update_time":            actionType.UpdateTime,
+		"f_revision":               interfaces.NewDefinitionRevision(),
 	}
 	sqlStr, vals, err := sq.Update(AT_TABLE_NAME).
 		SetMap(data).
@@ -1068,7 +1087,7 @@ func (ata *actionTypeAccess) UpdateActionType(ctx context.Context, tx *sql.Tx, a
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	ret, err := tx.Exec(sqlStr, vals...)
 	if err != nil {
@@ -1107,6 +1126,7 @@ func (ata *actionTypeAccess) UpdateActionTypes(ctx context.Context, tx *sql.Tx,
 		"f_name", "f_tags", "f_comment", "f_icon", "f_color", "f_bkn_raw_content",
 		"f_action_type", "f_action_intent", "f_impact_contracts", "f_operation_config", "f_aliases", "f_lifecycle_status", "f_deprecation", "f_object_type_id",
 		"f_condition", "f_affect", "f_action_source", "f_parameters", "f_schedule",
+		"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 		"f_updater", "f_updater_type", "f_update_time",
 	}
 	for start := 0; start < len(actionTypes); {
@@ -1161,7 +1181,7 @@ func (ata *actionTypeAccess) UpdateActionTypes(ctx context.Context, tx *sql.Tx,
 		}
 		statement.WriteByte(')')
 		sqlStr := statement.String()
-		otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(args)))
+		otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(args)))
 		if _, err := tx.Exec(sqlStr, args...); err != nil {
 			common.LogSafeError(ctx, "Batch update action types failed", err)
 			return err
@@ -1182,7 +1202,9 @@ func actionTypeUpdateValues(actionType *interfaces.ActionType) ([]any, error) {
 		actionType.Icon, actionType.Color, actionType.BKNRawContent, actionType.ActionType,
 		actionType.ActionIntent, serialized.impactContracts, serialized.operationConfig, serialized.aliases, serialized.lifecycleStatus, serialized.deprecation, actionType.ObjectTypeID,
 		serialized.condition, serialized.affect, serialized.actionSource, serialized.parameters,
-		serialized.schedule, actionType.Updater.ID, actionType.Updater.Type, actionType.UpdateTime,
+		serialized.schedule,
+		actionType.EventColumnValues()[0], actionType.EventColumnValues()[1], actionType.EventColumnValues()[2],
+		actionType.Updater.ID, actionType.Updater.Type, actionType.UpdateTime,
 	}, nil
 }
 
@@ -1211,7 +1233,7 @@ func (ata *actionTypeAccess) DeleteActionTypesByIDs(ctx context.Context, tx *sql
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	ret, err := tx.Exec(sqlStr, vals...)
 	if err != nil {
@@ -1250,7 +1272,7 @@ func (ata *actionTypeAccess) DeleteActionTypesByKnID(ctx context.Context, tx *sq
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	ret, err := tx.Exec(sqlStr, vals...)
 	if err != nil {
@@ -1292,7 +1314,7 @@ func (ata *actionTypeAccess) GetActionTypeIDsByKnID(ctx context.Context, knID st
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ata.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -1345,8 +1367,14 @@ func processQueryCondition(query interfaces.ActionTypesQueryParams, subBuilder s
 	if query.OperationKind != "" {
 		subBuilder = subBuilder.Where(sq.Expr("JSON_VALUE(f_operation_config, '$.type') = ?", query.OperationKind))
 	}
+	if query.ExcludeOperationKind != "" {
+		subBuilder = subBuilder.Where(sq.Expr("(JSON_VALUE(f_operation_config, '$.type') IS NULL OR JSON_VALUE(f_operation_config, '$.type') <> ?)", query.ExcludeOperationKind))
+	}
 	if query.RelationOperation != "" {
 		subBuilder = subBuilder.Where(sq.Expr("JSON_VALUE(f_operation_config, '$.relation_operation') = ?", query.RelationOperation))
+	}
+	if query.EventClass != "" {
+		subBuilder = subBuilder.Where(sq.Expr("JSON_VALUE(f_operation_config, '$.event_class') = ?", query.EventClass))
 	}
 	if query.ActionType != "" {
 		subBuilder = subBuilder.Where(sq.Eq{"f_action_type": query.ActionType})
@@ -1399,6 +1427,7 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 		"f_action_source",
 		"f_parameters",
 		"f_schedule",
+		"f_execution_subject", "f_execution_subject_type", "f_rule_version",
 		"f_creator",
 		"f_creator_type",
 		"f_create_time",
@@ -1416,7 +1445,7 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 	}
 
 	// Record the processed SQL string.
-	otellog.LogInfo(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
+	otellog.LogDebug(ctx, common.SafeQuerySummary(sqlStr, len(vals)))
 
 	rows, err := ata.db.Query(sqlStr, vals...)
 	if err != nil {
@@ -1466,6 +1495,9 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 			&actionSourceBytes,
 			&parametersBytes,
 			&scheduleBytes,
+			actionType.ExecutionSubjectIDColumn(),
+			actionType.ExecutionSubjectTypeColumn(),
+			&actionType.RuleVersion,
 			&actionType.Creator.ID,
 			&actionType.Creator.Type,
 			&actionType.CreateTime,
@@ -1482,7 +1514,7 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 		actionType.Tags = libCommon.TagString2TagSlice(tagsStr)
 
 		// 2.0 Deserialize condition.
-		err = unmarshalStoredActionJSON(conditionBytes, &actionType.Condition)
+		err = common.UnmarshalStoredJSON(conditionBytes, &actionType.Condition)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Condition after getting action type, err", err)
 			return map[string]*interfaces.ActionType{}, err
@@ -1500,7 +1532,7 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 			return map[string]*interfaces.ActionType{}, err
 		}
 		// 2.3 Deserialize parameters.
-		err = unmarshalStoredActionJSON(parametersBytes, &actionType.Parameters)
+		err = common.UnmarshalStoredJSON(parametersBytes, &actionType.Parameters)
 		if err != nil {
 			common.LogSafeError(ctx, "Failed to unmarshal Parameters after getting action type, err", err)
 			return map[string]*interfaces.ActionType{}, err
@@ -1513,7 +1545,7 @@ func (ata *actionTypeAccess) GetAllActionTypesByKnID(ctx context.Context, knID s
 		}
 		actionType.Aliases = common.DecodeStoredAliases(ctx, aliasesRaw)
 		actionType.Lifecycle = interfaces.LifecycleOf(common.DecodeStoredLifecycle(ctx, lifecycleStatusBytes, deprecationBytes))
-		if err := unmarshalStoredActionJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
+		if err := common.UnmarshalStoredJSON(operationConfigRaw, &(&actionType).OperationConfig); err != nil {
 			return nil, err
 		}
 		if err = unmarshalImpactContractsJSON(impactContractsRaw, &actionType); err != nil {
@@ -1532,7 +1564,7 @@ func marshalImpactContractsJSON(actionType *interfaces.ActionType) ([]byte, erro
 	if len(actionType.ImpactContracts) == 0 {
 		return nil, nil
 	}
-	return sonic.Marshal(actionType.ImpactContracts)
+	return jsoncodec.Marshal(actionType.ImpactContracts)
 }
 
 func unmarshalImpactContractsJSON(raw []byte, actionType *interfaces.ActionType) error {
@@ -1540,7 +1572,7 @@ func unmarshalImpactContractsJSON(raw []byte, actionType *interfaces.ActionType)
 		actionType.ImpactContracts = nil
 		return nil
 	}
-	return sonic.Unmarshal(raw, &actionType.ImpactContracts)
+	return jsoncodec.Unmarshal(raw, &actionType.ImpactContracts)
 }
 
 // ListAliasedActionTypes lists the ID, name and aliases of every action type of the branch that has
@@ -1614,15 +1646,5 @@ func marshalOperationConfig(config *interfaces.ActionOperationConfig) ([]byte, e
 	if config == nil {
 		return nil, nil
 	}
-	return sonic.Marshal(config)
-}
-
-// Preserve action literals without changing numeric decoding in other model types.
-func unmarshalStoredActionJSON(raw []byte, target any) error {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	return decoder.Decode(target)
+	return jsoncodec.Marshal(config)
 }

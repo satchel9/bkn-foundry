@@ -103,6 +103,16 @@ depServices:
     privatePort: "30920"
 
 
+# Certificate verification for HTTPS storage endpoints.
+outboundTLS:
+  # ECEPH endpoints skip verification by default because private deployments commonly use
+  # self-signed certificates. Set false to verify them. Other vendors are always verified.
+  insecureSkipVerifyECEPH: true
+  # Optional Secret holding a PEM CA bundle appended to the system trust store, mounted at
+  # /sysvol/tls-ca/<caSecretKey>; used by every verified HTTPS storage endpoint.
+  caSecretName: ""
+  caSecretKey: "ca.crt"
+
 resources:
   requests:
     cpu: 1000m
@@ -115,6 +125,8 @@ observability:
     otlpEndpoint: otelcol-contrib:4318
     logEnabled: "true"
     traceEnabled: "true"
+    # Trace sampling rate in (0, 1]. Invalid values fall back to 1.0.
+    traceSamplingRate: "1.0"
     metricEnabled: "false"
     logExporter: "http"
     traceProvider: "http"

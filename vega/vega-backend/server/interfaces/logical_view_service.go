@@ -10,17 +10,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/sqlbuilder"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 )
 
 const (
 	LogicalType_Derived   = "derived"
 	LogicalType_Composite = "composite"
+	LogicalType_Query     = "query"
 
 	//Configuration items of features
 	PropertyFeatureType_Keyword  = "keyword"
@@ -88,11 +88,9 @@ type DerivedLogicalViewDefinition struct {
 
 func (d *DerivedLogicalViewDefinition) UnmarshalJSON(data []byte) error {
 	type definition DerivedLogicalViewDefinition
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	decoder.UseNumber()
+	decoder := jsontext.NewDecoder(bytes.NewReader(data))
 	var parsed definition
-	if err := decoder.Decode(&parsed); err != nil {
+	if err := jsoncodec.UnmarshalDecode(decoder, &parsed); err != nil {
 		return err
 	}
 	*d = DerivedLogicalViewDefinition(parsed)
@@ -104,18 +102,70 @@ func DecodeDerivedLogicalViewDefinition(raw any) (*DerivedLogicalViewDefinition,
 	if raw == nil {
 		return nil, fmt.Errorf("logical_view_definition is required")
 	}
-	encoded, err := sonic.Marshal(raw)
+	encoded, err := jsoncodec.Marshal(raw)
 	if err != nil {
 		return nil, err
 	}
 	var definition DerivedLogicalViewDefinition
-	if err := common.UnmarshalPreciseJSON(encoded, &definition); err != nil {
+	if err := jsoncodec.Unmarshal(encoded, &definition); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(definition.SourceResourceID) == "" {
 		return nil, fmt.Errorf("source_resource_id is required")
 	}
 	return &definition, nil
+}
+
+// QueryLogicalViewDefinition stores the author's query in its original format.
+type QueryLogicalViewDefinition struct {
+	QueryFormat       QueryFormat `json:"query_format"`
+	Query             any         `json:"query"`
+	SourceResourceIDs []string    `json:"source_resource_ids,omitempty"`
+}
+
+// DecodeQueryLogicalViewDefinition 解码已保存的定义及其直接依赖。查询内容由对应格式的实现校验。
+func DecodeQueryLogicalViewDefinition(raw any) (*QueryLogicalViewDefinition, error) {
+	if definition, ok := raw.(*QueryLogicalViewDefinition); ok && definition != nil {
+		return validateQueryLogicalViewDefinition(definition)
+	}
+	encoded, err := jsoncodec.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var definition QueryLogicalViewDefinition
+	if err := jsoncodec.Unmarshal(encoded, &definition); err != nil {
+		return nil, err
+	}
+	return validateQueryLogicalViewDefinition(&definition)
+}
+
+// DecodeQueryLogicalViewDraft 只解码作者可编辑的字段，直接依赖由服务端生成。
+func DecodeQueryLogicalViewDraft(raw any) (*QueryLogicalViewDefinition, error) {
+	encoded, err := jsoncodec.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var draft struct {
+		QueryFormat QueryFormat `json:"query_format"`
+		Query       any         `json:"query"`
+	}
+	if err := jsoncodec.Unmarshal(encoded, &draft); err != nil {
+		return nil, err
+	}
+	return validateQueryLogicalViewDefinition(&QueryLogicalViewDefinition{
+		QueryFormat: draft.QueryFormat,
+		Query:       draft.Query,
+	})
+}
+
+func validateQueryLogicalViewDefinition(definition *QueryLogicalViewDefinition) (*QueryLogicalViewDefinition, error) {
+	if strings.TrimSpace(string(definition.QueryFormat)) == "" {
+		return nil, fmt.Errorf("query_format is required")
+	}
+	if definition.Query == nil {
+		return nil, fmt.Errorf("query is required")
+	}
+	return definition, nil
 }
 
 // LegacyLogicalViewDefinitionNodes isolates the inactive node model from the Resource JSON field.
@@ -186,40 +236,40 @@ type ViewProperty struct {
 func (v *ViewProperty) UnmarshalJSON(data []byte) error {
 	// 1. Detect whether it is a pure string (wildcard mode "*" or projection mode "field_a")
 	var s string
-	if err := sonic.Unmarshal(data, &s); err == nil {
+	if err := jsoncodec.Unmarshal(data, &s); err == nil {
 		v.Name = s
 		return nil
 	}
 
 	// 2. Detect whether it is an object
-	var raw map[string]sonic.NoCopyRawMessage
-	if err := sonic.Unmarshal(data, &raw); err != nil {
+	var raw map[string]json.RawMessage
+	if err := jsoncodec.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 
 	// Decode the fields of the base class Property (Name, Type, DisplayName, OriginalName, Description, Features)
 	type PropertyAlias Property
 	var propAlias PropertyAlias
-	if err := sonic.Unmarshal(data, &propAlias); err != nil {
+	if err := jsoncodec.Unmarshal(data, &propAlias); err != nil {
 		return err
 	}
 	v.Property = Property(propAlias)
 
 	// Decode from_node
 	if rawFromNode, ok := raw["from_node"]; ok {
-		_ = sonic.Unmarshal(rawFromNode, &v.FromNode)
+		_ = jsoncodec.Unmarshal(rawFromNode, &v.FromNode)
 	}
 
 	// Decoding from: It could be string (mapping mode) or array (alignment mode)
 	if rawFrom, ok := raw["from"]; ok {
 		// Try string
 		var fromStr string
-		if err := sonic.Unmarshal(rawFrom, &fromStr); err == nil {
+		if err := jsoncodec.Unmarshal(rawFrom, &fromStr); err == nil {
 			v.From = fromStr
 		} else {
 			// Try array
 			var fromList []*OutputFieldRef
-			if err := sonic.Unmarshal(rawFrom, &fromList); err == nil {
+			if err := jsoncodec.Unmarshal(rawFrom, &fromList); err == nil {
 				v.FromList = fromList
 			}
 		}
@@ -235,7 +285,7 @@ func (v *ViewProperty) MarshalJSON() ([]byte, error) {
 	if v.Name != "" && v.Type == "" && v.From == "" && v.FromNode == "" &&
 		len(v.FromList) == 0 && v.DisplayName == "" && v.OriginalName == "" &&
 		v.Description == "" && len(v.Features) == 0 {
-		return sonic.Marshal(v.Name)
+		return jsoncodec.Marshal(v.Name)
 	}
 
 	// Otherwise, serialize it as an object (form 3, 4, 5)
@@ -254,7 +304,7 @@ func (v *ViewProperty) MarshalJSON() ([]byte, error) {
 		tmp.From = v.From
 	}
 
-	return sonic.Marshal(tmp)
+	return jsoncodec.Marshal(tmp)
 }
 
 func (v *ViewProperty) String() string {
@@ -266,15 +316,15 @@ type DSLCfg struct {
 	From           int              `json:"from"`
 	Size           int              `json:"size"`
 	Sort           []map[string]any `json:"sort,omitempty"`
-	TrackScores    bool             `json:"track_scores,omitempty"`
-	TrackTotalHits bool             `json:"track_total_hits,omitempty"`
+	TrackScores    bool             `json:"track_scores,omitzero"`
+	TrackTotalHits bool             `json:"track_total_hits,omitzero"`
 	SearchAfter    []any            `json:"search_after,omitempty"`
 	Query          struct {
 		Bool struct {
 			Should         []any `json:"should,omitempty"`
 			Filter         []any `json:"filter,omitempty"`
 			Must           []any `json:"must,omitempty"`
-			MinShouldMatch int   `json:"minimum_should_match,omitempty"`
+			MinShouldMatch int   `json:"minimum_should_match,omitzero"`
 		} `json:"bool"`
 	} `json:"query"`
 	Pit *struct {
@@ -284,7 +334,7 @@ type DSLCfg struct {
 }
 
 func (dsl DSLCfg) String() string {
-	bytes, _ := sonic.MarshalIndent(dsl, "", "  ")
+	bytes, _ := jsoncodec.Marshal(dsl, jsontext.WithIndent("  "))
 	return string(bytes)
 }
 
@@ -294,10 +344,9 @@ type SearchAfterParams struct {
 	PitKeepAlive string `json:"pit_keep_alive"`
 }
 
-// SQLViewQuery is the result of the registered logical-view service's SQL preparation.
-// Sources contains additional physical Tables with unique IDs; direct Tables
-// are supplied by the query engine. CursorValidator must be non-nil.
-type SQLViewQuery struct {
+// PreparedQuerySources 保存视图展开后的额外物理来源和游标复核状态。
+// Sources 中的 ID 唯一，直接引用的表由查询引擎提供。SQL 查询要求 CursorValidator 非空。
+type PreparedQuerySources struct {
 	Sources         []*Resource
 	CursorValidator SQLQueryCursorValidator
 }
@@ -309,23 +358,34 @@ type SQLQueryCursorValidator interface {
 	ValidateSQLCursor(context.Context, []*Resource) error
 }
 
+// PreparedLogicalView contains the validated definition and its generated metadata for persistence.
+type PreparedLogicalView struct {
+	LogicalType      string
+	Definition       any
+	SchemaDefinition []*Property
+	SourceMetadata   map[string]any
+}
+
 //go:generate mockgen -source ../interfaces/logical_view_service.go -destination ../interfaces/mock/mock_logical_view_service.go
 type LogicalViewService interface {
 	// ValidateRequest checks the logic-view definition before persistence.
 	ValidateRequest(ctx context.Context, req *ResourceRequest) error
 
-	// Prepare resolves the source and returns the fields to persist. For a derived
-	// view, it must replace req.SourceMetadata with a map containing a non-empty
-	// "source_resource" map[string]any snapshot; the shared service rejects a
-	// successful preparation that omits this server-generated metadata.
-	Prepare(ctx context.Context, req *ResourceRequest) (logicalType string, schema []*Property, err error)
+	// PreviewQueryView 校验自定义查询视图草稿并返回字段和样例行。
+	PreviewQueryView(ctx context.Context, req *ResourceRequest) (*ResourcePreview, error)
+
+	// Prepare resolves the sources and returns the validated view without modifying req.
+	// For SQL query views, it compares req.SchemaDefinition with the inferred output by
+	// count, name, type, and order, and returns SchemaMismatch on a difference.
+	// The returned schema includes the validated display names, descriptions, and
+	// filterability supplied in the request.
+	Prepare(ctx context.Context, req *ResourceRequest) (*PreparedLogicalView, error)
 
 	// QueryWithPaging queries logic-view data and returns cursor paging state when supported.
 	QueryWithPaging(ctx context.Context, resource *Resource, params *ResourceDataQueryParams) (*ResourceDataQueryResult, error)
 
-	// PrepareSQLQuery expands views in place and enforces view policy and field
-	// visibility. Direct resources are authorized and direct Table metadata is
-	// bound by the query engine. Each view occurrence gets its own subquery.
-	// The result declares additional physical sources and cursor validation state.
-	PrepareSQLQuery(ctx context.Context, query *sqlbuilder.SelectBuilder, resources []*Resource) (*SQLViewQuery, error)
+	// PrepareQuerySources 根据查询格式展开视图并检查视图策略和字段可见性。
+	// resources 是已授权的直接引用资源。SQL 查询传入已绑定直引表元数据的
+	// *sqlbuilder.SelectBuilder，并在原查询中为每处视图引用构造独立子查询。
+	PrepareQuerySources(ctx context.Context, format QueryFormat, query any, resources []*Resource) (*PreparedQuerySources, error)
 }
