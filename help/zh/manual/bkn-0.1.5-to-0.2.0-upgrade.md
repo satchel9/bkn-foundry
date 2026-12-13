@@ -60,11 +60,12 @@
 > Secret 或 topic、不改任何对象、不打印口令。用法见脚本头注释。
 >
 > 2026-12-13 在本集群的基线：初始 FAIL=4（`deploy-0.2.0`、0.2.0 manifest、
-> `kn_proxy_outbox`、`bkn-trace-evidence-kafka` 缺失，都是第 3 节要补的准备工作），
-> WARN 主要是 K8s 1.23、chart manifest、`permission-requests` ingress。Kafka
-> 两个 topic 已于当天创建并确认 `LogAppendTime`；宿主机 `docker run` 需要
-> `--security-opt seccomp=unconfined`（见 2.1）。补齐第 3 节后重跑，目标 FAIL=0；
-> DB 基线为 0.1.5 schema，outbox 存量 11,440 / 421，Vega 运行中任务 0。
+> `kn_proxy_outbox`、`bkn-trace-evidence-kafka` 缺失，都是第 3 节要补的准备工作）。
+> 补齐后 16:15 预检 `FAIL=0`，剩余 WARN 是 K8s 1.23 和 `permission-requests`
+> ingress（装后补）。Kafka 两个 topic 已于当天创建并确认 `LogAppendTime`；
+> 一次性 Job 实测 `kafka-topics.sh --version` 输出 `3.9.0`，安装器路径不受
+> clone3 影响。宿主机 `docker run` 需要 `--security-opt seccomp=unconfined`
+> （见 2.1）。DB 基线为 0.1.5 schema，outbox 存量 11,440 / 421，Vega 运行中任务 0。
 
 ### 2.1 Kafka（本跳最大的外部依赖）
 
@@ -98,8 +99,8 @@
 > Kubernetes Pod，模板没有设置 `seccompProfile`；dockershim 理论上会传
 > `seccomp=unconfined`，但集群若使用 cri-dockerd 或运行时行为不同，仍可能套用
 > Docker 默认 profile。预检第 4 节会打印 kubelet 运行时、各节点
-> `seccompDefault` 和样例 Pod 的 `SecurityOpt`。若样例不是
-> `seccomp=unconfined`，用下面的一次性 Job 以安装器的真实路径验证。
+> `seccompDefault` 和样例 Pod 的 `SecurityOpt`；样例只作启发式（老 Pod 可能
+> 显示 `null`，不代表新建 Pod 的行为），以一次性 Job 的实测结果为准。
 >
 > 预检脚本已加 `--security-opt seccomp=unconfined`、小堆和
 > `kafka-topics.sh --version` 冒烟；手工命令见附录 A。单独验证 JVM：
@@ -110,8 +111,8 @@
 >   kafka-topics.sh --version
 > ```
 
-如果样例 Pod 的 `SecurityOpt` 不是 `seccomp=unconfined`，用一次性 Job 走安装器的
-真实路径验证（会创建并删除 `openbkn` 里的 Job，需窗口前执行）：
+如需确认安装器路径，用一次性 Job 实测（会创建并删除 `openbkn` 里的 Job，
+需窗口前执行）：
 
 ```bash
 KAFKA_ADMIN_IMAGE='<与 OPENBKN_TRACE_KAFKA_ADMIN_IMAGE 相同的镜像>'
@@ -180,8 +181,8 @@ kubectl -n openbkn get secret | grep -E 'trace|evidence|audit' || true
 
 - 确认没有正在跑的 Vega 构建/发现/语义理解任务；有就等结束或停掉。
 - 确认没有正在执行的 Agent 会话。
-- 记录所有节点镜像拉取能力；至少预拉 0.2.0 的 16 个服务镜像、
-  `bkn-sample-studio:0.2.0` 和 Kafka Admin 镜像。
+- 记录所有节点镜像拉取能力；至少预拉 0.2.0 的 15 个服务镜像、
+  `bkn-sample-studio`（tag 以 chart 渲染为准，不是 0.2.0）和 Kafka Admin 镜像。
 
 ---
 
@@ -292,7 +293,9 @@ kubectl -n openbkn get secret bkn-trace-evidence-kafka \
 unset KAFKA_PW
 ```
 
-若 Secret 已存在，确认同时有 `username` 和 `password` 两个 key。
+若 Secret 已存在，确认同时有 `username` 和 `password` 两个 key。预检会把
+Secret 里的值与 `my-config.yaml` 的 `depServices.mq.auth` 逐项比对（不打印口令）；
+不一致会在预检里直接 FAIL，安装器的 Kafka Admin Job 也会认证失败。
 
 ### 3.5 预建 / 修正 Kafka topic
 
@@ -336,6 +339,16 @@ ls -1 /opt/bkn-charts/*-0.2.0.tgz | wc -l   # 期望 16
 
 `core-data-migrator` 必须在列表里——它执行 schema 迁移。已有的 0.1.5 tgz 保留，
 用于回退和排查。
+
+镜像清单（在每个可能调度 0.2.0 Pod 的节点上预拉；至少抽一个确认能拉取）：
+
+```bash
+for t in /opt/bkn-charts/*-0.2.0.tgz; do
+  helm template test "$t" -n openbkn -f /opt/bkn-foundry/my-config.yaml 2>/dev/null
+done | grep -oE 'image: [^ ]+' | awk '{print $2}' | tr -d '"' | sort -u
+```
+
+Kafka Admin 镜像已在 master1 验证存在且可执行；其他节点至少确认 SWR 可达。
 
 镜像至少包括：
 

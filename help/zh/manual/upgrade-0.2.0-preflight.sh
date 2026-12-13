@@ -206,8 +206,9 @@ if [[ -n "$cid" ]]; then
   if grep -q 'seccomp=unconfined' <<<"$secopt"; then
     pass "K8s Pod 以 seccomp=unconfined 运行；安装器 Job 不受 clone3 影响"
   else
-    warn "样例 K8s Pod 未显示 seccomp=unconfined；Docker 会套默认 profile，安装器 Job 可能遇到 clone3 EPERM"
-    echo "        用一次性 Job 验证（见 runbook 2.1）：$KAFKA_ADMIN_IMAGE 跑 kafka-topics.sh --version"
+    # 老 Pod 的 SecurityOpt 不能代表新建 Pod；以一次性 Job 的实测结果为准（runbook 2.1）
+    echo "  (info) 样例 Pod 的 SecurityOpt 不是 seccomp=unconfined；该启发式不可靠，"
+    echo "         安装器路径请以 runbook 2.1 的一次性 Job 实测为准"
   fi
 else
   echo "  (info) 本机没有 kubelet 管理的容器，跳过抽查；seccompDefault=false 已确认"
@@ -258,6 +259,16 @@ if kubectl -n "$NS" get secret bkn-trace-evidence-kafka >/dev/null 2>&1; then
   p="$(kubectl -n "$NS" get secret bkn-trace-evidence-kafka -o jsonpath='{.data.password}' 2>/dev/null)"
   if [[ -n "$u" && -n "$p" ]]; then
     pass "bkn-trace-evidence-kafka 存在且有 username/password"
+    u_dec="$(printf '%s' "$u" | base64 -d 2>/dev/null)"
+    p_dec="$(printf '%s' "$p" | base64 -d 2>/dev/null)"
+    [[ "$u_dec" == "$mq_user" ]] \
+      && pass "Secret username 与 my-config 一致（$mq_user）" \
+      || fail "Secret username 与 my-config 不一致（my-config: $mq_user）"
+    if [[ -n "$mq_password" ]]; then
+      [[ "$p_dec" == "$mq_password" ]] \
+        && pass "Secret password 与 my-config 一致" \
+        || fail "Secret password 与 my-config 不一致；安装器 Kafka Admin Job 会认证失败"
+    fi
   else
     fail "bkn-trace-evidence-kafka 存在但缺 username 或 password"
   fi
