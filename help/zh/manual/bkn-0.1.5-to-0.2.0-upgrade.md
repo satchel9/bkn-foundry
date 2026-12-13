@@ -1,8 +1,8 @@
 # BKN Foundry 0.1.5 → 0.2.0 升级 Runbook（测试环境）
 
-> 适用：`master1` 的 `openbkn` namespace，当前 0.1.5；MariaDB / Redis / Kafka /
-> OpenSearch 全部外置；复用 `nginx-hw-public` ingress。
-> 目标：先升到 0.2.0，验证稳定后再按单独方案升 0.2.1。
+> 适用：`master1` 的 `openbkn` namespace，升级前 0.1.5（2026-12-13 已升至
+> 0.2.0）；MariaDB / Redis / Kafka / OpenSearch 全部外置；复用
+> `nginx-hw-public` ingress。目标：先升到 0.2.0，验证稳定后再按单独方案升 0.2.1。
 >
 > **测试环境例外（不要照搬到生产）**
 >
@@ -18,23 +18,28 @@
 
 ---
 
-## 0. 当前现场（2026-12-13 核对）
+## 0. 当前现场与执行结果（2026-12-13）
 
 | 项 | 值 |
 | --- | --- |
 | Kubernetes | v1.23.14（低于官方最低 1.24，已知风险） |
 | Helm | 3.12.3（满足 ≥ 3.10） |
-| 当前版本 | 0.1.5，15 个 release |
+| 升级前版本 | 0.1.5，15 个 release（2026-12-13 已升至 0.2.0） |
 | 镜像仓库 | `swr.cn-east-3.myhuaweicloud.com/openbkn-ai` |
 | MariaDB / OpenSearch / Kafka / Redis | 外置：`10.67.51.9:3306` / `10.67.51.9:9200` / `10.67.51.8:9092` / `10.67.51.9:6379` |
-| StorageClass | 无默认 SC；只有手工静态 PV 的 `bkn-safe-postgres-data` |
-| `bkn-trace-evidence-kafka` Secret | **缺失**，升级前必须创建 |
+| StorageClass | 无默认 SC；手工静态 PV：`bkn-safe-postgres-data`、`bkn-sample-studio-state-pv` |
+| `bkn-trace-evidence-kafka` Secret | 升级前已创建（username/password 与 `my-config.yaml` 一致） |
 | Kafka Admin 镜像 | 安装器默认按 `image.registry` 拼出 `bitnami/kafka:3.9.0-debian-12-r10`；建议显式设置 `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 并预拉 |
 | Kafka topics | `openbkn.evidence.v1`、`openbkn.audit.v1` 已创建，均确认 `message.timestamp.type=LogAppendTime`（2026-12-13） |
 | OpenSearch snapshot repository | 空（本次不备份，跳过） |
 | master1 Python | 3.6.8（不能跑需要 3.10+ 的工具；本 runbook 用容器） |
 | `/var/lib/docker` 可用空间 | 177G，充足 |
 | 现有 0.2.0 升级工具 | `/opt/bkn-foundry/deploy/scripts/upgrades/0.2.0/` 只有 `archive_operation_audit`，**缺 `kn_proxy_outbox`**；从 openbkn-deploy v0.2.0 取 |
+
+> **2026-12-13 执行结果**：16 个 release 全部 `deployed`、0.2.0；
+> `core-data-migrator-job` `Completed`；`kn_proxy_outbox` apply 完成
+> （8 个 mapping，`verify` 三项全 0）；`install-status` 页面与自定义 ingress
+> 已补齐。执行中新增的外部依赖/兼容处理见 3.10、3.11、4.5、5.0、5.1、5.3。
 
 ---
 
@@ -195,7 +200,7 @@ export W=/var/lib/docker/bkn-upgrade-0.2.0
 mkdir -p "$W"/{reports,backup}
 chmod 700 "$W"
 
-# 配置、Helm 记录、Ingress、Secret（不包含数据库/OpenSearch 备份）
+# 配置、Helm 记录、Ingress、Secret、PV/PVC、手工补丁（不含数据库/OpenSearch 备份）
 cp -a /opt/bkn-foundry/my-config.yaml "$W/backup/my-config.yaml"
 tar czf "$W/backup/deploy-before-0.2.0-$(date +%Y%m%d).tar.gz" -C /opt/bkn-foundry deploy
 
@@ -208,6 +213,13 @@ done
 kubectl -n openbkn get ingress -o yaml > "$W/backup/ingress-before.yaml"
 kubectl -n openbkn get secret -o yaml > "$W/backup/secrets-before.yaml"
 chmod 600 "$W/backup/secrets-before.yaml"
+
+kubectl get pv -o yaml > "$W/backup/pv-before.yaml"
+kubectl -n openbkn get pvc -o yaml > "$W/backup/pvc-before.yaml"
+kubectl -n openbkn get deploy mf-model-manager mf-model-api -o yaml \
+  > "$W/backup/mf-hostaliases-before.yaml"
+kubectl -n openbkn get networkpolicy sandbox-executor-egress-site -o yaml \
+  > "$W/backup/sandbox-netpol-before.yaml"
 ```
 
 `helm get values -a` 必须留：0.2.0 安装器对每个 release 用 `-f my-config.yaml`，
@@ -384,9 +396,153 @@ grep -h 'ingressClassName:' /tmp/render-*.yaml | sort | uniq -c
 - 所有 `ingressClassName` 应为 `nginx-hw-public`；出现 `class-443` 的，记下 chart，
   装完后 patch 或补配置。
 - 重点看 `bkn-sample-studio` 是否渲染出 PVC/Ingress，以及
-  `agent-observability` 的 `networkPolicy.allowedClients` 是否包含
+  `agent-observability` 的 NetworkPolicy 是否允许
   `bkn-backend`、`ontology-query`、`agent-operator-integration`、`bkn-agent`、
-  `otelcol-contrib`。
+  `otelcol-contrib` 访问。
+
+### 3.9 为 `bkn-sample-studio` 准备静态 PV
+
+`bkn-sample-studio` 会创建 `openbkn/bkn-sample-studio-state`（1Gi、
+ReadWriteOnce、没有 `storageClassName`）。本集群没有默认 StorageClass，必须先
+准备一个 classless 静态 PV，否则 PVC 会一直 Pending。
+
+在 node5 上建目录（与 `bkn-safe-postgres-pv` 同一节点；也可换节点并同步改
+nodeAffinity）：
+
+```bash
+mkdir -p /var/lib/docker/bkn-sample-studio
+chmod 755 /var/lib/docker/bkn-sample-studio
+```
+
+在 master1 上创建 PV：
+
+```bash
+cat <<'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: bkn-sample-studio-state-pv
+spec:
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  local:
+    path: /var/lib/docker/bkn-sample-studio
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - node5
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  claimRef:
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    name: bkn-sample-studio-state
+    namespace: openbkn
+EOF
+
+kubectl get pv bkn-sample-studio-state-pv   # 期望 Available（预绑定）
+```
+
+安装后确认：
+
+```bash
+kubectl -n openbkn get pvc bkn-sample-studio-state
+kubectl -n openbkn get pods | grep sample-studio
+```
+
+PVC 应为 `Bound`，Pod 应调度到 node5。
+
+> `bkn-sample-studio` 的 PVC 带 `helm.sh/resource-policy: keep`，卸载 release
+> 不会删除 PVC/PV；回退时如需彻底清理，手工删除 PV/PVC 和 node5 的目录。
+
+### 3.10 外部 MariaDB 建库与授权（`bkn_trace` / `bkn_audit`）
+
+`agent-observability` 0.2.0 启动时会执行自己的迁移，不只需要主库
+`openbkn`，还需要：
+
+| 库 | 用途 |
+| --- | --- |
+| `bkn_trace` | Trace Core / Evidence / Record Integrity |
+| `bkn_audit` | System Audit 迁移（0.2.0 新增） |
+
+安装器只校验 `bkn-trace-core-mariadb` 的 DSN 指向 `bkn_trace`，**不会创建
+数据库或授权**。缺 `bkn_audit` 权限时，`agent-observability` 会
+CrashLoopBackOff，日志为：
+
+```text
+apply BKN Trace migration 031: Error 1044 (42000):
+Access denied for user 'openbkn'@'%' to database 'bkn_audit'
+```
+
+升级前用 MariaDB 管理员执行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS bkn_trace
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE DATABASE IF NOT EXISTS bkn_audit
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+
+GRANT ALL PRIVILEGES ON bkn_trace.* TO 'openbkn'@'%';
+GRANT ALL PRIVILEGES ON bkn_audit.* TO 'openbkn'@'%';
+FLUSH PRIVILEGES;
+
+SHOW DATABASES LIKE 'bkn_%';
+SHOW GRANTS FOR 'openbkn'@'%';
+```
+
+确认 `openbkn`、`deploy` 的授权也还在。若安装过程中已经出现该错误：
+
+```bash
+kubectl -n openbkn get pods | grep agent-observability
+kubectl -n openbkn delete pod <agent-observability-crashloop-pod>
+```
+
+Pod 重新启动并完成迁移后，重新执行 4.2 的安装命令；Helm 允许从 `failed`
+状态继续 upgrade。
+
+### 3.11 master1 Python 3.6 补丁（安装器兼容）
+
+安装器部分 Python 工具使用了 Python 3.7+ 的
+`subprocess.run(capture_output=True, text=True)`。master1 是 Python 3.6.8，
+4.2 会在 release 循环开始前失败：
+
+```text
+TypeError: __init__() got an unexpected keyword argument 'capture_output'
+```
+
+不需要升级系统 Python（CentOS 7 的 SCL 源已 EOL，且升级会影响宿主机工具）。
+只对 `/opt/bkn-foundry/deploy-0.2.0/scripts` 做本地兼容补丁，先备份：
+
+```bash
+cd /opt/bkn-foundry/deploy-0.2.0
+tar czf /tmp/deploy-0.2.0-scripts-before-py36-patch.tar.gz scripts
+
+find scripts -name '*.py' -type f -print0 | xargs -0 sed -i \
+  -e 's/capture_output=True/stdout=subprocess.PIPE, stderr=subprocess.PIPE/g' \
+  -e 's/, text=True/, universal_newlines=True/g'
+```
+
+涉及安装路径的主要文件包括
+`scripts/lib/audit_helm_render.py`、`audit_consumer.py`、
+`audit_kafka_topic_job.py`、`trace_kafka_topic_job.py`。
+
+`python3 -m py_compile` 在以下目录报错可以忽略，它们不在宿主 Python 3.6
+路径上执行：
+
+- `scripts/upgrades/0.2.0/kn_proxy_outbox/`：在 `bkn-migrate:0.1.5`
+  （Python 3.9）容器里运行；
+- `scripts/upgrades/0.2.0/historical_trace_data/`：本次跳过；
+- `scripts/upgrades/0.1.5/`：0.1.5 已执行完，不再运行。
+
+补丁只改本地部署目录，不进入 openbkn-deploy 仓库；升级结束后如需保持
+可追溯，保留 `/tmp/deploy-0.2.0-scripts-before-py36-patch.tar.gz`。
 
 ---
 
@@ -434,6 +590,10 @@ OPENBKN_TRACE_TOPIC_REPLICATION_FACTOR=1 \
   但 Job 还在跑。先看 Job 日志，不要盲目重跑。
 - 安装器会先跑 Kafka Admin Job 检查 topic，再进入 release 循环。Kafka 失败会在
   服务升级前停住。
+- 首次在 Python 3.6 的 master1 上执行前，先按 3.11 打补丁；否则 release 循环前会
+  报 `capture_output`。
+- 如果 `agent-observability` 升级后 CrashLoop 且日志是
+  `Access denied ... bkn_audit`，按 3.10 建库/授权后删除 Pod，再重跑本命令。
 
 ### 4.3 硬闸：schema 迁移完成
 
@@ -456,39 +616,74 @@ kubectl -n openbkn get pods -o wide
 
 ### 4.5 `kn_proxy_outbox`（停机迁移）
 
-先 dry-run（不停服），审报告：
+先 dry-run（不停服），审报告。报告文件名带时间戳，避免重跑时
+`migrate.py` 因“报告已存在”拒绝执行：
 
 ```bash
+export W=/var/lib/docker/bkn-upgrade-0.2.0
+export KUBECTL_BIN="$(readlink -f "$(command -v kubectl)")"
+KUBECONFIG_PATH="${KUBECONFIG:-/root/.kube/config}"
+[[ -f "$KUBECONFIG_PATH" ]] || KUBECONFIG_PATH=/etc/kubernetes/admin.conf
+KUBECONFIG_DIR="$(dirname "$KUBECONFIG_PATH")"
+REPORT_NAME="kn-proxy-dryrun-$(date +%Y%m%d-%H%M%S).json"
+
 read -rsp 'MariaDB 口令（openbkn）: ' DB_PW; echo; export DB_PW
 
 docker run --rm --network host \
-  -v /root/.kube:/root/.kube:ro \
-  -v /usr/bin/kubectl:/usr/local/bin/kubectl:ro \
+  -v "$KUBECONFIG_DIR:$KUBECONFIG_DIR:ro" \
+  -e KUBECONFIG="$KUBECONFIG_PATH" \
+  -v "$KUBECTL_BIN:/usr/local/bin/kubectl:ro" \
   -v /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox:/app:ro \
   -v "$W/reports":/reports \
   -w /app \
   -e HOME=/reports \
   -e PYTHONDONTWRITEBYTECODE=1 \
-  -e KUBECONFIG=/root/.kube/config \
   -e BKN_DB_HOST=10.67.51.9 -e BKN_DB_PORT=3306 -e BKN_DB_USER=openbkn \
   -e BKN_DB_NAME=openbkn -e BKN_DB_PASSWORD="$DB_PW" \
   bkn-migrate:0.1.5 \
-  python3 migrate.py dry-run --report /reports/kn-proxy-dryrun.json
+  python3 migrate.py dry-run --report "/reports/$REPORT_NAME"
+
+unset DB_PW
 ```
 
-审 `reports/kn-proxy-dryrun.json`：所有 proxy mapping 应为 `ready`，没有
-`manual_review` / 冲突。确认后执行 apply（会停 `bkn-backend`，完成后自动恢复副本数）：
+报告内容只有计数：
+
+```json
+{
+  "command": "dry-run",
+  "precheck": {
+    "active_lock_count": 0,
+    "mapping_count": 8,
+    "non_ready_count": 0
+  }
+}
+```
+
+`non_ready_count` 和 `active_lock_count` 必须为 0；非 0 时工具会直接
+`migration refused: ...`，不要继续 apply。
+
+确认后执行 apply（会停 `bkn-backend`，完成后自动恢复副本数）。注意把宿主
+目录挂到容器 `/tmp`：`service_control.sh` 在
+`/tmp/openbkn-kn-proxy-outbox-workload.tsv` 记录停服前的副本数；`--rm`
+容器退出后该文件会丢，失败重跑会把 0 当作原始副本数，导致 `bkn-backend`
+一直停在 0。
 
 ```bash
+mkdir -p "$W/kn-proxy-state"
+chmod 700 "$W/kn-proxy-state"
+
+read -rsp 'MariaDB 口令（openbkn）: ' DB_PW; echo; export DB_PW
+
 docker run --rm --network host \
-  -v /root/.kube:/root/.kube:ro \
-  -v /usr/bin/kubectl:/usr/local/bin/kubectl:ro \
+  -v "$KUBECONFIG_DIR:$KUBECONFIG_DIR:ro" \
+  -e KUBECONFIG="$KUBECONFIG_PATH" \
+  -v "$KUBECTL_BIN:/usr/local/bin/kubectl:ro" \
   -v /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox:/app:ro \
   -v "$W/reports":/reports \
+  -v "$W/kn-proxy-state":/tmp \
   -w /app \
   -e HOME=/reports \
   -e PYTHONDONTWRITEBYTECODE=1 \
-  -e KUBECONFIG=/root/.kube/config \
   -e BKN_DB_HOST=10.67.51.9 -e BKN_DB_PORT=3306 -e BKN_DB_USER=openbkn \
   -e BKN_DB_NAME=openbkn -e BKN_DB_PASSWORD="$DB_PW" \
   bkn-migrate:0.1.5 \
@@ -499,10 +694,18 @@ unset DB_PW
 
 说明：
 
-- apply 是幂等的；失败后重跑会从记录的停服状态继续。
-- 报告写到容器内 `$HOME/.openbkn-ai/migrations/0.2.0/kn_proxy_outbox/`，本命令已把
-  `HOME` 指到 `/reports`，报告落在 `$W/reports/`。
-- 成功后检查 `kubectl -n openbkn get deploy bkn-backend` 副本数已恢复。
+- apply 是幂等的；失败后重跑会从记录的停服状态继续（依赖上面的 `/tmp` 挂载）。
+- `initialize.generation_rows_updated=0` / `planned_rows_inserted=0` 不一定
+  是异常：如果数据本来一致，UPDATE/INSERT IGNORE 不会改变行数；以
+  `verify.outbox_count`、`generation_mismatch_count`、
+  `snapshot_mismatch_count` 全为 0 为准。
+- 报告写到容器内 `$HOME/.openbkn-ai/migrations/0.2.0/kn_proxy_outbox/`，
+  `HOME=/reports`，所以落在 `$W/reports/.openbkn-ai/...`。
+- 成功后检查 `kubectl -n openbkn get deploy bkn-backend` 副本数已恢复；
+  若停在 0，先看 apply 输出，必要时手动
+  `kubectl -n openbkn scale deploy bkn-backend --replicas=1`。
+- 如果 kubeconfig 不在 `/root/.kube/config`，上面的 `KUBECONFIG_PATH`
+  会自动回退到 `/etc/kubernetes/admin.conf`；如果两者都不在，先修正路径。
 
 ### 4.6 本次跳过的两项
 
@@ -527,29 +730,154 @@ kubectl -n openbkn get job core-data-migrator-job
 
 ## 5. 装后补丁与验收
 
+### 5.0 入口证书轮换（如已过期）
+
+`openbkn.changhong.com` 使用 `openbkn/changhong.com` TLS Secret（通常从
+`rdm/changhong.com` 复制）。Ingress 只引用 Secret，换证书不需要改 Ingress。
+
+确认 `rdm` 里已是新证书后：
+
+```bash
+kubectl -n rdm get secret changhong.com -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/changhong.crt
+kubectl -n rdm get secret changhong.com -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/changhong.key
+chmod 600 /tmp/changhong.key
+
+kubectl -n openbkn create secret tls changhong.com \
+  --cert=/tmp/changhong.crt --key=/tmp/changhong.key \
+  --dry-run=client -o yaml | kubectl -n openbkn apply -f -
+
+rm -f /tmp/changhong.crt /tmp/changhong.key
+```
+
+验证：
+
+```bash
+kubectl -n openbkn get secret changhong.com -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d | openssl x509 -noout -subject -issuer -dates
+openssl s_client -connect openbkn.changhong.com:443 \
+  -servername openbkn.changhong.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+```
+
+`design` / `eadp` 也用同一张 `*.changhong.com` 证书，轮换时同步各自
+namespace 的副本；不要重启 `nginx-hw-public` 控制器，它是 matrix 平台
+的全集群入口。
+
 ### 5.1 补齐自定义 Ingress 路径
 
-0.2.0 的 bkn-safe ingress 新增 `/api/safe/v1/permission-requests`。你们的
-`openbkn.changhong.com` 是在自定义 host ingress 里声明路径的，需要同步补：
+0.2.0 新增/变更的入口路径：
+
+| 路径 | 后端 | 说明 |
+| --- | --- | --- |
+| `/api/safe/v1/permission-requests` | `bkn-safe:3000` | 权限申请，**只注册了 POST**；GET 404 正常 |
+| `/api/studio` | `bkn-sample-studio:8080` | 样例服务前缀；根路径 404 是后端行为 |
+| `/install-status` | `install-status:80` | 运维页 HTML |
+| `/install-status.json` | `install-status:80` | 需管理员 Token |
+| `/install-status.pods.json` | `install-status:80` | 需管理员 Token |
+| `/install-status.workloads.json` | `install-status:80` | 需管理员 Token |
+| `/install-status.events.json` | `install-status:80` | 需管理员 Token |
+| `/install-status/logs` | `install-status:80` | 需管理员 Token |
+
+`bkn-sample-studio`、`install-status`、`agent-observability` 的 chart ingress
+都是**无 host** 的；本次实测 `bkn-sample-studio`、`agent-observability` 的
+class 已是 `nginx-hw-public`，`install-status` 则使用不存在的 `class-443`。
+因此域名入口必须在自定义 ingress 里声明这些路径，不能依赖这些 hostless
+ingress。
+
+在 `/root/openbkn-entry-tls.yaml` 的
+`hw-public-openbkn.changhong.com-443` 的 `http.paths` 中补齐：
 
 ```yaml
           - path: /api/safe/v1/permission-requests
             pathType: ImplementationSpecific
             backend: { service: { name: bkn-safe, port: { number: 3000 } } }
+
+          - path: /api/studio
+            pathType: ImplementationSpecific
+            backend: { service: { name: bkn-sample-studio, port: { number: 8080 } } }
+
+          - path: /install-status
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
+
+          - path: /install-status.json
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
+
+          - path: /install-status.pods.json
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
+
+          - path: /install-status.workloads.json
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
+
+          - path: /install-status.events.json
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
+
+          - path: /install-status/logs
+            pathType: Exact
+            backend: { service: { name: install-status, port: { number: 80 } } }
 ```
 
-编辑 `/root/openbkn-entry-tls.yaml` 后 `kubectl apply -f`。再用 live/manual diff 确认：
+> **重要**：`kubectl apply -f` 会删除 live ingress 里有、但这个文件里没有的
+> 路径。0.2.0 首次升级时，文件里只补了新路径，apply 把原来 live 的 4 条
+> `/install-status*` 基础路径删掉了，导致页面 404。补完先在文件里确认：
+
+```bash
+grep -n '/install-status' /root/openbkn-entry-tls.yaml
+```
+
+> 预期 6 条：`/install-status`、`.json`、`.pods.json`、`.workloads.json`、
+> `.events.json`、`/logs`。
+
+编辑后：
+
+```bash
+kubectl apply -f /root/openbkn-entry-tls.yaml
+```
+
+验证：
+
+```bash
+for p in /install-status /install-status.json /install-status.pods.json \
+         /install-status.workloads.json /install-status.events.json /install-status/logs; do
+  curl -sk -o /dev/null -w "$p -> %{http_code}\n" "https://openbkn.changhong.com$p"
+done
+
+curl -sk -X POST -o /dev/null -w 'POST permission-requests -> %{http_code}\n' \
+  https://openbkn.changhong.com/api/safe/v1/permission-requests
+```
+
+预期：`/install-status` 为 200，其余 install-status JSON/日志为 401；
+`POST permission-requests` 为 401/400。`GET permission-requests` 返回 404
+是正常的，因为 `bkn-safe` 只注册了 POST。
+
+再用 live/manual diff 确认没有漏路径。注意 `/studio` 和 `/` 在
+`hw-public-openbkn.changhong.com-443-studio` 那份里，不要在 API ingress 里重复：
 
 ```bash
 kubectl -n openbkn get ingress -o jsonpath='{range .items[*]}{range .spec.rules[*].http.paths[*]}{.path}{" -> "}{.backend.service.name}{":"}{.backend.service.port.number}{"\n"}{end}{end}' | sort -u > /tmp/live.txt
-kubectl -n openbkn get ingress hw-public-openbkn.changhong.com-443 -o jsonpath='{range .spec.rules[*].http.paths[*]}{.path}{" -> "}{.backend.service.name}{":"}{.backend.service.port.number}{"\n"}{end}' | sort -u > /tmp/mine.txt
+kubectl -n openbkn get ingress hw-public-openbkn.changhong.com-443 hw-public-openbkn.changhong.com-443-studio -o jsonpath='{range .items[*]}{range .spec.rules[*].http.paths[*]}{.path}{" -> "}{.backend.service.name}{":"}{.backend.service.port.number}{"\n"}{end}{end}' | sort -u > /tmp/mine.txt
 diff /tmp/live.txt /tmp/mine.txt
 ```
 
-另外检查新出现的 `bkn-sample-studio` / `agent-observability` ingress 是否用了
-`class-443`；是的话 patch 成 `nginx-hw-public` 或补进自定义 ingress。
+`install-status` 的 `class-443` ingress 保持原样即可：集群只有
+`nginx-hw-public` 这个 IngressClass，`class-443` 没有控制器接管。
 
 ### 5.2 回填被 Helm 覆盖的手工补丁
+
+先检查是否还在；如果在，跳过 patch：
+
+```bash
+for d in mf-model-manager mf-model-api; do
+  kubectl -n openbkn get deploy "$d" \
+    -o jsonpath='{.spec.template.spec.hostAliases}{"\n"}'
+done
+```
+
+不在时再回填：
 
 ```bash
 for d in mf-model-manager mf-model-api; do
@@ -568,6 +896,10 @@ kubectl -n openbkn get networkpolicy sandbox-executor-egress-site
 kubectl -n openbkn get ingress | grep hw-public-openbkn
 ```
 
+> **2026-12-13 实测**：两个 `mf-*` 的 `hostAliases` 升级后仍在
+> （`202.98.157.177 -> ucs.changhong.com`），无需 patch；两个 Secret、
+> NetworkPolicy 和两份 ingress 也都保留。
+
 ### 5.3 Kafka / Evidence / Audit
 
 ```bash
@@ -582,6 +914,21 @@ kubectl -n openbkn logs deploy/agent-observability --tail=200 | \
 验证一次真实操作产生 Audit/Evidence，并在 Studio 的 Trace/审计页面能看到新记录；
 只返回空 200 不算通过。
 
+> `agent-observability` 日志里会周期性出现
+> `record integrity materialization batch incomplete ... failed-call target context unavailable`。
+> 这是 0.1.5 历史失败回执缺少目标上下文、0.2.0 不补造事实导致的**固定积压**；
+> 同一批 `int_` 哈希会循环出现，不是新的 Kafka/Evidence/Audit 故障。不要删除
+> `bkn_trace_record_integrity_retries` 里的行。过滤已知噪音：
+>
+> ```bash
+> kubectl -n openbkn logs deploy/agent-observability --since=10m --tail=500 \
+>   | grep -iE 'kafka|evidence|audit|error' \
+>   | grep -vE 'record integrity|failed-call target context|i18n runtime fallback' || true
+> ```
+
+> **2026-12-13 实测**：修改知识网络描述后，Studio 审计页面出现新记录，
+> 上述过滤命令无输出；两个 Kafka topic 均为 `LogAppendTime`。
+
 ### 5.4 功能冒烟
 
 - 登录 → Studio 首页 → 权限申请页面（新路径）。
@@ -591,6 +938,9 @@ kubectl -n openbkn logs deploy/agent-observability --tail=200 | \
 - 技能/文件上传（OSS 默认存储）。
 - 如使用 sandbox / Function：执行一次，确认 REST gateway 正常。
 - 样例服务：如需使用，确认 `bkn-sample-studio` 能扫描/安装样例。
+
+> **2026-12-13 实测**：以上冒烟全部通过。`/api/studio` 的根路径本身返回 404，
+> 是 `bkn-sample-studio` 后端没有根路由；UI 走 `/api/studio/...` 子路径正常。
 
 ### 5.5 CLI 版本
 
@@ -636,11 +986,21 @@ openbkn --version
    外置 Kafka 生成密码。
 5. **历史数据不转换**：0.1.5 的历史日志/Trace/Evidence 在 0.2.0 不可见；如果
    以后需要，必须另做兼容方案。
-6. **没有默认 StorageClass**：检查 `bkn-sample-studio` 是否产生 PVC；若 Pending，
-   先停升级并处理。
+6. **没有默认 StorageClass**：`bkn-sample-studio` 会建 1Gi PVC；已按 3.9 预建
+   `bkn-sample-studio-state-pv`。0.2.1 的 `bkn-project` 同样要先处理。
 7. **自定义 Ingress**：新路径漏加会 404；装完必须跑 live/manual diff。
 8. **手工补丁被覆盖**：`hostAliases` 等不在 `my-config.yaml` 里的值，升级后必须回填。
 9. **Vega / bkn-agent 单副本**：升级期间有服务空窗；窗口内不要并发跑任务。
+10. **外部 MariaDB 授权**：`bkn_trace` / `bkn_audit` 需要管理员预建并授权；
+    安装器只校验 DSN，缺 `bkn_audit` 会让 `agent-observability` CrashLoop
+    （见 3.10）。
+11. **master1 Python 3.6**：安装器脚本用了 3.7+ 的 `capture_output` / `text`；
+    首次安装前按 3.11 打本地补丁。
+12. **`kn_proxy_outbox` 停服状态**：用 `--rm` 容器 apply 时必须把宿主目录挂到
+    `/tmp`，否则失败重跑可能把 `bkn-backend` 原始副本数记成 0（见 4.5）。
+13. **证书与 Ingress 文件同步**：`changhong.com` 证书轮换和 install-status
+    路径都必须同时更新 Secret / `/root/openbkn-entry-tls.yaml`；`kubectl apply`
+    会删除文件里没有的 live 路径（见 5.0、5.1）。
 
 ---
 
