@@ -6,8 +6,9 @@
 #
 # 用法（master1 上）：
 #   scp help/zh/manual/upgrade-0.2.0-preflight.sh master1:/root/
-#   ssh master1 'KAFKA_ADMIN_IMAGE=<带 kafka-topics.sh 的镜像> \
+#   ssh master1 'OPENBKN_TRACE_KAFKA_ADMIN_IMAGE=<带 kafka-topics.sh 的镜像> \
 #     bash /root/upgrade-0.2.0-preflight.sh 2>&1 | tee /tmp/bkn-0.2.0-preflight.txt'
+#   也接受 KAFKA_ADMIN_IMAGE；两者等价。sudo 场景用 sudo env ... 或 sudo -E。
 #
 # 数据库检查会提示输入 MariaDB 口令（不回显）；也可预先 export BKN_DB_PASSWORD。
 # 非交互执行且未提供 BKN_DB_PASSWORD 时，跳过数据库检查。
@@ -18,7 +19,7 @@ CFG="/opt/bkn-foundry/my-config.yaml"
 DEPLOY_020="/opt/bkn-foundry/deploy-0.2.0"
 CHARTS_DIR="/opt/bkn-charts"
 NS="openbkn"
-KAFKA_ADMIN_IMAGE="${KAFKA_ADMIN_IMAGE:-}"
+KAFKA_ADMIN_IMAGE="${KAFKA_ADMIN_IMAGE:-${OPENBKN_TRACE_KAFKA_ADMIN_IMAGE:-}}"
 FAIL=0
 WARN=0
 
@@ -44,9 +45,9 @@ mq_section="$(cfg_section mq)"
 rds_section="$(cfg_section rds)"
 redis_section="$(cfg_section redis)"
 
-mq_user="$(printf '%s\n' "$mq_section" | awk '/^      username:/{print $2; exit}')"
+mq_user="$(printf '%s\n' "$mq_section" | awk '/^      username:/{print $2; exit}' | strip_quotes)"
 mq_password="$(printf '%s\n' "$mq_section" | awk '/^      password:/{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' | strip_quotes)"
-mq_mechanism="$(printf '%s\n' "$mq_section" | awk '/^      mechanism:/{print $2; exit}')"
+mq_mechanism="$(printf '%s\n' "$mq_section" | awk '/^      mechanism:/{print $2; exit}' | strip_quotes)"
 mq_host="$(printf '%s\n' "$mq_section" | awk '/^    mqHost:/{print $2; exit}' | strip_quotes)"
 mq_port="$(printf '%s\n' "$mq_section" | awk '/^    mqPort:/{print $2; exit}')"
 rds_host="$(printf '%s\n' "$rds_section" | awk '/^    host:/{print $2; exit}' | strip_quotes)"
@@ -54,6 +55,13 @@ rds_port="$(printf '%s\n' "$rds_section" | awk '/^    port:/{print $2; exit}')"
 rds_user="$(printf '%s\n' "$rds_section" | awk '/^    user:/{print $2; exit}' | strip_quotes)"
 rds_db="$(printf '%s\n' "$rds_section" | awk '/^    database:/{print $2; exit}' | strip_quotes)"
 redis_user="$(printf '%s\n' "$redis_section" | awk '/^      username:/{print $2; exit}' | strip_quotes)"
+
+# 0.2.0 安装器的 Kafka Admin Job 默认镜像：image.registry + bitnami/kafka:3.9.0-debian-12-r10
+image_registry="$(awk '/^image:/{f=1} f&&/^  registry:/{print $2; exit}' "$CFG" 2>/dev/null | strip_quotes)"
+KAFKA_ADMIN_IMAGE="${KAFKA_ADMIN_IMAGE:-}"
+if [[ -z "$KAFKA_ADMIN_IMAGE" && -n "$image_registry" ]]; then
+  KAFKA_ADMIN_IMAGE="${image_registry%/}/bitnami/kafka:3.9.0-debian-12-r10"
+fi
 
 # ---------------------------------------------------------------- 1 主机
 hr "1. 主机"
@@ -80,12 +88,13 @@ else
   warn "bkn-migrate:0.1.5 不存在；按 0.1.5 runbook P1.3 重建"
 fi
 echo "-- Kafka Admin 镜像 --"
+echo "  resolved image: ${KAFKA_ADMIN_IMAGE:-<none>}"
 if [[ -z "$KAFKA_ADMIN_IMAGE" ]]; then
-  warn "未设置 KAFKA_ADMIN_IMAGE；安装器和本脚本的 topic 检查都需要它"
+  warn "未设置 KAFKA_ADMIN_IMAGE，且配置里没有 image.registry；无法推断安装器默认镜像"
 elif docker image inspect "$KAFKA_ADMIN_IMAGE" >/dev/null 2>&1; then
-  pass "KAFKA_ADMIN_IMAGE 本机存在: $KAFKA_ADMIN_IMAGE"
+  pass "Kafka Admin 镜像本机存在: $KAFKA_ADMIN_IMAGE"
 else
-  warn "本机没有 KAFKA_ADMIN_IMAGE=$KAFKA_ADMIN_IMAGE；确认节点能拉取"
+  warn "本机没有 $KAFKA_ADMIN_IMAGE；确认可调度节点能拉取（安装器 Job 会用它）"
 fi
 
 # ---------------------------------------------------------------- 3 部署根
@@ -100,10 +109,25 @@ else
 fi
 echo "-- 配置内容（口令已脱敏）--"
 if [[ -f "$CFG" ]]; then
-  sed -E 's/(^[[:space:]]*[A-Za-z0-9_.-]*([Pp]assword|[Ss]ecret|[Tt]oken)[A-Za-z0-9_.-]*[[:space:]]*:).*/\1 <REDACTED>/' "$CFG"
+  awk '
+    {
+      line = $0
+      if (match(line, /^[[:space:]]*[A-Za-z0-9_.-]*([Pp]assword|[Ss]ecret|[Tt]oken)[A-Za-z0-9_.-]*[[:space:]]*:/)) {
+        rest = substr(line, RLENGTH + 1)
+        sub(/^[[:space:]]+/, "", rest)
+        tmp = rest
+        gsub(/["\047]/, "", tmp)          # 去掉引号后再判断是否为空
+        sub(/[[:space:]]+$/, "", tmp)
+        if (tmp != "") {
+          sub(/:[[:space:]]*.*/, ": <REDACTED>", line)
+        }
+      }
+      print line
+    }
+  ' "$CFG"
 fi
 echo "-- MQ 凭据存在性（不打印值）--"
-[[ "$mq_user" == "kafkauser" || -n "$mq_user" ]] && pass "mq.username = ${mq_user:-<empty>}" || warn "mq.username 未解析到"
+[[ -n "$mq_user" ]] && pass "mq.username = ${mq_user}" || warn "mq.username 未解析到"
 [[ -n "$mq_password" ]] && pass "mq.password 非空" || warn "mq.password 为空或未解析到"
 echo "  mq.mechanism = ${mq_mechanism:-<empty>}"
 echo "  mq.host:port = ${mq_host:-<empty>}:${mq_port:-<empty>}"
@@ -230,20 +254,24 @@ hr "8. Kafka topic"
 bootstrap="${mq_host}:${mq_port}"
 echo "  bootstrap = $bootstrap"
 if [[ -z "$KAFKA_ADMIN_IMAGE" ]]; then
-  warn "未设置 KAFKA_ADMIN_IMAGE，跳过 topic 检查"
+  warn "没有可用的 Kafka Admin 镜像，跳过 topic 检查"
 elif ! docker image inspect "$KAFKA_ADMIN_IMAGE" >/dev/null 2>&1; then
   warn "本机没有 $KAFKA_ADMIN_IMAGE，跳过 topic 检查"
+elif [[ -z "$mq_user" ]]; then
+  warn "mq.username 未解析到，跳过 topic 检查"
 elif [[ -z "$mq_password" ]]; then
   warn "mq.password 未解析到，跳过 topic 检查"
 else
   kafka_props="$(mktemp)"
   chmod 600 "$kafka_props"
   trap 'rm -f "$kafka_props"' EXIT
-  cat > "$kafka_props" <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=${mq_mechanism:-PLAIN}
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="${mq_user:-kafkauser}" password="${mq_password}";
-EOF
+  # 用 printf 逐行写，避免 heredoc 展开把口令里的 $ / \ / ` 吃掉
+  {
+    printf '%s\n' 'security.protocol=SASL_PLAINTEXT'
+    printf 'sasl.mechanism=%s\n' "${mq_mechanism:-PLAIN}"
+    printf 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="%s" password="%s";\n' \
+      "$mq_user" "$mq_password"
+  } > "$kafka_props"
 
   for topic in openbkn.evidence.v1 openbkn.audit.v1; do
     echo "----- $topic"
@@ -252,19 +280,29 @@ EOF
         kafka-topics.sh --bootstrap-server "$bootstrap" \
           --command-config /tmp/client.properties --describe --topic "$topic" \
           >/tmp/kafka-describe.out 2>&1; then
-      if docker run --rm --network host -v "$kafka_props":/tmp/client.properties:ro \
+      cfg_out="$(docker run --rm --network host -v "$kafka_props":/tmp/client.properties:ro \
           "$KAFKA_ADMIN_IMAGE" \
           kafka-configs.sh --bootstrap-server "$bootstrap" \
             --command-config /tmp/client.properties \
-            --describe --entity-type topics --entity-name "$topic" 2>&1 \
-          | grep -q 'message.timestamp.type=LogAppendTime'; then
+            --describe --entity-type topics --entity-name "$topic" 2>&1)"
+      if grep -q 'message.timestamp.type=LogAppendTime' <<<"$cfg_out"; then
         pass "$topic 存在且 LogAppendTime"
+      elif grep -qiE 'authorization|authentication|exception' <<<"$cfg_out"; then
+        fail "$topic 无权 DescribeConfigs；检查 $mq_user 的 ACL"
+        grep -iE 'authorization|authentication|exception' <<<"$cfg_out" | head -5
       else
-        fail "$topic 存在但时间戳类型不是 LogAppendTime（安装器会停止）"
+        fail "$topic 的 topic 级配置里没有 message.timestamp.type=LogAppendTime；若依赖 broker 默认值，以安装器的有效配置检查为准"
+        grep -iE 'message.timestamp.type|config' <<<"$cfg_out" | head -5
       fi
     else
-      warn "$topic 不存在或无权 describe（安装器可尝试创建；需 CreateTopics 权限）"
-      sed -n '1,3p' /tmp/kafka-describe.out
+      if grep -qiE 'does not exist|unknown topic|UnknownTopicOrPartition' /tmp/kafka-describe.out; then
+        warn "$topic 不存在（安装器可尝试创建；需 CreateTopics 权限）"
+      elif grep -qiE 'authorization|authentication|SaslAuthentication|TopicAuthorization' /tmp/kafka-describe.out; then
+        fail "$topic describe 被拒绝（认证/授权失败）；检查 username/password 与 ACL"
+      else
+        warn "$topic 不存在或无权 describe（安装器可尝试创建；需 CreateTopics 权限）"
+      fi
+      grep -iE 'error|exception|authoriz|does not exist|unknown topic' /tmp/kafka-describe.out | head -8
     fi
   done
   rm -f "$kafka_props"
@@ -295,8 +333,11 @@ else
     db_exec() { echo "no mysql client"; }
   fi
 
-  echo "-- 迁移账本（最新各服务版本）--"
-  db_exec "SELECT f_service_name, f_version, f_status FROM deploy.t_schema_migration_task ORDER BY f_service_name;" | head -40
+  echo "-- 迁移账本（每服务最新版本；task 表没有 f_version/f_status）--"
+  db_exec "SELECT f_service_name, f_installed_version, f_target_version, f_script_file_name FROM deploy.t_schema_migration_task ORDER BY f_service_name;" | head -40
+
+  echo "-- 最近迁移历史（history 表才有 f_version/f_status）--"
+  db_exec "SELECT f_service_name, f_version, f_status, f_script_file_name, f_create_time FROM deploy.t_schema_migration_history ORDER BY f_id DESC LIMIT 50;" | head -60
 
   echo "-- 旧 Evidence outbox 存量（本次不迁移，仅留档）--"
   db_exec "SELECT COUNT(*) AS bkn_backend_trace_outbox FROM openbkn.bkn_backend_trace_outbox;" | head -5

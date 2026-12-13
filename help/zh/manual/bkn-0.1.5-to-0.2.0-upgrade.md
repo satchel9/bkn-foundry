@@ -29,7 +29,7 @@
 | MariaDB / OpenSearch / Kafka / Redis | 外置：`10.67.51.9:3306` / `10.67.51.9:9200` / `10.67.51.8:9092` / `10.67.51.9:6379` |
 | StorageClass | 无默认 SC；只有手工静态 PV 的 `bkn-safe-postgres-data` |
 | `bkn-trace-evidence-kafka` Secret | **缺失**，升级前必须创建 |
-| Kafka Admin 镜像 | 未确认；跳过数据服务安装时 `KAFKA_IMAGE` 可能为空，必须显式设置 |
+| Kafka Admin 镜像 | 安装器默认按 `image.registry` 拼出 `bitnami/kafka:3.9.0-debian-12-r10`；建议显式设置 `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 并预拉 |
 | OpenSearch snapshot repository | 空（本次不备份，跳过） |
 | master1 Python | 3.6.8（不能跑需要 3.10+ 的工具；本 runbook 用容器） |
 | `/var/lib/docker` 可用空间 | 177G，充足 |
@@ -57,8 +57,21 @@
 > 一键只读预检：`help/zh/manual/upgrade-0.2.0-preflight.sh`。它只做
 > `kubectl get` / `helm history` / Kafka `--describe` / 只读 SQL，不创建
 > Secret 或 topic、不改任何对象、不打印口令。用法见脚本头注释。
+>
+> 2026-12-13 在本集群的基线：FAIL=4（`deploy-0.2.0`、0.2.0 manifest、
+> `kn_proxy_outbox`、`bkn-trace-evidence-kafka` 缺失，都是第 3 节要补的准备工作），
+> WARN=5（K8s 1.23、chart manifest、`permission-requests` ingress、两个 Kafka
+> topic 缺失）。补齐第 3 节后重跑，目标 FAIL=0；DB 基线为 0.1.5 schema，
+> outbox 存量 11,440 / 421，Vega 运行中任务 0。
 
 ### 2.1 Kafka（本跳最大的外部依赖）
+
+> **Kafka Admin 镜像不是 broker。** 0.2.0 安装器会起一个一次性 Kubernetes
+> Job，用镜像里的 `kafka-topics.sh` / `kafka-configs.sh` 连接你的外置 Kafka，
+> 创建或校验 topic。外置 Kafka 没有可复用的内置 broker 镜像；安装器默认把
+> `image.registry` + `bitnami/kafka:3.9.0-debian-12-r10` 拼成镜像地址。
+> 推荐显式设置 `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 指向已预拉的同一镜像，
+> 避免窗口内从意外 registry 拉取。
 
 ```bash
 # Secret 是否存在；不存在则第 3.4 步创建
@@ -67,7 +80,8 @@ kubectl -n openbkn get secret bkn-trace-evidence-kafka -o yaml 2>/dev/null \
 
 # 两个 topic 是否存在、时间戳类型是否为 LogAppendTime
 # 用带 kafka-topics.sh 的镜像，按附录 A 执行 describe
-# 若 topic 不存在：确认 kafkauser 有 CreateTopics 权限，或由 Kafka 管理员预建
+# 若 topic 不存在：确认 depServices.mq.auth.username（本环境为 kafka）有
+#   CreateTopics 权限，或由 Kafka 管理员预建
 # 若已存在但 message.timestamp.type=CreateTime：
 #   测试环境可 --alter 改为 LogAppendTime（只影响新消息）
 ```
@@ -76,7 +90,8 @@ kubectl -n openbkn get secret bkn-trace-evidence-kafka -o yaml 2>/dev/null \
 
 - `openbkn.evidence.v1`、`openbkn.audit.v1` 存在或可创建。
 - `message.timestamp.type=LogAppendTime`；已有 CreateTime topic 安装器会直接停止。
-- `kafkauser` 的 SASL PLAIN 凭据可用；有 DescribeConfigs / AlterConfigs（或让管理员预建）。
+- `depServices.mq.auth.username`（本环境为 `kafka`）的 SASL PLAIN 凭据可用；
+  有 DescribeConfigs / AlterConfigs（或让管理员预建）。
 - 准备一个带 `kafka-topics.sh` 的镜像，预拉到可调度节点，作为
   `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE`。安装器的 Kafka Admin Job 会用它检查/创建 topic。
 
@@ -150,6 +165,19 @@ ls release-manifests/0.2.0/openbkn.yaml
 ls scripts/upgrades/0.2.0/             # 期望有 kn_proxy_outbox 和 historical_trace_data
 ```
 
+若 master1 没有 `git`（预检输出 `git -> MISSING`），改用 tarball：
+
+```bash
+cd /opt/bkn-foundry
+curl -fL -o /tmp/openbkn-deploy-v0.2.0.tar.gz \
+  https://github.com/openbkn-ai/openbkn-deploy/archive/refs/tags/v0.2.0.tar.gz
+tar xzf /tmp/openbkn-deploy-v0.2.0.tar.gz -C /opt/bkn-foundry
+mv /opt/bkn-foundry/openbkn-deploy-0.2.0 /opt/bkn-foundry/deploy-0.2.0
+
+ls /opt/bkn-foundry/deploy-0.2.0/release-manifests/0.2.0/openbkn.yaml
+ls /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/
+```
+
 ### 3.3 确认 `kn_proxy_outbox` 工具可用
 
 ```bash
@@ -163,14 +191,15 @@ ls -la /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox/
 ### 3.4 创建 Kafka 凭据 Secret
 
 > **这不是“新的 Kafka 密码”。** 0.1.5 的 Kafka 凭据已经写在
-> `my-config.yaml` → `depServices.mq.auth`（用户名 `kafkauser` + 密码），安装器
-> 把它注入用 Kafka 的服务。0.1.5 的 Trace/Evidence 走 HTTP ingest token，所以当时
-> 没有 `bkn-trace-evidence-kafka` 这个 Secret。
+> `my-config.yaml` → `depServices.mq.auth`（用户名 + 密码；本环境用户名是
+> `kafka`），安装器把它注入用 Kafka 的服务。0.1.5 的 Trace/Evidence 走 HTTP
+> ingest token，所以当时没有 `bkn-trace-evidence-kafka` 这个 Secret。
 >
 > 0.2.0 把 Trace/Evidence/Audit 改成 Kafka 后，安装器要求 `openbkn` namespace
 > 里有一个含 `username` / `password` 的 Secret（默认名
 > `bkn-trace-evidence-kafka`）。外置 Kafka 没有内置的 `resource/kafka-sasl` 源
-> Secret 可复制，所以必须手工创建，密码填现有的 `kafkauser` 密码。
+> Secret 可复制，所以必须手工创建，用户名/密码填 `depServices.mq.auth` 里的
+> 现有值（本环境用户名为 `kafka`）。
 >
 > 不打印密码地确认配置里有这个值：
 >
@@ -185,13 +214,14 @@ ls -la /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox/
 > ' /opt/bkn-foundry/my-config.yaml
 > ```
 >
-> 预期输出 `mq.username = kafkauser` 和 `mq.password set: 1`。
+> 预期输出 `mq.username = kafka`（以你的配置为准）和 `mq.password set: 1`。
 
 ```bash
-read -rsp 'Kafka 口令（kafkauser）: ' KAFKA_PW; echo
+MQ_USER='kafka'   # 以 my-config.yaml 的 depServices.mq.auth.username 为准
+read -rsp "Kafka 口令（$MQ_USER）: " KAFKA_PW; echo
 
 kubectl -n openbkn create secret generic bkn-trace-evidence-kafka \
-  --from-literal=username='kafkauser' \
+  --from-literal=username="$MQ_USER" \
   --from-literal=password="$KAFKA_PW"
 
 kubectl -n openbkn get secret bkn-trace-evidence-kafka \
@@ -314,6 +344,10 @@ OPENBKN_TRACE_TOPIC_REPLICATION_FACTOR=1 \
     --access_address=https://openbkn.changhong.com \
     2>&1 | tee "$W/upgrade-$(date +%Y%m%d-%H%M%S).log"
 ```
+
+> `KAFKA_ADMIN_IMAGE` 不设置时，安装器会按 `image.registry` 使用默认的
+> `bitnami/kafka:3.9.0-debian-12-r10`。建议显式设置并预拉，避免维护窗口内从
+> 意外 registry 拉取。
 
 注意：
 
@@ -539,7 +573,8 @@ openbkn --version
 ```properties
 security.protocol=SASL_PLAINTEXT
 sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="kafkauser" password="<KAFKA_PASSWORD>";
+# username 取 my-config.yaml 的 depServices.mq.auth.username（本环境为 kafka）
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="kafka" password="<KAFKA_PASSWORD>";
 ```
 
 ```bash
