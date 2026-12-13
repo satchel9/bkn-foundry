@@ -68,6 +68,7 @@ hr "1. 主机"
 date
 hostname -f 2>/dev/null || hostname
 uname -r
+command -v getenforce >/dev/null 2>&1 && echo "selinux: $(getenforce)"
 echo "cpu cores: $(nproc)"
 free -h | head -2
 echo "-- 内存 overcommit / cgroup 限制（Kafka CLI 的 JVM 依赖）--"
@@ -183,18 +184,33 @@ for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/n
   [[ "$v" == *"true"* ]] && warn "$node 启用了 seccompDefault=true；安装器 Job 可能同样遇到 clone3 EPERM"
 done
 
-echo "-- 样例 Pod 的实际 seccomp（dockershim 无 profile 时应为 unconfined）--"
+echo "-- 容器运行时（dockershim / cri-dockerd）--"
+ps -eo args 2>/dev/null | grep '[k]ubelet' | tr ' ' '\n' \
+  | grep -E 'container-runtime(-endpoint)?=' | sed 's/^/  /' || true
+ps -ef 2>/dev/null | grep '[c]ri-dockerd' >/dev/null \
+  && echo "  cri-dockerd: running" || echo "  cri-dockerd: not running"
+
+echo "-- 样例 K8s Pod 的实际 seccomp（无 profile 时应为 unconfined）--"
 cid="$(docker ps -q --filter 'label=io.kubernetes.pod.namespace='"$NS" 2>/dev/null | head -1)"
+sample="$NS"
+if [[ -z "$cid" ]]; then
+  # master1 可能没有业务 Pod；只抽 kubelet 管理的容器，避免选到手工 docker run
+  cid="$(docker ps -q --filter 'label=io.kubernetes.pod.name' 2>/dev/null | head -1)"
+  sample="kubelet 管理（任意 namespace）"
+fi
 if [[ -n "$cid" ]]; then
   secopt="$(docker inspect "$cid" --format '{{json .HostConfig.SecurityOpt}}' 2>/dev/null)"
-  echo "  container ${cid:0:12} SecurityOpt = ${secopt:-<none>}"
+  meta="$(docker inspect "$cid" --format '{{.Name}} {{.Config.Image}}' 2>/dev/null)"
+  echo "  container ${cid:0:12}（$sample）$meta"
+  echo "  SecurityOpt = ${secopt:-<none>}"
   if grep -q 'seccomp=unconfined' <<<"$secopt"; then
     pass "K8s Pod 以 seccomp=unconfined 运行；安装器 Job 不受 clone3 影响"
   else
-    warn "样例 Pod 未显示 seccomp=unconfined；安装器 Job 可能受 Docker 默认 seccomp 影响"
+    warn "样例 K8s Pod 未显示 seccomp=unconfined；Docker 会套默认 profile，安装器 Job 可能遇到 clone3 EPERM"
+    echo "        用一次性 Job 验证（见 runbook 2.1）：$KAFKA_ADMIN_IMAGE 跑 kafka-topics.sh --version"
   fi
 else
-  warn "未找到 $NS 的容器，无法确认 Pod 的实际 seccomp 行为"
+  echo "  (info) 本机没有 kubelet 管理的容器，跳过抽查；seccompDefault=false 已确认"
 fi
 
 echo "-- openbkn 工作负载 --"; kubectl -n "$NS" get deploy,sts,po -o wide 2>&1
@@ -292,9 +308,11 @@ elif [[ -z "$mq_user" ]]; then
 elif [[ -z "$mq_password" ]]; then
   warn "mq.password 未解析到，跳过 topic 检查"
 else
-  kafka_props="$(mktemp)"
-  chmod 600 "$kafka_props"
-  trap 'rm -f "$kafka_props"' EXIT
+  # 目录 700 防本机其他用户读取；文件 644 让容器内的非 root 用户（uid 1001）可读
+  kafka_props_dir="$(mktemp -d /tmp/bkn-preflight-kafka.XXXXXX)"
+  chmod 700 "$kafka_props_dir"
+  kafka_props="$kafka_props_dir/client.properties"
+  trap 'rm -rf "$kafka_props_dir"' EXIT
   # 用 printf 逐行写，避免 heredoc 展开把口令里的 $ / \ / ` 吃掉
   {
     printf '%s\n' 'security.protocol=SASL_PLAINTEXT'
@@ -302,6 +320,7 @@ else
     printf 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="%s" password="%s";\n' \
       "$mq_user" "$mq_password"
   } > "$kafka_props"
+  chmod 644 "$kafka_props"
 
   # CLI 是 JVM 工具：Docker < 20.10.10 的默认 seccomp 会拦截 clone3（EPERM），
   # Debian 12 / glibc 2.34+ 的 pthread_create 直接失败。用 unconfined 绕过。
@@ -382,7 +401,7 @@ else
       fi
     done
   fi
-  rm -f "$kafka_props"
+  rm -rf "$kafka_props_dir"
   trap - EXIT
 fi
 

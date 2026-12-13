@@ -30,6 +30,7 @@
 | StorageClass | 无默认 SC；只有手工静态 PV 的 `bkn-safe-postgres-data` |
 | `bkn-trace-evidence-kafka` Secret | **缺失**，升级前必须创建 |
 | Kafka Admin 镜像 | 安装器默认按 `image.registry` 拼出 `bitnami/kafka:3.9.0-debian-12-r10`；建议显式设置 `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 并预拉 |
+| Kafka topics | `openbkn.evidence.v1`、`openbkn.audit.v1` 已创建，均确认 `message.timestamp.type=LogAppendTime`（2026-12-13） |
 | OpenSearch snapshot repository | 空（本次不备份，跳过） |
 | master1 Python | 3.6.8（不能跑需要 3.10+ 的工具；本 runbook 用容器） |
 | `/var/lib/docker` 可用空间 | 177G，充足 |
@@ -58,12 +59,12 @@
 > `kubectl get` / `helm history` / Kafka `--describe` / 只读 SQL，不创建
 > Secret 或 topic、不改任何对象、不打印口令。用法见脚本头注释。
 >
-> 2026-12-13 在本集群的基线：FAIL=4（`deploy-0.2.0`、0.2.0 manifest、
+> 2026-12-13 在本集群的基线：初始 FAIL=4（`deploy-0.2.0`、0.2.0 manifest、
 > `kn_proxy_outbox`、`bkn-trace-evidence-kafka` 缺失，都是第 3 节要补的准备工作），
-> WARN=5（K8s 1.23、chart manifest、`permission-requests` ingress、两个 Kafka
-> topic）。注意：Kafka 那两条 WARN 实际是宿主机 Docker 的 seccomp 拦截 `clone3`
-> 导致 Kafka CLI 的 JVM 起不来，不是 topic 不存在，见 2.1。补齐第 3 节后重跑，
-> 目标 FAIL=0；DB 基线为 0.1.5 schema，outbox 存量 11,440 / 421，Vega 运行中任务 0。
+> WARN 主要是 K8s 1.23、chart manifest、`permission-requests` ingress。Kafka
+> 两个 topic 已于当天创建并确认 `LogAppendTime`；宿主机 `docker run` 需要
+> `--security-opt seccomp=unconfined`（见 2.1）。补齐第 3 节后重跑，目标 FAIL=0；
+> DB 基线为 0.1.5 schema，outbox 存量 11,440 / 421，Vega 运行中任务 0。
 
 ### 2.1 Kafka（本跳最大的外部依赖）
 
@@ -88,19 +89,52 @@
 > 创建 GC 线程。Docker 20.10.10 起把 `clone3` 改为返回 ENOSYS，glibc 才会回退；
 > 也可以在运行 CLI 时加 `--security-opt seccomp=unconfined` 绕过。
 >
-> **这只影响宿主机上的 `docker run` 预检/手工命令，不阻塞安装器**：安装器的
-> Kafka Admin Job 是 Kubernetes Pod，模板没有设置 `seccompProfile`，K8s 1.23
-> 默认按 unconfined 运行（除非 kubelet 启用了 `seccompDefault`；预检第 4 节会
-> 逐节点打印该值，并抽查一个 Pod 的 `SecurityOpt`，正常应为
-> `seccomp=unconfined`）。预检脚本已加
-> `--security-opt seccomp=unconfined`、小堆和 `kafka-topics.sh --version` 冒烟；
-> 手工命令见附录 A。单独验证 JVM：
+> 另一个连带问题：Kafka CLI 以镜像内的非 root 用户（uid 1001）运行。挂载的
+> `client.properties` 若是 root 所有且 600，会报
+> `java.nio.file.AccessDeniedException`。预检脚本已改用 700 的私有目录 + 644
+> 的文件；手工命令也要 `chmod 644`（父目录 700 仍能挡住本机其他用户）。
+>
+> **是否影响安装器，要看 Pod 的实际 seccomp**：安装器的 Kafka Admin Job 是
+> Kubernetes Pod，模板没有设置 `seccompProfile`；dockershim 理论上会传
+> `seccomp=unconfined`，但集群若使用 cri-dockerd 或运行时行为不同，仍可能套用
+> Docker 默认 profile。预检第 4 节会打印 kubelet 运行时、各节点
+> `seccompDefault` 和样例 Pod 的 `SecurityOpt`。若样例不是
+> `seccomp=unconfined`，用下面的一次性 Job 以安装器的真实路径验证。
+>
+> 预检脚本已加 `--security-opt seccomp=unconfined`、小堆和
+> `kafka-topics.sh --version` 冒烟；手工命令见附录 A。单独验证 JVM：
 >
 > ```bash
 > docker run --rm --security-opt seccomp=unconfined \
 >   -e KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' <KAFKA_ADMIN_IMAGE> \
 >   kafka-topics.sh --version
 > ```
+
+如果样例 Pod 的 `SecurityOpt` 不是 `seccomp=unconfined`，用一次性 Job 走安装器的
+真实路径验证（会创建并删除 `openbkn` 里的 Job，需窗口前执行）：
+
+```bash
+KAFKA_ADMIN_IMAGE='<与 OPENBKN_TRACE_KAFKA_ADMIN_IMAGE 相同的镜像>'
+JOB="kafka-admin-smoke-$(date +%s)"
+kubectl -n openbkn create job "$JOB" \
+  --image="$KAFKA_ADMIN_IMAGE" -- kafka-topics.sh --version
+kubectl -n openbkn wait --for=condition=complete "job/$JOB" --timeout=120s || true
+kubectl -n openbkn logs "job/$JOB"
+kubectl -n openbkn delete job "$JOB"
+```
+
+- 日志打印 `3.9.0`：安装器 Job 正常，按原计划升级。
+- 日志出现 `pthread_create failed (EPERM)`：安装器 Job 会失败。二选一：
+  1. 在 `deploy-0.2.0` 的两个 Job 模板里给 Pod 加
+     `securityContext.seccompProfile.type: Unconfined`
+     （`scripts/lib/trace_kafka_topic_job.py`、`scripts/lib/audit_kafka_topic_job.py`），
+     升级前留 diff；
+  2. 换一个 glibc < 2.34 的 Kafka Admin 镜像（例如 Debian 11 的
+     `bitnami/kafka`），确认其 `kafka-topics.sh` 能连 3.9 broker。
+
+> **2026-12-13 本集群验证结果：** 一次性 Job 输出 `3.9.0`，确认安装器路径
+> （Kubernetes Pod）不受 clone3 影响。宿主机上的 `docker run` 预检/手工命令
+> 仍然要加 `--security-opt seccomp=unconfined`，两者不要混淆。
 
 ```bash
 # Secret 是否存在；不存在则第 3.4 步创建
@@ -262,7 +296,9 @@ unset KAFKA_PW
 
 ### 3.5 预建 / 修正 Kafka topic
 
-按附录 A 的 `client.properties` 和命令，对两个 topic 执行：
+按附录 A 的 `client.properties` 和命令，对两个 topic 执行。文件放在
+`$W/backup`（目录已是 700）；创建后 `chmod 644`，否则容器内的非 root 用户
+（uid 1001）会报 `java.nio.file.AccessDeniedException`。
 
 ```bash
 # 不存在则创建（把 <KAFKA_ADMIN_IMAGE> 换成已预拉的镜像）
@@ -597,12 +633,43 @@ openbkn --version
 
 ## 附录 A：Kafka topic 检查/创建
 
-`client.properties`：
+从 `my-config.yaml` 读取用户名/口令生成 `client.properties`（不落屏；注意它是
+**文件**，不是目录）：
+
+```bash
+W=/var/lib/docker/bkn-upgrade-0.2.0
+CFG="$W/backup/kafka-client.properties"
+mkdir -p "$W/backup"
+chmod 700 "$W"
+[[ -d "$CFG" ]] && rmdir "$CFG" 2>/dev/null || true
+
+MQ_USER="$(awk '
+  /^depServices:/{d=1}
+  d && /^  mq:/{m=1}
+  m && /^    auth:/{a=1}
+  a && /^      username:/{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}
+' /opt/bkn-foundry/my-config.yaml | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//')"
+MQ_PW="$(awk '
+  /^depServices:/{d=1}
+  d && /^  mq:/{m=1}
+  m && /^    auth:/{a=1}
+  a && /^      password:/{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}
+' /opt/bkn-foundry/my-config.yaml | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//')"
+
+{
+  printf '%s\n' 'security.protocol=SASL_PLAINTEXT'
+  printf '%s\n' 'sasl.mechanism=PLAIN'
+  printf 'sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="%s" password="%s";\n' "$MQ_USER" "$MQ_PW"
+} > "$CFG"
+chmod 644 "$CFG"          # 容器内 uid 1001 需可读；$W 目录本身是 700
+unset MQ_PW
+```
+
+生成的文件内容对应：
 
 ```properties
 security.protocol=SASL_PLAINTEXT
 sasl.mechanism=PLAIN
-# username 取 my-config.yaml 的 depServices.mq.auth.username（本环境为 kafka）
 sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="kafka" password="<KAFKA_PASSWORD>";
 ```
 
