@@ -70,6 +70,14 @@ hostname -f 2>/dev/null || hostname
 uname -r
 echo "cpu cores: $(nproc)"
 free -h | head -2
+echo "-- 内存 overcommit / cgroup 限制（Kafka CLI 的 JVM 依赖）--"
+for f in /proc/sys/vm/overcommit_memory /proc/sys/vm/overcommit_ratio /proc/sys/vm/max_map_count; do
+  [[ -r "$f" ]] && echo "  $(basename "$f") = $(cat "$f")"
+done
+for f in /sys/fs/cgroup/memory/memory.limit_in_bytes \
+         /sys/fs/cgroup/memory/docker/memory.limit_in_bytes; do
+  [[ -r "$f" ]] && echo "  $f = $(cat "$f")"
+done
 echo "-- 磁盘 --"
 df -h / /var/lib/docker /opt 2>/dev/null
 
@@ -273,38 +281,76 @@ else
       "$mq_user" "$mq_password"
   } > "$kafka_props"
 
-  for topic in openbkn.evidence.v1 openbkn.audit.v1; do
-    echo "----- $topic"
-    if docker run --rm --network host -v "$kafka_props":/tmp/client.properties:ro \
-        "$KAFKA_ADMIN_IMAGE" \
-        kafka-topics.sh --bootstrap-server "$bootstrap" \
-          --command-config /tmp/client.properties --describe --topic "$topic" \
-          >/tmp/kafka-describe.out 2>&1; then
-      cfg_out="$(docker run --rm --network host -v "$kafka_props":/tmp/client.properties:ro \
+  # CLI 是 JVM 工具，用小组避免宿主机 overcommit/内存紧张时直接崩掉
+  kafka_heap_opts="${KAFKA_HEAP_OPTS:--Xms64m -Xmx256m}"
+  echo "  KAFKA_HEAP_OPTS = $kafka_heap_opts"
+
+  echo "-- JVM 冒烟（kafka-topics.sh --version，不连 broker）--"
+  kafka_cli_ok=1
+  if docker run --rm -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
+      "$KAFKA_ADMIN_IMAGE" kafka-topics.sh --version \
+      >/tmp/bkn-preflight-kafka-version.log 2>&1; then
+    pass "Kafka CLI 可启动：$(grep -iE '^[0-9]+\.[0-9]+' /tmp/bkn-preflight-kafka-version.log | tail -1)"
+  elif grep -qiE 'UnrecognizedOption|not a recognized option|Unknown option' \
+      /tmp/bkn-preflight-kafka-version.log; then
+    # JVM 已启动，只是该 Kafka 版本不支持 --version
+    pass "Kafka CLI 可启动（该版本不支持 --version）"
+  else
+    kafka_cli_ok=0
+    fail "Kafka CLI 的 JVM 无法启动；topic 检查已跳过。完整输出见 /tmp/bkn-preflight-kafka-version.log"
+    echo "  提示：若日志含 'insufficient memory' / 'Native memory allocation'，检查宿主机"
+    echo "        vm.overcommit_memory / cgroup 限制，或改用更小的 KAFKA_HEAP_OPTS"
+    echo "  --- 前 40 行（JVM 致命错误的原因通常在开头）---"
+    head -n 40 /tmp/bkn-preflight-kafka-version.log
+  fi
+
+  if [[ "$kafka_cli_ok" == "1" ]]; then
+    for topic in openbkn.evidence.v1 openbkn.audit.v1; do
+      echo "----- $topic"
+      desc_log="/tmp/bkn-preflight-kafka-${topic}.log"
+      cfg_log="/tmp/bkn-preflight-kafka-${topic}-config.log"
+      if docker run --rm --network host \
+          -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
+          -v "$kafka_props":/tmp/client.properties:ro \
           "$KAFKA_ADMIN_IMAGE" \
-          kafka-configs.sh --bootstrap-server "$bootstrap" \
-            --command-config /tmp/client.properties \
-            --describe --entity-type topics --entity-name "$topic" 2>&1)"
-      if grep -q 'message.timestamp.type=LogAppendTime' <<<"$cfg_out"; then
-        pass "$topic 存在且 LogAppendTime"
-      elif grep -qiE 'authorization|authentication|exception' <<<"$cfg_out"; then
-        fail "$topic 无权 DescribeConfigs；检查 $mq_user 的 ACL"
-        grep -iE 'authorization|authentication|exception' <<<"$cfg_out" | head -5
+          kafka-topics.sh --bootstrap-server "$bootstrap" \
+            --command-config /tmp/client.properties --describe --topic "$topic" \
+            >"$desc_log" 2>&1; then
+        cfg_out="$(docker run --rm --network host \
+            -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
+            -v "$kafka_props":/tmp/client.properties:ro \
+            "$KAFKA_ADMIN_IMAGE" \
+            kafka-configs.sh --bootstrap-server "$bootstrap" \
+              --command-config /tmp/client.properties \
+              --describe --entity-type topics --entity-name "$topic" 2>&1)"
+        printf '%s\n' "$cfg_out" > "$cfg_log"
+        if grep -q 'message.timestamp.type=LogAppendTime' "$cfg_log"; then
+          pass "$topic 存在且 LogAppendTime"
+        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|fatal error|SIGSEGV' "$cfg_log"; then
+          fail "$topic 检查时 Kafka CLI 的 JVM 异常退出（内存/环境问题），见 $cfg_log"
+          head -n 40 "$cfg_log"
+        elif grep -qiE 'authorization|authentication|exception' "$cfg_log"; then
+          fail "$topic 无权 DescribeConfigs；检查 $mq_user 的 ACL（$cfg_log）"
+          grep -iE 'authorization|authentication|exception' "$cfg_log" | head -5
+        else
+          fail "$topic 的 topic 级配置里没有 message.timestamp.type=LogAppendTime；若依赖 broker 默认值，以安装器的有效配置检查为准（$cfg_log）"
+          grep -iE 'message.timestamp.type|config' "$cfg_log" | head -5
+        fi
       else
-        fail "$topic 的 topic 级配置里没有 message.timestamp.type=LogAppendTime；若依赖 broker 默认值，以安装器的有效配置检查为准"
-        grep -iE 'message.timestamp.type|config' <<<"$cfg_out" | head -5
+        if grep -qiE 'does not exist|unknown topic|UnknownTopicOrPartition' "$desc_log"; then
+          warn "$topic 不存在（安装器可尝试创建；需 CreateTopics 权限）"
+        elif grep -qiE 'authorization|authentication|SaslAuthentication|TopicAuthorization' "$desc_log"; then
+          fail "$topic describe 被拒绝（认证/授权失败）；检查 username/password 与 ACL"
+        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|fatal error|SIGSEGV' "$desc_log"; then
+          fail "$topic 检查时 Kafka CLI 的 JVM 异常退出（内存/环境问题），见 $desc_log"
+        else
+          warn "$topic 不存在或无权 describe（安装器可尝试创建；需 CreateTopics 权限）"
+        fi
+        echo "  --- $desc_log（前 40 行）---"
+        head -n 40 "$desc_log"
       fi
-    else
-      if grep -qiE 'does not exist|unknown topic|UnknownTopicOrPartition' /tmp/kafka-describe.out; then
-        warn "$topic 不存在（安装器可尝试创建；需 CreateTopics 权限）"
-      elif grep -qiE 'authorization|authentication|SaslAuthentication|TopicAuthorization' /tmp/kafka-describe.out; then
-        fail "$topic describe 被拒绝（认证/授权失败）；检查 username/password 与 ACL"
-      else
-        warn "$topic 不存在或无权 describe（安装器可尝试创建；需 CreateTopics 权限）"
-      fi
-      grep -iE 'error|exception|authoriz|does not exist|unknown topic' /tmp/kafka-describe.out | head -8
-    fi
-  done
+    done
+  fi
   rm -f "$kafka_props"
   trap - EXIT
 fi
