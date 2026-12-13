@@ -175,6 +175,28 @@ if [[ -n "$server_minor" && "$server_minor" -lt 24 ]]; then
   warn "K8s server 1.${server_minor} 低于官方最低 1.24；渲染预检必做"
 fi
 
+echo "-- kubelet seccompDefault（影响安装器 Kafka Admin Job）--"
+for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+  v="$(kubectl get --raw "/api/v1/nodes/${node}/proxy/configz" 2>/dev/null \
+    | grep -o '"seccompDefault"[[:space:]]*:[[:space:]]*[a-z]*' | head -1)"
+  echo "  $node: ${v:-未读到（默认 false，按 unconfined 处理）}"
+  [[ "$v" == *"true"* ]] && warn "$node 启用了 seccompDefault=true；安装器 Job 可能同样遇到 clone3 EPERM"
+done
+
+echo "-- 样例 Pod 的实际 seccomp（dockershim 无 profile 时应为 unconfined）--"
+cid="$(docker ps -q --filter 'label=io.kubernetes.pod.namespace='"$NS" 2>/dev/null | head -1)"
+if [[ -n "$cid" ]]; then
+  secopt="$(docker inspect "$cid" --format '{{json .HostConfig.SecurityOpt}}' 2>/dev/null)"
+  echo "  container ${cid:0:12} SecurityOpt = ${secopt:-<none>}"
+  if grep -q 'seccomp=unconfined' <<<"$secopt"; then
+    pass "K8s Pod 以 seccomp=unconfined 运行；安装器 Job 不受 clone3 影响"
+  else
+    warn "样例 Pod 未显示 seccomp=unconfined；安装器 Job 可能受 Docker 默认 seccomp 影响"
+  fi
+else
+  warn "未找到 $NS 的容器，无法确认 Pod 的实际 seccomp 行为"
+fi
+
 echo "-- openbkn 工作负载 --"; kubectl -n "$NS" get deploy,sts,po -o wide 2>&1
 echo "-- pods 非 Running --"
 kubectl -n "$NS" get pods --field-selector=status.phase!=Running 2>&1
@@ -281,13 +303,16 @@ else
       "$mq_user" "$mq_password"
   } > "$kafka_props"
 
-  # CLI 是 JVM 工具，用小组避免宿主机 overcommit/内存紧张时直接崩掉
+  # CLI 是 JVM 工具：Docker < 20.10.10 的默认 seccomp 会拦截 clone3（EPERM），
+  # Debian 12 / glibc 2.34+ 的 pthread_create 直接失败。用 unconfined 绕过。
   kafka_heap_opts="${KAFKA_HEAP_OPTS:--Xms64m -Xmx256m}"
   echo "  KAFKA_HEAP_OPTS = $kafka_heap_opts"
+  echo "  seccomp = unconfined（规避 Docker < 20.10.10 的 clone3 EPERM）"
 
   echo "-- JVM 冒烟（kafka-topics.sh --version，不连 broker）--"
   kafka_cli_ok=1
-  if docker run --rm -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
+  if docker run --rm --security-opt seccomp=unconfined \
+      -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
       "$KAFKA_ADMIN_IMAGE" kafka-topics.sh --version \
       >/tmp/bkn-preflight-kafka-version.log 2>&1; then
     pass "Kafka CLI 可启动：$(grep -iE '^[0-9]+\.[0-9]+' /tmp/bkn-preflight-kafka-version.log | tail -1)"
@@ -298,8 +323,14 @@ else
   else
     kafka_cli_ok=0
     fail "Kafka CLI 的 JVM 无法启动；topic 检查已跳过。完整输出见 /tmp/bkn-preflight-kafka-version.log"
-    echo "  提示：若日志含 'insufficient memory' / 'Native memory allocation'，检查宿主机"
-    echo "        vm.overcommit_memory / cgroup 限制，或改用更小的 KAFKA_HEAP_OPTS"
+    if grep -qiE 'pthread_create failed|EPERM|clone3|Cannot create worker GC thread' \
+        /tmp/bkn-preflight-kafka-version.log; then
+      echo "  原因：Docker < 20.10.10 的默认 seccomp 拦截 clone3；Debian 12/glibc 2.34+"
+      echo "        返回 EPERM。脚本已加 --security-opt seccomp=unconfined；仍失败请升级 Docker。"
+    else
+      echo "  提示：若日志含 'insufficient memory' / 'Native memory allocation'，检查宿主机"
+      echo "        vm.overcommit_memory / cgroup 限制，或改用更小的 KAFKA_HEAP_OPTS"
+    fi
     echo "  --- 前 40 行（JVM 致命错误的原因通常在开头）---"
     head -n 40 /tmp/bkn-preflight-kafka-version.log
   fi
@@ -309,14 +340,14 @@ else
       echo "----- $topic"
       desc_log="/tmp/bkn-preflight-kafka-${topic}.log"
       cfg_log="/tmp/bkn-preflight-kafka-${topic}-config.log"
-      if docker run --rm --network host \
+      if docker run --rm --network host --security-opt seccomp=unconfined \
           -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
           -v "$kafka_props":/tmp/client.properties:ro \
           "$KAFKA_ADMIN_IMAGE" \
           kafka-topics.sh --bootstrap-server "$bootstrap" \
             --command-config /tmp/client.properties --describe --topic "$topic" \
             >"$desc_log" 2>&1; then
-        cfg_out="$(docker run --rm --network host \
+        cfg_out="$(docker run --rm --network host --security-opt seccomp=unconfined \
             -e KAFKA_HEAP_OPTS="$kafka_heap_opts" \
             -v "$kafka_props":/tmp/client.properties:ro \
             "$KAFKA_ADMIN_IMAGE" \
@@ -326,7 +357,7 @@ else
         printf '%s\n' "$cfg_out" > "$cfg_log"
         if grep -q 'message.timestamp.type=LogAppendTime' "$cfg_log"; then
           pass "$topic 存在且 LogAppendTime"
-        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|fatal error|SIGSEGV' "$cfg_log"; then
+        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|pthread_create failed|EPERM|clone3|Cannot create worker GC thread|fatal error|SIGSEGV' "$cfg_log"; then
           fail "$topic 检查时 Kafka CLI 的 JVM 异常退出（内存/环境问题），见 $cfg_log"
           head -n 40 "$cfg_log"
         elif grep -qiE 'authorization|authentication|exception' "$cfg_log"; then
@@ -341,7 +372,7 @@ else
           warn "$topic 不存在（安装器可尝试创建；需 CreateTopics 权限）"
         elif grep -qiE 'authorization|authentication|SaslAuthentication|TopicAuthorization' "$desc_log"; then
           fail "$topic describe 被拒绝（认证/授权失败）；检查 username/password 与 ACL"
-        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|fatal error|SIGSEGV' "$desc_log"; then
+        elif grep -qiE 'insufficient memory|Native memory allocation|OutOfMemory|Could not reserve enough space|Error occurred during initialization|pthread_create failed|EPERM|clone3|Cannot create worker GC thread|fatal error|SIGSEGV' "$desc_log"; then
           fail "$topic 检查时 Kafka CLI 的 JVM 异常退出（内存/环境问题），见 $desc_log"
         else
           warn "$topic 不存在或无权 describe（安装器可尝试创建；需 CreateTopics 权限）"

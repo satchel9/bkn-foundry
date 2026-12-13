@@ -61,8 +61,8 @@
 > 2026-12-13 在本集群的基线：FAIL=4（`deploy-0.2.0`、0.2.0 manifest、
 > `kn_proxy_outbox`、`bkn-trace-evidence-kafka` 缺失，都是第 3 节要补的准备工作），
 > WARN=5（K8s 1.23、chart manifest、`permission-requests` ingress、两个 Kafka
-> topic）。注意：Kafka 那两条 WARN 实际是 Kafka CLI 的 JVM 启动失败（日志出现
-> `# An error report file ...`），不是 topic 不存在，见 2.1。补齐第 3 节后重跑，
+> topic）。注意：Kafka 那两条 WARN 实际是宿主机 Docker 的 seccomp 拦截 `clone3`
+> 导致 Kafka CLI 的 JVM 起不来，不是 topic 不存在，见 2.1。补齐第 3 节后重跑，
 > 目标 FAIL=0；DB 基线为 0.1.5 schema，outbox 存量 11,440 / 421，Vega 运行中任务 0。
 
 ### 2.1 Kafka（本跳最大的外部依赖）
@@ -74,23 +74,33 @@
 > 推荐显式设置 `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 指向已预拉的同一镜像，
 > 避免窗口内从意外 registry 拉取。
 
-> **本机已知问题：Kafka CLI 的 JVM 启动崩溃。** 2026-12-13 预检时
-> `kafka-topics.sh` 启动后立刻退出，日志只留下
-> `# An error report file with more information is saved as:`，这是典型的 JVM
-> 内存分配失败，不是 topic 不存在；也不是密码/ACL 问题——崩溃发生在连接 broker
-> 之前，口令只会在 JVM 启动后才会被使用。预检脚本已改用小堆
-> （`KAFKA_HEAP_OPTS=-Xms64m -Xmx256m`），并先跑 `kafka-topics.sh --version`
-> 冒烟。若冒烟仍失败，先解决宿主机问题再进窗口：
+> **本机已知问题：宿主机 Docker 的 seccomp 拦截 `clone3`。** 2026-12-13 预检时
+> `kafka-topics.sh` 启动后立刻退出，日志为：
 >
-> ```bash
-> sysctl vm.overcommit_memory vm.overcommit_ratio vm.max_map_count
-> cat /sys/fs/cgroup/memory/memory.limit_in_bytes
-> docker run --rm -e KAFKA_HEAP_OPTS='-Xms64m -Xmx256m' <KAFKA_ADMIN_IMAGE> \
->   kafka-topics.sh --version
+> ```
+> Failed to start thread "GC Thread#0" - pthread_create failed (EPERM) ...
+> # Cannot create worker GC thread. Out of system resources.
 > ```
 >
-> 安装器的 Kafka Admin Job 只有 96 MiB Java 堆 / 256 MiB 容器上限；小堆都起不来，
-> 安装器会在同一个 Job 上失败，**不要进维护窗口**。
+> 这不是密码/ACL/内存问题：Docker 20.10.8 的默认 seccomp profile 没有放行
+> `clone3`，默认返回 EPERM；Bitnami 镜像基于 Debian 12（glibc 2.34+），
+> `pthread_create` 走 `clone3`，拿到 EPERM 后不会回退到 `clone`，JVM 因此无法
+> 创建 GC 线程。Docker 20.10.10 起把 `clone3` 改为返回 ENOSYS，glibc 才会回退；
+> 也可以在运行 CLI 时加 `--security-opt seccomp=unconfined` 绕过。
+>
+> **这只影响宿主机上的 `docker run` 预检/手工命令，不阻塞安装器**：安装器的
+> Kafka Admin Job 是 Kubernetes Pod，模板没有设置 `seccompProfile`，K8s 1.23
+> 默认按 unconfined 运行（除非 kubelet 启用了 `seccompDefault`；预检第 4 节会
+> 逐节点打印该值，并抽查一个 Pod 的 `SecurityOpt`，正常应为
+> `seccomp=unconfined`）。预检脚本已加
+> `--security-opt seccomp=unconfined`、小堆和 `kafka-topics.sh --version` 冒烟；
+> 手工命令见附录 A。单独验证 JVM：
+>
+> ```bash
+> docker run --rm --security-opt seccomp=unconfined \
+>   -e KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' <KAFKA_ADMIN_IMAGE> \
+>   kafka-topics.sh --version
+> ```
 
 ```bash
 # Secret 是否存在；不存在则第 3.4 步创建
@@ -600,17 +610,18 @@ sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule require
 export KAFKA_ADMIN_IMAGE='<带 kafka-topics.sh 的镜像>'
 BOOTSTRAP=10.67.51.8:9092
 CFG=/var/lib/docker/bkn-upgrade-0.2.0/backup/kafka-client.properties
-HEAP='-Xms64m -Xmx256m'   # 避免 JVM 在内存紧张时启动失败
+HEAP='-Xms64m -Xmx256m'   # 小堆，降低内存压力
+# Docker < 20.10.10 必须加 --security-opt seccomp=unconfined，否则 clone3 被拦截
 
 for t in openbkn.evidence.v1 openbkn.audit.v1; do
   echo "===== $t"
-  docker run --rm --network host -e KAFKA_HEAP_OPTS="$HEAP" \
-    -v "$CFG":/tmp/client.properties:ro \
+  docker run --rm --network host --security-opt seccomp=unconfined \
+    -e KAFKA_HEAP_OPTS="$HEAP" -v "$CFG":/tmp/client.properties:ro \
     "$KAFKA_ADMIN_IMAGE" \
     kafka-topics.sh --bootstrap-server "$BOOTSTRAP" \
       --command-config /tmp/client.properties --describe --topic "$t" \
-    || docker run --rm --network host -e KAFKA_HEAP_OPTS="$HEAP" \
-      -v "$CFG":/tmp/client.properties:ro \
+    || docker run --rm --network host --security-opt seccomp=unconfined \
+      -e KAFKA_HEAP_OPTS="$HEAP" -v "$CFG":/tmp/client.properties:ro \
       "$KAFKA_ADMIN_IMAGE" \
       kafka-topics.sh --bootstrap-server "$BOOTSTRAP" \
         --command-config /tmp/client.properties \
@@ -622,8 +633,8 @@ done
 已有 topic 但时间戳类型不对：
 
 ```bash
-docker run --rm --network host -e KAFKA_HEAP_OPTS="$HEAP" \
-  -v "$CFG":/tmp/client.properties:ro \
+docker run --rm --network host --security-opt seccomp=unconfined \
+  -e KAFKA_HEAP_OPTS="$HEAP" -v "$CFG":/tmp/client.properties:ro \
   "$KAFKA_ADMIN_IMAGE" \
   kafka-configs.sh --bootstrap-server "$BOOTSTRAP" \
     --command-config /tmp/client.properties \
