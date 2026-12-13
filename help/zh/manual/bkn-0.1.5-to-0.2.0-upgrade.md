@@ -1,0 +1,604 @@
+# BKN Foundry 0.1.5 → 0.2.0 升级 Runbook（测试环境）
+
+> 适用：`master1` 的 `openbkn` namespace，当前 0.1.5；MariaDB / Redis / Kafka /
+> OpenSearch 全部外置；复用 `nginx-hw-public` ingress。
+> 目标：先升到 0.2.0，验证稳定后再按单独方案升 0.2.1。
+>
+> **测试环境例外（不要照搬到生产）**
+>
+> - 按需求，本次**不备份 MariaDB 和 OpenSearch**。数据库 DDL、
+>   `kn_proxy_outbox` 初始化和任何数据转换都不可回退。
+> - 本次**跳过历史数据转换**（`historical_trace_data`）。该工具假定集群内有
+>   `resource/mariadb-*` Pod，并通过 `kubectl exec` 读 SQL；本部署 MariaDB 外置，
+>   工具无法直接运行。测试环境数据不重要，接受「0.1.5 的历史日志 / Trace /
+>   Evidence 在 0.2.0 不可见，新数据正常」。
+> - 本次**跳过 `evidence_outbox_to_kafka`**。旧 outbox 里的 Evidence 不会桥接到
+>   Kafka；测试环境可接受。
+> - 生产环境必须恢复 MariaDB 备份、OpenSearch 快照和历史数据转换流程。
+
+---
+
+## 0. 当前现场（2026-12-13 核对）
+
+| 项 | 值 |
+| --- | --- |
+| Kubernetes | v1.23.14（低于官方最低 1.24，已知风险） |
+| Helm | 3.12.3（满足 ≥ 3.10） |
+| 当前版本 | 0.1.5，15 个 release |
+| 镜像仓库 | `swr.cn-east-3.myhuaweicloud.com/openbkn-ai` |
+| MariaDB / OpenSearch / Kafka / Redis | 外置：`10.67.51.9:3306` / `10.67.51.9:9200` / `10.67.51.8:9092` / `10.67.51.9:6379` |
+| StorageClass | 无默认 SC；只有手工静态 PV 的 `bkn-safe-postgres-data` |
+| `bkn-trace-evidence-kafka` Secret | **缺失**，升级前必须创建 |
+| Kafka Admin 镜像 | 未确认；跳过数据服务安装时 `KAFKA_IMAGE` 可能为空，必须显式设置 |
+| OpenSearch snapshot repository | 空（本次不备份，跳过） |
+| master1 Python | 3.6.8（不能跑需要 3.10+ 的工具；本 runbook 用容器） |
+| `/var/lib/docker` 可用空间 | 177G，充足 |
+| 现有 0.2.0 升级工具 | `/opt/bkn-foundry/deploy/scripts/upgrades/0.2.0/` 只有 `archive_operation_audit`，**缺 `kn_proxy_outbox`**；从 openbkn-deploy v0.2.0 取 |
+
+---
+
+## 1. 0.2.0 相对 0.1.5 的部署变更
+
+| 变更 | 影响 |
+| --- | --- |
+| 16 个 release（新增 `bkn-sample-studio`） | 需要额外镜像；`openbkn-samples` namespace 由 Chart 管理 |
+| 数据库 schema 迁移 | `core-data-migrator` 的 pre-upgrade hook 执行 |
+| `kn_proxy_outbox`（必需，停机） | 停 `bkn-backend`，初始化 published/planned snapshot；不做会影响知识网络发布/同步 |
+| Evidence / Audit 改用 Kafka | 需要 `openbkn.evidence.v1`、`openbkn.audit.v1` 两个 topic 和 `bkn-trace-evidence-kafka` Secret |
+| agent-observability Core 改 MariaDB | 安装器准备 `bkn-trace-core-mariadb`，并启用 projection |
+| 行级权限 / 权限申请 | 新增 ingress 路径 `/api/safe/v1/permission-requests`，自定义 host ingress 要补 |
+| sandbox REST gateway 配置 | 安装器自动发现入口；外置 MinIO 的两个手工 Secret 继续保留 |
+| 历史数据转换 | **本 runbook 跳过**（外置 MariaDB 不兼容工具 + 测试数据不重要） |
+
+---
+
+## 2. P0 勘察（窗口前完成）
+
+> 一键只读预检：`help/zh/manual/upgrade-0.2.0-preflight.sh`。它只做
+> `kubectl get` / `helm history` / Kafka `--describe` / 只读 SQL，不创建
+> Secret 或 topic、不改任何对象、不打印口令。用法见脚本头注释。
+
+### 2.1 Kafka（本跳最大的外部依赖）
+
+```bash
+# Secret 是否存在；不存在则第 3.4 步创建
+kubectl -n openbkn get secret bkn-trace-evidence-kafka -o yaml 2>/dev/null \
+  || echo '缺少 Secret'
+
+# 两个 topic 是否存在、时间戳类型是否为 LogAppendTime
+# 用带 kafka-topics.sh 的镜像，按附录 A 执行 describe
+# 若 topic 不存在：确认 kafkauser 有 CreateTopics 权限，或由 Kafka 管理员预建
+# 若已存在但 message.timestamp.type=CreateTime：
+#   测试环境可 --alter 改为 LogAppendTime（只影响新消息）
+```
+
+检查项：
+
+- `openbkn.evidence.v1`、`openbkn.audit.v1` 存在或可创建。
+- `message.timestamp.type=LogAppendTime`；已有 CreateTime topic 安装器会直接停止。
+- `kafkauser` 的 SASL PLAIN 凭据可用；有 DescribeConfigs / AlterConfigs（或让管理员预建）。
+- 准备一个带 `kafka-topics.sh` 的镜像，预拉到可调度节点，作为
+  `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE`。安装器的 Kafka Admin Job 会用它检查/创建 topic。
+
+### 2.2 其它
+
+```bash
+# 节点与容量
+kubectl get nodes -o wide
+
+# 当前 release 与 revision（回退依据）
+helm -n openbkn list
+for r in $(helm -n openbkn list -q -n openbkn); do
+  echo "== $r"; helm -n openbkn history "$r" --max 5
+done
+
+# 记录旧 Evidence outbox 存量（本次不迁移，仅留档）
+# SELECT COUNT(*) FROM openbkn.bkn_backend_trace_outbox;
+# SELECT COUNT(*) FROM openbkn.ontology_query_trace_outbox;
+
+# 当前 Trace / 审计相关 Secret
+kubectl -n openbkn get secret | grep -E 'trace|evidence|audit' || true
+```
+
+- 确认没有正在跑的 Vega 构建/发现/语义理解任务；有就等结束或停掉。
+- 确认没有正在执行的 Agent 会话。
+- 记录所有节点镜像拉取能力；至少预拉 0.2.0 的 16 个服务镜像、
+  `bkn-sample-studio:0.2.0` 和 Kafka Admin 镜像。
+
+---
+
+## 3. 准备（不停机）
+
+### 3.1 工作目录与现场留档
+
+```bash
+export W=/var/lib/docker/bkn-upgrade-0.2.0
+mkdir -p "$W"/{reports,backup}
+chmod 700 "$W"
+
+# 配置、Helm 记录、Ingress、Secret（不包含数据库/OpenSearch 备份）
+cp -a /opt/bkn-foundry/my-config.yaml "$W/backup/my-config.yaml"
+tar czf "$W/backup/deploy-before-0.2.0-$(date +%Y%m%d).tar.gz" -C /opt/bkn-foundry deploy
+
+helm -n openbkn list -o json > "$W/backup/helm-list-before.json"
+for r in $(helm -n openbkn list -q -n openbkn); do
+  helm -n openbkn history "$r" -o json > "$W/backup/helm-history-$r.json"
+  helm -n openbkn get values "$r" -a -o yaml > "$W/backup/helm-values-$r.yaml"
+done
+
+kubectl -n openbkn get ingress -o yaml > "$W/backup/ingress-before.yaml"
+kubectl -n openbkn get secret -o yaml > "$W/backup/secrets-before.yaml"
+chmod 600 "$W/backup/secrets-before.yaml"
+```
+
+`helm get values -a` 必须留：0.2.0 安装器对每个 release 用 `-f my-config.yaml`，
+不在配置里的手工 Helm 值会被覆盖（尤其是 `mf-model-manager` / `mf-model-api`
+的 `hostAliases`）。
+
+### 3.2 准备 openbkn-deploy v0.2.0
+
+不要原地改 `/opt/bkn-foundry/deploy`，单独放一份：
+
+```bash
+cd /opt/bkn-foundry
+git clone --depth 1 --branch v0.2.0 \
+  https://github.com/openbkn-ai/openbkn-deploy.git deploy-0.2.0
+
+cd deploy-0.2.0
+git describe --tags                    # 期望 v0.2.0
+ls release-manifests/0.2.0/openbkn.yaml
+ls scripts/upgrades/0.2.0/             # 期望有 kn_proxy_outbox 和 historical_trace_data
+```
+
+### 3.3 确认 `kn_proxy_outbox` 工具可用
+
+```bash
+ls -la /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox/
+# 期望：README.zh.md  migrate.py  kn_proxy_outbox.py  service_control.sh
+```
+
+现有 `/opt/bkn-foundry/deploy/scripts/upgrades/0.2.0/` 只有
+`archive_operation_audit`，**不要**用旧目录跑 `kn_proxy_outbox`；用新 checkout 的。
+
+### 3.4 创建 Kafka 凭据 Secret
+
+> **这不是“新的 Kafka 密码”。** 0.1.5 的 Kafka 凭据已经写在
+> `my-config.yaml` → `depServices.mq.auth`（用户名 `kafkauser` + 密码），安装器
+> 把它注入用 Kafka 的服务。0.1.5 的 Trace/Evidence 走 HTTP ingest token，所以当时
+> 没有 `bkn-trace-evidence-kafka` 这个 Secret。
+>
+> 0.2.0 把 Trace/Evidence/Audit 改成 Kafka 后，安装器要求 `openbkn` namespace
+> 里有一个含 `username` / `password` 的 Secret（默认名
+> `bkn-trace-evidence-kafka`）。外置 Kafka 没有内置的 `resource/kafka-sasl` 源
+> Secret 可复制，所以必须手工创建，密码填现有的 `kafkauser` 密码。
+>
+> 不打印密码地确认配置里有这个值：
+>
+> ```bash
+> awk '
+>   /^depServices:/ {d=1}
+>   d && /^  mq:/ {m=1}
+>   m && /^    auth:/ {a=1}
+>   a && /^      username:/ {print "mq.username =", $2}
+>   a && /^      password:/ {p=$2; gsub(/["\x27]/,"",p); print "mq.password set:", (p!="")}
+>   a && /^  [a-z]/ && $1!="mq:" {exit}
+> ' /opt/bkn-foundry/my-config.yaml
+> ```
+>
+> 预期输出 `mq.username = kafkauser` 和 `mq.password set: 1`。
+
+```bash
+read -rsp 'Kafka 口令（kafkauser）: ' KAFKA_PW; echo
+
+kubectl -n openbkn create secret generic bkn-trace-evidence-kafka \
+  --from-literal=username='kafkauser' \
+  --from-literal=password="$KAFKA_PW"
+
+kubectl -n openbkn get secret bkn-trace-evidence-kafka \
+  -o jsonpath='{.data.username}' | base64 -d; echo
+unset KAFKA_PW
+```
+
+若 Secret 已存在，确认同时有 `username` 和 `password` 两个 key。
+
+### 3.5 预建 / 修正 Kafka topic
+
+按附录 A 的 `client.properties` 和命令，对两个 topic 执行：
+
+```bash
+# 不存在则创建（把 <KAFKA_ADMIN_IMAGE> 换成已预拉的镜像）
+# 已存在则 describe，确认 message.timestamp.type=LogAppendTime
+# 已存在但为 CreateTime：
+#   kafka-configs.sh ... --alter --entity-type topics \
+#     --entity-name <topic> --add-config message.timestamp.type=LogAppendTime
+```
+
+建议参数：`--partitions 1 --replication-factor 1`（测试环境；多 broker 可按实际调）。
+安装器也接受 `OPENBKN_TRACE_TOPIC_PARTITIONS` / `OPENBKN_TRACE_TOPIC_REPLICATION_FACTOR`。
+
+### 3.6 配置检查
+
+`/opt/bkn-foundry/my-config.yaml` 保持现有内容即可；本跳没有新增必填键。继续遵守：
+
+- 顶层不写 `mode:`。
+- 不写行尾注释。
+- `depServices.rds / mq / redis` 凭据显式写全；`opensearch` 的 http 端点保留。
+- `ingress.ingressClass` / `ingress.className` / `depServices.class-443.ingressClass`
+  已按 `nginx-hw-public` 配置。
+- `publicIngress.className` 是 0.2.1 才需要的键，本跳不用加。
+
+### 3.7 预拉 16 个 chart 和镜像
+
+```bash
+mkdir -p /opt/bkn-charts
+cd /opt/bkn-foundry/deploy-0.2.0
+
+bash ./deploy.sh --config=/opt/bkn-foundry/my-config.yaml \
+  openbkn download --version=0.2.0 --charts_dir=/opt/bkn-charts
+
+ls -1 /opt/bkn-charts/*-0.2.0.tgz | wc -l   # 期望 16
+```
+
+`core-data-migrator` 必须在列表里——它执行 schema 迁移。已有的 0.1.5 tgz 保留，
+用于回退和排查。
+
+镜像至少包括：
+
+```text
+core-data-migrator:0.2.0  bkn-safe:0.2.0  mf-model-manager:0.2.0
+mf-model-api:0.2.0  agent-observability:0.2.0  vega-backend:0.2.0
+bkn-backend:0.2.0  ontology-query:0.2.0  agent-operator-integration:0.2.0
+oss-gateway-backend:0.2.0  sandbox-control-plane:0.2.0  agent-retrieval:0.2.0
+bkn-agent:0.2.0  otelcol-contrib:0.2.0  bkn-studio:0.2.0
+```
+
+`bkn-sample-studio` 的镜像 tag **不是** 0.2.0：0.2.0 发布清单把它固定在一个
+带时间戳的构建上（README 记的是 `0.1.0-main.<日期>.sha…`）。以 chart 渲染结果为准：
+
+```bash
+helm template bkn-sample-studio /opt/bkn-charts/bkn-sample-studio-0.2.0.tgz \
+  -n openbkn -f /opt/bkn-foundry/my-config.yaml | grep 'image:'
+```
+
+### 3.8 渲染预检
+
+```bash
+for t in /opt/bkn-charts/*-0.2.0.tgz; do
+  name=$(basename "$t" .tgz)
+  helm template test "$t" -n openbkn -f /opt/bkn-foundry/my-config.yaml \
+    > "/tmp/render-$name.yaml" 2>"/tmp/render-$name.err" \
+    || echo "RENDER FAIL: $name"
+done
+
+grep -h 'ingressClassName:' /tmp/render-*.yaml | sort | uniq -c
+```
+
+- 所有 `ingressClassName` 应为 `nginx-hw-public`；出现 `class-443` 的，记下 chart，
+  装完后 patch 或补配置。
+- 重点看 `bkn-sample-studio` 是否渲染出 PVC/Ingress，以及
+  `agent-observability` 的 `networkPolicy.allowedClients` 是否包含
+  `bkn-backend`、`ontology-query`、`agent-operator-integration`、`bkn-agent`、
+  `otelcol-contrib`。
+
+---
+
+## 4. 维护窗口执行
+
+### 4.1 停任务
+
+- 停掉正在跑的 Vega 构建/发现/语义理解任务。
+- 停掉正在执行的 Agent 会话。
+- 如有定时行动/调度，先禁用。
+
+### 4.2 部署 0.2.0
+
+在 `tmux` / `screen` 里执行并保留日志：
+
+```bash
+cd /opt/bkn-foundry/deploy-0.2.0
+
+export KAFKA_ADMIN_IMAGE='<带 kafka-topics.sh 的镜像>'
+
+OPENBKN_SKIP_PLATFORM_BOOTSTRAP=true \
+OPENBKN_SKIP_DATA_SERVICES_BUNDLE=true \
+OPENBKN_TRACE_KAFKA_ADMIN_IMAGE="$KAFKA_ADMIN_IMAGE" \
+OPENBKN_TRACE_KAFKA_SECRET=bkn-trace-evidence-kafka \
+OPENBKN_TRACE_KAFKA_SASL_MECHANISM=PLAIN \
+OPENBKN_TRACE_TOPIC_PARTITIONS=1 \
+OPENBKN_TRACE_TOPIC_REPLICATION_FACTOR=1 \
+  bash ./deploy.sh \
+    --config=/opt/bkn-foundry/my-config.yaml \
+    openbkn install \
+    --version=0.2.0 \
+    --charts_dir=/opt/bkn-charts \
+    --access_address=https://openbkn.changhong.com \
+    2>&1 | tee "$W/upgrade-$(date +%Y%m%d-%H%M%S).log"
+```
+
+注意：
+
+- `sudo` 场景要 `sudo env OPENBKN_...` 或 `sudo -E`，否则 `OPENBKN_SKIP_*` 会丢。
+- 本地 chart 路径是 `--wait --timeout=600s`；迁移超过 10 分钟时 Helm 可能先报超时，
+  但 Job 还在跑。先看 Job 日志，不要盲目重跑。
+- 安装器会先跑 Kafka Admin Job 检查 topic，再进入 release 循环。Kafka 失败会在
+  服务升级前停住。
+
+### 4.3 硬闸：schema 迁移完成
+
+```bash
+kubectl -n openbkn get job core-data-migrator-job -o wide
+kubectl -n openbkn logs job/core-data-migrator-job --tail=200
+```
+
+预期 `Completed`，日志无迁移错误。没有完成就不要继续 `kn_proxy_outbox`。
+
+### 4.4 硬闸：release 全部到 0.2.0
+
+```bash
+helm -n openbkn list
+kubectl -n openbkn get pods -o wide
+```
+
+预期 16 个 release 全部 `deployed`；`bkn-sample-studio` 出现在 `openbkn`
+或 `openbkn-samples` namespace。任何 Pending / CrashLoop 先处理，不要进入下一步。
+
+### 4.5 `kn_proxy_outbox`（停机迁移）
+
+先 dry-run（不停服），审报告：
+
+```bash
+read -rsp 'MariaDB 口令（openbkn）: ' DB_PW; echo; export DB_PW
+
+docker run --rm --network host \
+  -v /root/.kube:/root/.kube:ro \
+  -v /usr/bin/kubectl:/usr/local/bin/kubectl:ro \
+  -v /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox:/app:ro \
+  -v "$W/reports":/reports \
+  -w /app \
+  -e HOME=/reports \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -e KUBECONFIG=/root/.kube/config \
+  -e BKN_DB_HOST=10.67.51.9 -e BKN_DB_PORT=3306 -e BKN_DB_USER=openbkn \
+  -e BKN_DB_NAME=openbkn -e BKN_DB_PASSWORD="$DB_PW" \
+  bkn-migrate:0.1.5 \
+  python3 migrate.py dry-run --report /reports/kn-proxy-dryrun.json
+```
+
+审 `reports/kn-proxy-dryrun.json`：所有 proxy mapping 应为 `ready`，没有
+`manual_review` / 冲突。确认后执行 apply（会停 `bkn-backend`，完成后自动恢复副本数）：
+
+```bash
+docker run --rm --network host \
+  -v /root/.kube:/root/.kube:ro \
+  -v /usr/bin/kubectl:/usr/local/bin/kubectl:ro \
+  -v /opt/bkn-foundry/deploy-0.2.0/scripts/upgrades/0.2.0/kn_proxy_outbox:/app:ro \
+  -v "$W/reports":/reports \
+  -w /app \
+  -e HOME=/reports \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -e KUBECONFIG=/root/.kube/config \
+  -e BKN_DB_HOST=10.67.51.9 -e BKN_DB_PORT=3306 -e BKN_DB_USER=openbkn \
+  -e BKN_DB_NAME=openbkn -e BKN_DB_PASSWORD="$DB_PW" \
+  bkn-migrate:0.1.5 \
+  python3 migrate.py apply
+
+unset DB_PW
+```
+
+说明：
+
+- apply 是幂等的；失败后重跑会从记录的停服状态继续。
+- 报告写到容器内 `$HOME/.openbkn-ai/migrations/0.2.0/kn_proxy_outbox/`，本命令已把
+  `HOME` 指到 `/reports`，报告落在 `$W/reports/`。
+- 成功后检查 `kubectl -n openbkn get deploy bkn-backend` 副本数已恢复。
+
+### 4.6 本次跳过的两项
+
+| 项 | 原因 | 后果 |
+| --- | --- | --- |
+| `historical_trace_data` | 工具要求 `resource/mariadb-*` Pod 并用 `kubectl exec` 读 SQL；本部署 MariaDB 外置；测试数据不重要 | 0.1.5 的历史日志/Trace/Evidence/业务溯源在 0.2.0 不可见；新数据正常 |
+| `evidence_outbox_to_kafka` | 同上，测试环境不保留旧 Evidence outbox | 旧 outbox 事件不桥接；新 Evidence 走 Kafka |
+
+`archive_operation_audit` 仅用于导出/校验旧 `t_operation_audit` 快照，本跳也可跳过。
+
+### 4.7 恢复业务前的快速检查
+
+```bash
+kubectl -n openbkn get pods -o wide
+kubectl -n openbkn get deploy bkn-backend
+kubectl -n openbkn get job core-data-migrator-job
+```
+
+`bkn-backend` 恢复、Pod 全部 Running 后，再恢复定时任务和业务流量。
+
+---
+
+## 5. 装后补丁与验收
+
+### 5.1 补齐自定义 Ingress 路径
+
+0.2.0 的 bkn-safe ingress 新增 `/api/safe/v1/permission-requests`。你们的
+`openbkn.changhong.com` 是在自定义 host ingress 里声明路径的，需要同步补：
+
+```yaml
+          - path: /api/safe/v1/permission-requests
+            pathType: ImplementationSpecific
+            backend: { service: { name: bkn-safe, port: { number: 3000 } } }
+```
+
+编辑 `/root/openbkn-entry-tls.yaml` 后 `kubectl apply -f`。再用 live/manual diff 确认：
+
+```bash
+kubectl -n openbkn get ingress -o jsonpath='{range .items[*]}{range .spec.rules[*].http.paths[*]}{.path}{" -> "}{.backend.service.name}{":"}{.backend.service.port.number}{"\n"}{end}{end}' | sort -u > /tmp/live.txt
+kubectl -n openbkn get ingress hw-public-openbkn.changhong.com-443 -o jsonpath='{range .spec.rules[*].http.paths[*]}{.path}{" -> "}{.backend.service.name}{":"}{.backend.service.port.number}{"\n"}{end}' | sort -u > /tmp/mine.txt
+diff /tmp/live.txt /tmp/mine.txt
+```
+
+另外检查新出现的 `bkn-sample-studio` / `agent-observability` ingress 是否用了
+`class-443`；是的话 patch 成 `nginx-hw-public` 或补进自定义 ingress。
+
+### 5.2 回填被 Helm 覆盖的手工补丁
+
+```bash
+for d in mf-model-manager mf-model-api; do
+  kubectl -n openbkn patch deploy "$d" --type=merge -p \
+    '{"spec":{"template":{"spec":{"hostAliases":[{"ip":"202.98.157.177","hostnames":["ucs.changhong.com"]}]}}}}'
+done
+kubectl -n openbkn rollout status deploy/mf-model-manager --timeout=180s
+kubectl -n openbkn rollout status deploy/mf-model-api --timeout=180s
+```
+
+确认非 Helm 对象还在：
+
+```bash
+kubectl -n openbkn get secret s3fs-passwd sandbox-secrets
+kubectl -n openbkn get networkpolicy sandbox-executor-egress-site
+kubectl -n openbkn get ingress | grep hw-public-openbkn
+```
+
+### 5.3 Kafka / Evidence / Audit
+
+```bash
+# 用附录 A 的命令再次 describe 两个 topic
+# 期望 message.timestamp.type=LogAppendTime
+
+kubectl -n openbkn get pods | grep -E 'agent-observability|bkn-safe|bkn-backend|ontology-query'
+kubectl -n openbkn logs deploy/agent-observability --tail=200 | \
+  grep -iE 'kafka|evidence|audit|error' || true
+```
+
+验证一次真实操作产生 Audit/Evidence，并在 Studio 的 Trace/审计页面能看到新记录；
+只返回空 200 不算通过。
+
+### 5.4 功能冒烟
+
+- 登录 → Studio 首页 → 权限申请页面（新路径）。
+- 知识网络列表/详情、Cypher 查询。
+- Agent 问答 / 图探索。
+- 模型工厂“测试连接”（hostAliases）。
+- 技能/文件上传（OSS 默认存储）。
+- 如使用 sandbox / Function：执行一次，确认 REST gateway 正常。
+- 样例服务：如需使用，确认 `bkn-sample-studio` 能扫描/安装样例。
+
+### 5.5 CLI 版本
+
+平台是 0.2.0，CLI 的 `latest` 已是 0.2.2，避免版本检查不匹配：
+
+```bash
+npm i -g @openbkn/bkn-sdk@0.2.0
+openbkn --version
+```
+
+如需重跑 `onboard.sh`，加上 `ONBOARD_SKIP_OPENBKN_INSTALL=true` 防止它把 CLI
+升到 latest。
+
+---
+
+## 6. 回退（没有数据库备份，能力有限）
+
+- 本 runbook 按测试环境要求**没有数据库/OpenSearch 备份**。schema 迁移和
+  `kn_proxy_outbox` 一旦执行，不能用 `helm rollback` 还原数据。
+- 升级在 `core-data-migrator-job` 之前失败：可以按 release 反序
+  `helm rollback` 回 0.1.5，风险相对小。
+- 升级在 schema 迁移之后失败：
+  - 优先 forward-fix（修配置/凭据后重跑 `openbkn install --version=0.2.0`）。
+  - 若必须回到 0.1.5，只能重建测试环境（重装 0.1.5 + 重新 onboard），
+    或从环境外部的备份恢复；本次没有本地备份。
+- `kn_proxy_outbox` 中途失败：保持停服状态，修复后重跑 `migrate.py apply`，
+  它会从记录的状态继续并恢复 `bkn-backend`。
+- 保留 `/opt/bkn-charts` 里的 0.1.5 chart 和节点上的 0.1.5 镜像，至少保留到
+  0.2.0 稳定运行一段时间。
+
+---
+
+## 7. 风险清单
+
+1. **K8s 1.23.14 低于官方最低 1.24**：0.2.0 chart 可能使用新 API；第 3.8 步渲染
+   必做，有条件再加 `kubectl apply --dry-run=server` 验证渲染结果。
+2. **Kafka 权限 / Admin 镜像**：外置 Kafka 必须允许创建/描述 topic，或预建；
+   `OPENBKN_TRACE_KAFKA_ADMIN_IMAGE` 必须显式提供，否则安装器在第一个 Kafka
+   Admin Job 就停。
+3. **topic 时间戳类型**：已有 topic 若是 `CreateTime`，安装器会停止；测试环境可
+   `--alter` 成 `LogAppendTime`，只影响新消息。
+4. **`bkn-trace-evidence-kafka` Secret 缺失**：必须在升级前创建；安装器不会为
+   外置 Kafka 生成密码。
+5. **历史数据不转换**：0.1.5 的历史日志/Trace/Evidence 在 0.2.0 不可见；如果
+   以后需要，必须另做兼容方案。
+6. **没有默认 StorageClass**：检查 `bkn-sample-studio` 是否产生 PVC；若 Pending，
+   先停升级并处理。
+7. **自定义 Ingress**：新路径漏加会 404；装完必须跑 live/manual diff。
+8. **手工补丁被覆盖**：`hostAliases` 等不在 `my-config.yaml` 里的值，升级后必须回填。
+9. **Vega / bkn-agent 单副本**：升级期间有服务空窗；窗口内不要并发跑任务。
+
+---
+
+## 附录 A：Kafka topic 检查/创建
+
+`client.properties`：
+
+```properties
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="kafkauser" password="<KAFKA_PASSWORD>";
+```
+
+```bash
+export KAFKA_ADMIN_IMAGE='<带 kafka-topics.sh 的镜像>'
+BOOTSTRAP=10.67.51.8:9092
+CFG=/var/lib/docker/bkn-upgrade-0.2.0/backup/kafka-client.properties
+
+for t in openbkn.evidence.v1 openbkn.audit.v1; do
+  echo "===== $t"
+  docker run --rm --network host -v "$CFG":/tmp/client.properties:ro \
+    "$KAFKA_ADMIN_IMAGE" \
+    kafka-topics.sh --bootstrap-server "$BOOTSTRAP" \
+      --command-config /tmp/client.properties --describe --topic "$t" \
+    || docker run --rm --network host -v "$CFG":/tmp/client.properties:ro \
+      "$KAFKA_ADMIN_IMAGE" \
+      kafka-topics.sh --bootstrap-server "$BOOTSTRAP" \
+        --command-config /tmp/client.properties \
+        --create --topic "$t" --partitions 1 --replication-factor 1 \
+        --config message.timestamp.type=LogAppendTime
+done
+```
+
+已有 topic 但时间戳类型不对：
+
+```bash
+docker run --rm --network host -v "$CFG":/tmp/client.properties:ro \
+  "$KAFKA_ADMIN_IMAGE" \
+  kafka-configs.sh --bootstrap-server "$BOOTSTRAP" \
+    --command-config /tmp/client.properties \
+    --alter --entity-type topics --entity-name openbkn.evidence.v1 \
+    --add-config message.timestamp.type=LogAppendTime
+```
+
+---
+
+## 附录 B：`kn_proxy_outbox` 运行环境
+
+`bkn-migrate:0.1.5` 是 0.1.5 升级时构建的 `python:3.9-slim + pymysql +
+mariadb-client` 镜像。确认它还在：
+
+```bash
+docker images | grep bkn-migrate
+```
+
+不在的话按 `bkn-0.1.4-to-0.1.5-upgrade.md` §P1.3 重建。容器还需要：
+
+- 挂载 `kubectl` 二进制和 `~/.kube/config`（`service_control.sh` 用它停/起
+  `bkn-backend`）。上面的 `/usr/bin/kubectl` 按实际路径调整（`command -v kubectl`）。
+- 设置 `HOME=/reports`，让迁移报告落到宿主机。
+- 设置 `BKN_DB_*` 指向外置 MariaDB。
+
+---
+
+## 附录 C：后续 0.2.0 → 0.2.1
+
+0.2.0 稳定后再做第二跳，步骤见单独方案，核心差异：
+
+- 17 个 release，新增 beta `bkn-project`（装不装需单独决定；0.2.2 会移除它）。
+- 新增 `/api/bkn-backend/v2`、`/api/ontology-query/v2`、bkn-agent public ingress 路径。
+- 新增 `publicIngress.className` 配置键。
+- 一次性 Object Metrics V1 迁移（dry-run → apply）。
+- 0.2.1 的 `bkn-project` 需要 5Gi PVC；本集群无默认 SC，需静态 PV 或跳过。
