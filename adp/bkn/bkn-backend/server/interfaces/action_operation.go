@@ -85,8 +85,8 @@ func ValidateActionOperation(at *ActionType) error {
 	if cfg.Type == ActionOperationEvent {
 		return validateEventOperation(at)
 	}
-	if cfg.EventClass != "" || cfg.Targets != nil {
-		return fmt.Errorf("event_class and targets are only valid for record-event operations")
+	if cfg.EventClass != "" {
+		return fmt.Errorf("event_class is only valid for record-event operations")
 	}
 	switch cfg.Type {
 	case ActionOperationObject, ActionOperationRelation:
@@ -146,8 +146,9 @@ func ValidateActionOperation(at *ActionType) error {
 		case "input":
 			inputs[p.Name] = true
 		case "property":
-			if at.ObjectTypeID == "" {
-				return fmt.Errorf("property parameter %q requires an object type", p.Name)
+			// A tool action binds no object type; with a condition it acts on the condition's.
+			if at.ObjectTypeID == "" && (at.Condition == nil || at.Condition.ObjectTypeID == "") {
+				return fmt.Errorf("property parameter %q requires an object type: bind one, or give a tool operation a condition on one", p.Name)
 			}
 			if value, ok := p.Value.(string); !ok || value == "" {
 				return fmt.Errorf("property parameter %q requires a property name", p.Name)
@@ -166,6 +167,11 @@ func ValidateActionOperation(at *ActionType) error {
 	}
 	if cfg.Type == ActionOperationRelation && (!identities[ActionValueSourceIdentity] || !identities[ActionValueTargetIdentity]) {
 		return fmt.Errorf("relation parameters must bind both source_identity and target_identity")
+	}
+	if cfg.Targets != nil {
+		if err := validateApplicabilityTargets(at, inputs); err != nil {
+			return err
+		}
 	}
 	if err := ValidateActionConditionReferences(at.Condition, at.ObjectTypeID, inputs); err != nil {
 		return err
