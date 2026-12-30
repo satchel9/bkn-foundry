@@ -9,6 +9,8 @@ package driveradapters
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -109,6 +111,30 @@ func Test_ValidateObjectType(t *testing.T) {
 			}
 			err := ValidateObjectType(ctx, ot, true)
 			So(err, ShouldNotBeNil)
+		})
+
+		Convey("Primary keys accept date, datetime, and timestamp but not time\n", func() {
+			newObjectType := func(keyType string) *interfaces.ObjectType {
+				return &interfaces.ObjectType{
+					ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+						OTID:   "ot1",
+						OTName: "object1",
+						DataProperties: []*interfaces.DataProperty{
+							{Name: "trade_date", Type: keyType, DisplayName: "trade_date"},
+						},
+						PrimaryKeys: []string{"trade_date"},
+						DisplayKey:  "trade_date",
+					},
+				}
+			}
+			for _, keyType := range []string{"date", "datetime", "timestamp"} {
+				So(ValidateObjectType(ctx, newObjectType(keyType), true), ShouldBeNil)
+			}
+
+			err := ValidateObjectType(ctx, newObjectType("time"), true)
+			So(err, ShouldNotBeNil)
+			httpErr := err.(*httperrors.HTTPError)
+			So(httpErr.ErrorCode, ShouldEqual, berrors.BknBackend_ObjectType_InvalidParameter)
 		})
 
 		Convey("Failed with empty display key\n", func() {
@@ -712,6 +738,39 @@ func TestValidateObjectTypeLocalizesInvalidParameterDetails(t *testing.T) {
 			}
 			if got, ok := httpErr.ErrorDetails.(string); !ok || got != testCase.want {
 				t.Fatalf("error_details = %#v, want %q", httpErr.ErrorDetails, testCase.want)
+			}
+		})
+	}
+}
+
+func TestObjectTypeRejectsDuplicatePrimaryKeys(t *testing.T) {
+	ctx := i18n.WithLanguage(t.Context(), i18n.AmericanEnglish)
+	for _, strictMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strictMode), func(t *testing.T) {
+			objectType := &interfaces.ObjectType{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{
+				OTID: "device", OTName: "Device",
+			}}
+			for index := 0; index < 17; index++ {
+				name := fmt.Sprintf("key_%d", index)
+				objectType.DataProperties = append(objectType.DataProperties, &interfaces.DataProperty{
+					Name: name, Type: "string", DisplayName: name,
+				})
+				objectType.PrimaryKeys = append(objectType.PrimaryKeys, name)
+			}
+			objectType.DisplayKey = objectType.PrimaryKeys[0]
+			if err := ValidateObjectType(ctx, objectType, strictMode); err != nil {
+				t.Fatalf("17 distinct primary keys should remain valid: %v", err)
+			}
+
+			objectType.PrimaryKeys = []string{"key_0", "key_1", "key_0"}
+			err := ValidateObjectType(ctx, objectType, strictMode)
+			httpErr, ok := err.(*httperrors.HTTPError)
+			if !ok || httpErr.HTTPCode != http.StatusBadRequest ||
+				httpErr.BaseError.ErrorCode != berrors.BknBackend_ObjectType_InvalidParameter {
+				t.Fatalf("expected invalid parameter HTTP 400, got %v", err)
+			}
+			if detail, _ := httpErr.ErrorDetails.(string); !strings.Contains(detail, "key_0") {
+				t.Fatalf("error details do not identify the duplicate key: %q", detail)
 			}
 		})
 	}

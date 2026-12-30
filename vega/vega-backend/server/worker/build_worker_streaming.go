@@ -158,12 +158,12 @@ func (sbw *streamingBuildWorker) Run(ctx context.Context, buildTaskInfo *interfa
 	}
 
 	indexName := buildIndexName(resource.ID, buildTaskInfo.ID)
-	err = createManagedLocalIndex(ctx, sbw.lim, indexName, buildTaskInfo, resource)
+	targetSchema, err := createManagedLocalIndex(ctx, sbw.lim, indexName, buildTaskInfo, resource)
 	if err != nil {
 		return fmt.Errorf("create local index failed: %w", err)
 	}
 	// Execute build
-	err = sbw.executeBuild(ctx, catalog, resource, buildTaskInfo, indexName, database, tableName)
+	err = sbw.executeBuild(ctx, catalog, resource, buildTaskInfo, indexName, database, tableName, buildTemporalFields(targetSchema))
 	if err != nil {
 		_, _ = sbw.bts.InternalMarkFailed(ctx, nil, taskID, err.Error(), nil)
 		return err
@@ -175,7 +175,7 @@ func (sbw *streamingBuildWorker) Run(ctx context.Context, buildTaskInfo *interfa
 
 // executeBuild executes the build logic
 func (sbw *streamingBuildWorker) executeBuild(ctx context.Context, catalog *interfaces.Catalog, resource *interfaces.Resource,
-	buildTaskInfo *interfaces.BuildTask, indexName string, database string, tableName string) error {
+	buildTaskInfo *interfaces.BuildTask, indexName string, database string, tableName string, temporalFields []*interfaces.Property) error {
 	// Use the connector name as the Kafka topic prefix
 	topic := fmt.Sprintf("%s-%s.%s", interfaces.BuildTopicPrefix, catalog.ID, tableName)
 	groupID := fmt.Sprintf("%s-%s", interfaces.BuildTopicPrefix, resource.ID)
@@ -195,7 +195,7 @@ func (sbw *streamingBuildWorker) executeBuild(ctx context.Context, catalog *inte
 	logger.Infof("Started Kafka subscription for topic %s with group ID %s", topic, groupID)
 
 	pipeline := &embeddingPipeline{mfs: sbw.mfs}
-	outputFields := buildIndexableFieldNames(resource.SchemaDefinition)
+	schema := buildIndexableSchema(resource.SchemaDefinition)
 
 	err = sbw.createKafkaConnector(ctx, catalog, resource, database, tableName)
 	if err != nil {
@@ -326,8 +326,8 @@ func (sbw *streamingBuildWorker) executeBuild(ctx context.Context, catalog *inte
 				// Determine operation type
 				switch op {
 				case "r", "c":
-					if err := sbw.handleCreateOperation(ctx, keyMap, after, indexName, buildTaskInfo, pipeline, outputFields, resource.SchemaDefinition, valueMap["schema"]); err != nil {
-						if !errors.Is(err, errStreamingDocumentWrite) {
+					if err := sbw.handleCreateOperation(ctx, keyMap, after, indexName, buildTaskInfo, pipeline, schema, temporalFields, valueMap["schema"]); err != nil {
+						if !errors.Is(err, errStreamingDocumentWrite) || errors.Is(err, errPermanentIndexWrite) {
 							return err
 						}
 						logger.Errorf("Failed to handle streaming create operation: %v", err)
@@ -336,14 +336,17 @@ func (sbw *streamingBuildWorker) executeBuild(ctx context.Context, catalog *inte
 					}
 				case "u":
 					// Update operation
-					if err := sbw.handleUpdateOperation(ctx, keyMap, after, indexName, buildTaskInfo, pipeline, outputFields, resource.SchemaDefinition, valueMap["schema"]); err != nil {
+					if err := sbw.handleUpdateOperation(ctx, keyMap, after, indexName, buildTaskInfo, pipeline, schema, temporalFields, valueMap["schema"]); err != nil {
+						if errors.Is(err, errPermanentIndexWrite) {
+							return err
+						}
 						logger.Errorf("Failed to handle update operation: %v", err)
 						time.Sleep(retryInterval)
 						continue
 					}
 				case "d":
 					// Delete operation
-					if err := sbw.handleDeleteOperation(ctx, keyMap, indexName, buildTaskInfo); err != nil {
+					if err := sbw.handleDeleteOperation(ctx, keyMap, indexName, buildTaskInfo, schema); err != nil {
 						logger.Errorf("Failed to handle delete operation: %v", err)
 						time.Sleep(retryInterval)
 						continue
@@ -546,12 +549,13 @@ func streamingDatabase(catalog *interfaces.Catalog) (string, error) {
 	}
 }
 
-func (sbw *streamingBuildWorker) handleCreateOperation(ctx context.Context, keyMap, after map[string]any, indexName string, buildTaskInfo *interfaces.BuildTask, pipeline *embeddingPipeline, outputFields []string, schema []*interfaces.Property, messageSchema any) error {
-	document := filterBuildDocumentFields(after, outputFields)
-	if err := normalizeBuildDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
+func (sbw *streamingBuildWorker) handleCreateOperation(ctx context.Context, keyMap, after map[string]any, indexName string,
+	buildTaskInfo *interfaces.BuildTask, pipeline *embeddingPipeline, schema, temporalFields []*interfaces.Property, messageSchema any) error {
+	document := projectStreamingFields(after, schema)
+	if err := normalizeCDCDocumentFields(document, schema, messageSchema); err != nil {
 		return fmt.Errorf("normalize streaming document: %w", err)
 	}
-	kafkaKeyValues, err := getKafkaKeyValues(buildTaskInfo.IndexConfig.PrimaryKeyFields, keyMap)
+	kafkaKeyValues, err := getKafkaKeyValues(buildTaskInfo.IndexConfig.PrimaryKeyFields, keyMap, schema)
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
@@ -564,16 +568,17 @@ func (sbw *streamingBuildWorker) handleCreateOperation(ctx context.Context, keyM
 			return fmt.Errorf("vectorize streaming document: %w", err)
 		}
 	}
-	if err := indexBuildDocuments(ctx, sbw.lim, indexName, map[string]map[string]any{docID: document}); err != nil {
+	if err := indexBuildDocuments(ctx, sbw.lim, indexName, map[string]map[string]any{docID: document}, temporalFields); err != nil {
 		return fmt.Errorf("%w: %w", errStreamingDocumentWrite, err)
 	}
 	return nil
 }
 
 // handleUpdateOperation handles update operations.
-func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyMap, after map[string]any, indexName string, buildTaskInfo *interfaces.BuildTask, pipeline *embeddingPipeline, outputFields []string, schema []*interfaces.Property, messageSchema any) error {
+func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyMap, after map[string]any, indexName string,
+	buildTaskInfo *interfaces.BuildTask, pipeline *embeddingPipeline, schema, temporalFields []*interfaces.Property, messageSchema any) error {
 	documentIDFields := buildTaskInfo.IndexConfig.PrimaryKeyFields
-	kafkaKeyValues, err := getKafkaKeyValues(documentIDFields, keyMap)
+	kafkaKeyValues, err := getKafkaKeyValues(documentIDFields, keyMap, schema)
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
@@ -583,7 +588,7 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 	}
 
 	// Create updated document from the after data
-	document := filterBuildDocumentFields(after, outputFields)
+	document := projectStreamingFields(after, schema)
 
 	newKeyValues, err := extractKeyValues(documentIDFields, document)
 	if err != nil {
@@ -593,7 +598,7 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 	if err != nil {
 		return fmt.Errorf("generate new document ID: %w", err)
 	}
-	if err := normalizeBuildDocumentFields(document, schema, debeziumAfterLogicalTypes(messageSchema)); err != nil {
+	if err := normalizeCDCDocumentFields(document, schema, messageSchema); err != nil {
 		return fmt.Errorf("normalize streaming document: %w", err)
 	}
 	if buildTaskHasEmbedding(buildTaskInfo) {
@@ -601,7 +606,7 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 			return fmt.Errorf("vectorize updated document: %w", err)
 		}
 	}
-	err = indexBuildDocuments(ctx, sbw.lim, indexName, map[string]map[string]any{newDocID: document})
+	err = indexBuildDocuments(ctx, sbw.lim, indexName, map[string]map[string]any{newDocID: document}, temporalFields)
 	if err != nil {
 		return fmt.Errorf("failed to update document in local index: %w", err)
 	}
@@ -614,19 +619,23 @@ func (sbw *streamingBuildWorker) handleUpdateOperation(ctx context.Context, keyM
 	return nil
 }
 
-func filterBuildDocumentFields(document map[string]any, outputFields []string) map[string]any {
-	filtered := make(map[string]any, len(outputFields))
-	for _, field := range outputFields {
-		if value, exists := document[field]; exists {
-			filtered[field] = value
+// projectStreamingFields 将物理列名转换为构建索引使用的公开名。
+func projectStreamingFields(document map[string]any, schema []*interfaces.Property) map[string]any {
+	if document == nil {
+		return nil
+	}
+	projected := make(map[string]any, min(len(document), len(schema)))
+	for _, property := range schema {
+		if value, exists := document[property.OriginalName]; exists {
+			projected[property.Name] = value
 		}
 	}
-	return filtered
+	return projected
 }
 
 // handleDeleteOperation handles deletion operations.
-func (sbw *streamingBuildWorker) handleDeleteOperation(ctx context.Context, keyMap map[string]any, indexName string, buildTaskInfo *interfaces.BuildTask) error {
-	kafkaKeyValues, err := getKafkaKeyValues(buildTaskInfo.IndexConfig.PrimaryKeyFields, keyMap)
+func (sbw *streamingBuildWorker) handleDeleteOperation(ctx context.Context, keyMap map[string]any, indexName string, buildTaskInfo *interfaces.BuildTask, schema []*interfaces.Property) error {
+	kafkaKeyValues, err := getKafkaKeyValues(buildTaskInfo.IndexConfig.PrimaryKeyFields, keyMap, schema)
 	if err != nil {
 		return fmt.Errorf("extract Kafka key values: %w", err)
 	}
@@ -657,9 +666,9 @@ func (sbw *streamingBuildWorker) checkConnectorNeedToStop(ctx context.Context, c
 	return true, nil
 }
 
-// getKafkaKeyValues extracts the task's document-ID fields from a Kafka key.
-func getKafkaKeyValues(documentIDFields []string, keyMap map[string]any) ([]interfaces.KeyValue, error) {
-	return extractKeyValues(documentIDFields, keyMap)
+// getKafkaKeyValues 按任务主键的公开名和顺序生成与批量构建一致的主键元组。
+func getKafkaKeyValues(documentIDFields []string, keyMap map[string]any, schema []*interfaces.Property) ([]interfaces.KeyValue, error) {
+	return extractKeyValues(documentIDFields, projectStreamingFields(keyMap, schema))
 }
 
 // buildTableName 由连接器根据原始表元数据生成 CDC 名称，不连接源数据库。
@@ -677,6 +686,33 @@ func (sbw *streamingBuildWorker) buildTableName(ctx context.Context, catalog *in
 		return "", err
 	}
 	return tableConnector.BuildOriginalName(meta), nil
+}
+
+// normalizeCDCDocumentFields 根据 CDC 消息声明的逻辑类型规范化索引文档。
+func normalizeCDCDocumentFields(document map[string]any, properties []*interfaces.Property, messageSchema any) error {
+	logicalTypes := debeziumAfterLogicalTypes(messageSchema)
+	for _, property := range properties {
+		if property == nil {
+			continue
+		}
+		value := document[property.Name]
+		if value == nil {
+			continue
+		}
+		switch property.Type {
+		case interfaces.DataType_Date, interfaces.DataType_Time:
+			document[property.Name] = normalizeCDCDateOrTime(property.Type, value, logicalTypes[property.OriginalName])
+		case interfaces.DataType_Datetime, interfaces.DataType_Timestamp:
+			document[property.Name] = normalizeCDCTimestamp(value, logicalTypes[property.OriginalName])
+		case interfaces.DataType_Json:
+			normalized, err := normalizeJSONValue(value)
+			if err != nil {
+				return fmt.Errorf("JSON field %q: %w", property.Name, err)
+			}
+			document[property.Name] = normalized
+		}
+	}
+	return nil
 }
 
 // debeziumAfterLogicalTypes 读取 after 字段的逻辑类型，避免从数字大小推断 CDC 时间单位。

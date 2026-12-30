@@ -52,6 +52,11 @@ type ObjectQueryBaseOnObjectType struct {
 	// returned to API clients.
 	EffectiveRowFilterDigest string `json:"-"`
 	RowFilterNoResults       bool   `json:"-"`
+	// FollowPages fills Limit from several pages when an HTTP API resource
+	// refuses Limit and Offset as one page. Internal reads, whose limit is not a
+	// page size the caller chose, set it; a public object query reports the
+	// refusal instead.
+	FollowPages bool `json:"-"`
 	CommonQueryParameters
 
 	// Compatibility fields for validating identities and property sets in property queries.
@@ -179,6 +184,10 @@ type ObjectType struct {
 	UpdateTime int64       `json:"update_time" mapstructure:"update_time"`
 
 	ModuleType string `json:"module_type"`
+
+	// IncrementalKey names the property that shows the data's changes. It decides
+	// whether a result may be cached and is not part of any response.
+	IncrementalKey string `json:"-" mapstructure:"-"`
 }
 
 type ObjectTypeStatus struct {

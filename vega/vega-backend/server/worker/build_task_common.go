@@ -17,8 +17,8 @@ import (
 	"github.com/mohae/deepcopy"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/table"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
@@ -76,30 +76,34 @@ func extractKeyValues(fields []string, document map[string]any) ([]interfaces.Ke
 		if !exists {
 			return nil, fmt.Errorf("build document ID: build key field %q is missing", field)
 		}
+		// 读取索引文档原始时刻的精度，用于构建键及游标。
+		if timestamp, ok := value.(common.MillisTime); ok {
+			value = timestamp.Time
+		}
 		values = append(values, interfaces.KeyValue{Key: field, Value: value})
 	}
 	return values, nil
 }
 
-// normalizeBuildDocumentFields 规范源端 JSON、日历日期与日内时间，不套用 HTTP 过滤输入的接受集。
-// sourceTypes 来自 CDC 消息 schema；缺失逻辑类型时不猜测数字的时间单位。
-func normalizeBuildDocumentFields(document map[string]any, properties []*interfaces.Property, sourceTypes map[string]string) error {
+// normalizeBatchDocumentFields 根据字段定义规范化批量读取的索引文档。
+func normalizeBatchDocumentFields(document map[string]any, properties []*interfaces.Property) error {
 	for _, property := range properties {
-		if property == nil || (property.Type != interfaces.DataType_Json && property.Type != interfaces.DataType_Time && property.Type != interfaces.DataType_Date) {
+		if property == nil {
+			continue
+		}
+		if property.Type == interfaces.DataType_Datetime || property.Type == interfaces.DataType_Timestamp {
+			format, _ := property.Attributes["format"].(string)
+			local_index.NormalizeDocumentDatetimeField(document, property.Name, format)
 			continue
 		}
 		value, exists := document[property.Name]
 		if !exists || value == nil {
 			continue
 		}
-
-		if property.Type == interfaces.DataType_Time || property.Type == interfaces.DataType_Date {
-			logicalType := sourceTypes[property.Name]
-			if logicalType == "" {
-				logicalType = sourceTypes[property.OriginalName]
-			}
-			document[property.Name] = normalizeBuildTemporalValue(property.Type, value, logicalType)
-		} else {
+		switch property.Type {
+		case interfaces.DataType_Time, interfaces.DataType_Date:
+			document[property.Name] = normalizeDateOrTime(property.Type, value)
+		case interfaces.DataType_Json:
 			normalized, err := normalizeJSONValue(value)
 			if err != nil {
 				return fmt.Errorf("JSON field %q: %w", property.Name, err)
@@ -173,43 +177,50 @@ func cancelBuildTaskForDeletedParent(ctx context.Context, bts interfaces.BuildTa
 }
 
 // createManagedLocalIndex creates a build-task local index through LocalIndexManager.
-func createManagedLocalIndex(ctx context.Context, lim interfaces.LocalIndexManager, indexName string, buildTask *interfaces.BuildTask, resource *interfaces.Resource) error {
+func createManagedLocalIndex(ctx context.Context, lim interfaces.LocalIndexManager, indexName string,
+	buildTask *interfaces.BuildTask, resource *interfaces.Resource) ([]*interfaces.Property, error) {
 	schema, err := buildLocalIndexSchema(buildTask, resource)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exist, err := lim.CheckIndexExist(ctx, indexName)
 	if err != nil {
-		return fmt.Errorf("check local index exist failed: %w", err)
+		return nil, fmt.Errorf("check local index exist failed: %w", err)
 	}
 	if exist {
-		return nil
+		return schema, nil
 	}
-	return lim.CreateIndex(ctx, indexName, schema, map[string]string{
+	if err := lim.CreateIndex(ctx, indexName, schema, map[string]string{
 		"resource_id":   resource.ID,
 		"build_task_id": buildTask.ID,
-	})
+	}, true); err != nil {
+		return nil, err
+	}
+	return schema, nil
 }
 
 func recreateManagedLocalIndex(ctx context.Context, lim interfaces.LocalIndexManager, indexName string,
-	buildTask *interfaces.BuildTask, resource *interfaces.Resource) error {
+	buildTask *interfaces.BuildTask, resource *interfaces.Resource) ([]*interfaces.Property, error) {
 	schema, err := buildLocalIndexSchema(buildTask, resource)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	exists, err := lim.CheckIndexExist(ctx, indexName)
 	if err != nil {
-		return fmt.Errorf("check local index exist failed: %w", err)
+		return nil, fmt.Errorf("check local index exist failed: %w", err)
 	}
 	if exists {
 		if err := lim.DeleteIndex(ctx, indexName); err != nil {
-			return fmt.Errorf("delete local index before full rebuild: %w", err)
+			return nil, fmt.Errorf("delete local index before full rebuild: %w", err)
 		}
 	}
-	return lim.CreateIndex(ctx, indexName, schema, map[string]string{
+	if err := lim.CreateIndex(ctx, indexName, schema, map[string]string{
 		"resource_id":   resource.ID,
 		"build_task_id": buildTask.ID,
-	})
+	}, true); err != nil {
+		return nil, err
+	}
+	return schema, nil
 }
 
 func requireManagedLocalIndex(ctx context.Context, lim interfaces.LocalIndexManager, indexName string) error {
@@ -224,6 +235,21 @@ func requireManagedLocalIndex(ctx context.Context, lim interfaces.LocalIndexMana
 }
 
 func buildLocalIndexSchema(buildTask *interfaces.BuildTask, resource *interfaces.Resource) ([]*interfaces.Property, error) {
+	buildResource, err := buildIndexResource(buildTask, resource)
+	if err != nil {
+		return nil, err
+	}
+	schema, err := local_index.PrepareIndexSchema(buildResource)
+	if err != nil {
+		return nil, err
+	}
+	if err := local_index.ValidateIndexDecimalPrecision(schema); err != nil {
+		return nil, err
+	}
+	return schema, nil
+}
+
+func buildIndexResource(buildTask *interfaces.BuildTask, resource *interfaces.Resource) (*interfaces.Resource, error) {
 	var schema []*interfaces.Property
 	if resource.SchemaDefinition != nil {
 		schemaDefinition, ok := deepcopy.Copy(resource.SchemaDefinition).([]*interfaces.Property)
@@ -253,11 +279,9 @@ func buildLocalIndexSchema(buildTask *interfaces.BuildTask, resource *interfaces
 	if err := validateTaskEmbeddingFeatures(schema, buildTask); err != nil {
 		return nil, err
 	}
-	columns, err := table.ColumnMetadata(resource)
-	if err != nil {
-		return nil, err
-	}
-	return local_index.DecimalIndexSchema(buildIndexableSchema(schema), columns)
+	buildResource := *resource
+	buildResource.SchemaDefinition = buildIndexableSchema(schema)
+	return &buildResource, nil
 }
 
 func buildIndexableSchema(schema []*interfaces.Property) []*interfaces.Property {
@@ -330,15 +354,10 @@ func buildTaskHasEmbedding(buildTask *interfaces.BuildTask) bool {
 	return false
 }
 
-// analyzerOf returns the analyzer name from fulltext feature configuration, or an empty string when absent.
+// analyzerOf 返回全文特征去除首尾空白后的分词器名称。
 func analyzerOf(config map[string]any) string {
-	if config == nil {
-		return ""
-	}
-	if v, ok := config["analyzer"].(string); ok {
-		return v
-	}
-	return ""
+	analyzer, _ := config["analyzer"].(string)
+	return strings.TrimSpace(analyzer)
 }
 
 func validateTaskFulltextFeatures(schema []*interfaces.Property, buildTask *interfaces.BuildTask) error {
@@ -365,14 +384,19 @@ func validateTaskFulltextFeatures(schema []*interfaces.Property, buildTask *inte
 			if !ok {
 				return fmt.Errorf("resource schema fulltext field %q is not in build task index config", fieldName)
 			}
-			taskAnalyzer := fulltextConfig.Analyzer
+			taskAnalyzer := strings.TrimSpace(fulltextConfig.Analyzer)
 			schemaAnalyzer := analyzerOf(feature.Config)
 			if schemaAnalyzer != "" && schemaAnalyzer != taskAnalyzer {
 				return fmt.Errorf("resource schema fulltext analyzer %q for field %q does not match build task analyzer %q", schemaAnalyzer, fieldName, taskAnalyzer)
 			}
-			if taskAnalyzer != "" && schemaAnalyzer == "" {
-				feature.Config = map[string]any{"analyzer": taskAnalyzer}
+			if taskAnalyzer == "" {
+				delete(feature.Config, "analyzer")
+				continue
 			}
+			if feature.Config == nil {
+				feature.Config = map[string]any{}
+			}
+			feature.Config["analyzer"] = taskAnalyzer
 		}
 	}
 	for field := range fulltextConfigs {
@@ -436,10 +460,29 @@ func indexFeatureFieldName(prop *interfaces.Property, feature *interfaces.Proper
 	return prop.Name
 }
 
-// indexBuildDocuments 适配构建流水线的 ID 映射；全部写入成功后调用方才可推进 checkpoint。
-func indexBuildDocuments(ctx context.Context, lim interfaces.LocalIndexManager, indexName string, documents map[string]map[string]any) error {
+func buildTemporalFields(schema []*interfaces.Property) []*interfaces.Property {
+	var fields []*interfaces.Property
+	for _, prop := range schema {
+		if prop != nil && interfaces.DataType_HasDatePart(prop.Type) {
+			fields = append(fields, prop)
+		}
+	}
+	return fields
+}
+
+var errPermanentIndexWrite = errors.New("permanent index write failure")
+
+// indexBuildDocuments 原地编码传入文档的指定时间字段，整批编码成功后才提交写入。
+// 调用方须先提取文档 ID 和游标值，并在全部写入成功后推进 checkpoint。
+func indexBuildDocuments(ctx context.Context, lim interfaces.LocalIndexManager, indexName string,
+	documents map[string]map[string]any, temporalFields []*interfaces.Property) error {
 	writes := make([]interfaces.DocumentWrite, 0, len(documents))
 	for id, document := range documents {
+		for _, field := range temporalFields {
+			if err := local_index.EncodeDocumentTemporalField(document, field); err != nil {
+				return fmt.Errorf("encode index document %q field %q: %w", id, field.Name, err)
+			}
+		}
 		writes = append(writes, interfaces.DocumentWrite{ID: id, Document: document})
 	}
 	results, err := lim.IndexDocuments(ctx, indexName, writes)
@@ -451,7 +494,11 @@ func indexBuildDocuments(ctx context.Context, lim interfaces.LocalIndexManager, 
 	}
 	for i, result := range results {
 		if result.ID != writes[i].ID || result.Status < 200 || result.Status >= 300 {
-			return fmt.Errorf("index document %q failed with status %d", writes[i].ID, result.Status)
+			err := fmt.Errorf("index document %q failed with status %d", writes[i].ID, result.Status)
+			if result.ID == writes[i].ID && result.Status >= 300 && !result.Retryable {
+				return fmt.Errorf("%w: %w", errPermanentIndexWrite, err)
+			}
+			return err
 		}
 	}
 	return nil

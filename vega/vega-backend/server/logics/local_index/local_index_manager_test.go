@@ -31,8 +31,8 @@ func TestLocalIndexManagerValidateFilterCondition(t *testing.T) {
 	want := errors.New("conversion failed")
 	for _, failure := range []error{nil, want} {
 		connector := newLocalIndexTestConnector(gomock.NewController(t))
-		connector.EXPECT().ConvertFilterCondition(condition, gomock.Any()).DoAndReturn(
-			func(got interfaces.FilterCondition, schema []*interfaces.Property) (map[string]any, error) {
+		connector.EXPECT().ConvertFilterCondition(condition, gomock.Any(), nil).DoAndReturn(
+			func(got interfaces.FilterCondition, schema []*interfaces.Property, _ map[string]interfaces.IndexFieldMeta) (map[string]any, error) {
 				assert.Same(t, condition, got)
 				require.Len(t, schema, 1)
 				assert.Equal(t, "created", schema[0].OriginalName)
@@ -206,6 +206,99 @@ func TestLocalIndexManagerValidateAnalyzerUsesRefreshedSnapshot(t *testing.T) {
 }
 
 func TestLocalIndexManagerListDocuments(t *testing.T) {
+	t.Run("binds a public group field to the projected keyword property", func(t *testing.T) {
+		connector := newLocalIndexTestConnector(gomock.NewController(t))
+		manager := &localIndexManager{lic: connector}
+		resource := &interfaces.Resource{Category: interfaces.ResourceCategoryDataset, SchemaDefinition: []*interfaces.Property{
+			{Name: "body", OriginalName: "source_body", Type: interfaces.DataType_Text, Features: []interfaces.PropertyFeature{
+				{FeatureName: "raw", FeatureType: interfaces.PropertyFeatureType_Keyword, Config: map[string]any{"ignore_above": 32}},
+			}},
+		}}
+		params := &interfaces.ResourceDataQueryParams{GroupBy: []*interfaces.GroupByItem{{Property: "body"}}}
+		connector.EXPECT().ExecuteQuery(gomock.Any(), "index", gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, _ string, queryResource *interfaces.Resource,
+				request *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+				require.Len(t, queryResource.SchemaDefinition, 2)
+				field := queryResource.SchemaDefinition[1]
+				assert.Equal(t, "body.raw", field.OriginalName)
+				assert.Equal(t, 32, field.Attributes["ignore_above"])
+				assert.Same(t, field, request.IndexKeywordFields["body"])
+				assert.Equal(t, "body", request.GroupBy[0].Property)
+				return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"body": "example"}}}, nil
+			})
+		result, err := manager.ListDocuments(t.Context(), "index", resource, params)
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{{"body": "example"}}, result.Entries)
+		assert.Nil(t, params.IndexKeywordFields)
+	})
+
+	t.Run("table query type follows precision even when the saved format is milliseconds", func(t *testing.T) {
+		connector := newLocalIndexTestConnector(gomock.NewController(t))
+		resource := &interfaces.Resource{Category: interfaces.ResourceCategoryTable, SchemaDefinition: []*interfaces.Property{
+			{Name: "observed", OriginalName: "source_at", Type: interfaces.DataType_Timestamp,
+				Attributes: map[string]any{"format": "strict_date_optional_time"}},
+			{Name: "recorded", OriginalName: "source_recorded", Type: interfaces.DataType_Datetime},
+			{Name: "amount", OriginalName: "source_amount", Type: interfaces.DataType_Decimal},
+		}, SourceMetadata: map[string]any{"columns": []interfaces.TableColumnMeta{
+			{Name: "source_at", DatetimePrecision: 6},
+			{Name: "source_recorded", DatetimePrecision: 6},
+			{Name: "source_amount", NumPrecision: 12, NumScale: 0},
+		}}}
+		params := &interfaces.ResourceDataQueryParams{}
+		connector.EXPECT().ExecuteQuery(gomock.Any(), "index", gomock.Any(), params).DoAndReturn(
+			func(_ context.Context, _ string, queryResource *interfaces.Resource, _ *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+				require.Len(t, queryResource.SchemaDefinition, 3)
+				observed := queryResource.SchemaDefinition[0]
+				assert.Equal(t, map[string]any{"datetime_precision": 6, "format": "strict_date_optional_time_nanos"}, observed.Attributes)
+				assert.Equal(t, "date_nanos", observed.OriginalType)
+				assert.Equal(t, "date_nanos", queryResource.SchemaDefinition[1].OriginalType)
+				assert.Equal(t, map[string]any{"precision": 12, "scale": 0, "coerce": false}, queryResource.SchemaDefinition[2].Attributes)
+				return &interfaces.ResourceDataQueryResult{}, nil
+			})
+		_, err := (&localIndexManager{lic: connector}).ListDocuments(t.Context(), "index", resource, params)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"format": "strict_date_optional_time"}, resource.SchemaDefinition[0].Attributes)
+		assert.Nil(t, resource.SchemaDefinition[1].Attributes)
+		assert.Nil(t, resource.SchemaDefinition[2].Attributes)
+	})
+
+	t.Run("preserves grouped result aliases for sorting and projection", func(t *testing.T) {
+		connector := newLocalIndexTestConnector(gomock.NewController(t))
+		resource := &interfaces.Resource{Category: interfaces.ResourceCategoryDataset, SchemaDefinition: []*interfaces.Property{
+			{Name: "created_at", Type: interfaces.DataType_Datetime},
+		}}
+		params := &interfaces.ResourceDataQueryParams{
+			GroupBy: []*interfaces.GroupByItem{
+				{Property: "created_at", ResultAlias: "created_day", CalendarInterval: "day"},
+				{Property: "created_at", ResultAlias: "created_month", CalendarInterval: "month"},
+			},
+			Sort:         []*interfaces.SortField{{Field: "created_month", Direction: interfaces.DESC_DIRECTION}},
+			OutputFields: []string{"created_day"},
+		}
+		expected := &interfaces.ResourceDataQueryResult{Entries: []map[string]any{
+			{"created_day": json.Number("1767398400000"), "created_month": json.Number("1767225600000")},
+		}}
+		connector.EXPECT().ExecuteQuery(gomock.Any(), "index", gomock.Any(), params).DoAndReturn(
+			func(_ context.Context, _ string, queryResource *interfaces.Resource, request *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+				require.Len(t, queryResource.SchemaDefinition, 1)
+				assert.Equal(t, "created_at", queryResource.SchemaDefinition[0].Name)
+				assert.Equal(t, "created_month", request.Sort[0].Field)
+				assert.Equal(t, []string{"created_day"}, request.OutputFields)
+				return expected, nil
+			})
+		manager := &localIndexManager{lic: connector}
+		result, err := manager.ListDocuments(t.Context(), "index", resource, params)
+		require.NoError(t, err)
+		assert.Equal(t, expected.Entries, result.Entries)
+
+		params.GroupBy[1].Property = "missing"
+		result, err = manager.ListDocuments(t.Context(), "index", resource, params)
+		assert.Nil(t, result)
+		var conditionError *interfaces.ConditionBuildError
+		require.ErrorAs(t, err, &conditionError)
+		assert.ErrorContains(t, err, `field "missing" not found in schema`)
+	})
+
 	t.Run("grouped decimal metadata reaches the connector before result ordering", func(t *testing.T) {
 		for _, countHaving := range []bool{false, true} {
 			connector := newLocalIndexTestConnector(gomock.NewController(t))
@@ -244,6 +337,7 @@ func TestLocalIndexManagerListDocuments(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				connector := newLocalIndexTestConnector(gomock.NewController(t))
 				resource := &interfaces.Resource{
+					Category:       interfaces.ResourceCategoryTable,
 					LocalIndexName: "saved-index",
 					SchemaDefinition: []*interfaces.Property{
 						{Name: "id", Type: interfaces.DataType_Integer},
@@ -297,11 +391,11 @@ func TestLocalIndexManagerListDocuments(t *testing.T) {
 							fields[prop.Name] = prop
 						}
 						assert.Equal(t, "id", fields["id"].OriginalName)
-						assert.Equal(t, "BIGINT", fields["id"].OriginalType)
+						assert.Equal(t, "long", fields["id"].OriginalType)
 						assert.Equal(t, map[string]any{"source_precision": 20}, fields["id"].Attributes)
-						assert.Equal(t, "DECIMAL", fields["amount"].OriginalType)
+						assert.Equal(t, "scaled_float", fields["amount"].OriginalType)
 						assert.Nil(t, fields["amount"].Attributes)
-						assert.Empty(t, fields["body"].OriginalType)
+						assert.Equal(t, "text", fields["body"].OriginalType)
 						assert.Nil(t, fields["body"].Attributes)
 						assert.Equal(t, map[string]any{"ignore_above": 128}, fields["body"].Features[0].Config)
 						return expected, nil
@@ -384,6 +478,21 @@ func TestLocalIndexManagerListDocuments(t *testing.T) {
 		assert.Equal(t, []any{"next"}, gotResult2.SearchAfter)
 		assert.Empty(t, params.SearchAfter)
 	})
+	t.Run("API JSON values retain their native types", func(t *testing.T) {
+		connector := newLocalIndexTestConnector(gomock.NewController(t))
+		manager := &localIndexManager{lic: connector}
+		resource := &interfaces.Resource{
+			Category:         interfaces.ResourceCategoryAPI,
+			SchemaDefinition: []*interfaces.Property{{Name: "payload", Type: interfaces.DataType_Json}},
+		}
+		payload := map[string]any{"items": []any{json.Number("9007199254740993"), true, nil}}
+		connector.EXPECT().ExecuteQuery(gomock.Any(), "api-index", gomock.Any(), gomock.Any()).
+			Return(&interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"payload": payload}}}, nil)
+
+		result, err := manager.ListDocuments(t.Context(), "api-index", resource, &interfaces.ResourceDataQueryParams{})
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{{"payload": payload}}, result.Entries)
+	})
 	t.Run("aggregate alias matching a JSON field stays numeric", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		connector := newLocalIndexTestConnector(ctrl)
@@ -433,7 +542,145 @@ func TestLocalIndexManagerListDocuments(t *testing.T) {
 	assert.Equal(t, "SOURCE_ID", resource.SchemaDefinition[0].OriginalName)
 }
 
+func TestLocalIndexManagerOpenDocumentRead(t *testing.T) {
+	t.Run("binds a cursor sort without changing the public field", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		connector := &struct {
+			*vmock.MockIndexConnector
+			*vmock.MockIndexReadSessionConnector
+		}{newLocalIndexTestConnector(ctrl), vmock.NewMockIndexReadSessionConnector(ctrl)}
+		manager := &localIndexManager{lic: connector}
+		resource := &interfaces.Resource{Category: interfaces.ResourceCategoryDataset, SchemaDefinition: []*interfaces.Property{
+			{Name: "body", Type: interfaces.DataType_Text, Features: []interfaces.PropertyFeature{
+				{FeatureType: interfaces.PropertyFeatureType_Keyword, FeatureName: "raw"},
+			}},
+		}}
+		params := &interfaces.ResourceDataQueryParams{Sort: []*interfaces.SortField{{Field: "body", Direction: "asc"}}}
+		reader := vmock.NewMockQueryPageSession(ctrl)
+		connector.MockIndexReadSessionConnector.EXPECT().OpenIndexRead(t.Context(), "index", gomock.Any(), gomock.Any(), time.Minute).
+			DoAndReturn(func(_ context.Context, _ string, queryResource *interfaces.Resource, request *interfaces.ResourceDataQueryParams,
+				_ time.Duration) (interfaces.QueryPageSession, error) {
+				require.Len(t, queryResource.SchemaDefinition, 2)
+				field := queryResource.SchemaDefinition[1]
+				assert.Equal(t, "body.raw", field.OriginalName)
+				assert.Same(t, field, request.IndexKeywordFields["body"])
+				assert.Equal(t, "body", request.Sort[0].Field)
+				return reader, nil
+			})
+		session, err := manager.OpenDocumentRead(t.Context(), "index", resource, params, time.Minute)
+		require.NoError(t, err)
+		assert.NotNil(t, session)
+		assert.Nil(t, params.IndexKeywordFields)
+	})
+
+	for _, category := range []string{interfaces.ResourceCategoryAPI, interfaces.ResourceCategoryLogicalView} {
+		t.Run(category, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			connector := struct {
+				*vmock.MockIndexConnector
+				*vmock.MockIndexReadSessionConnector
+			}{newLocalIndexTestConnector(ctrl), vmock.NewMockIndexReadSessionConnector(ctrl)}
+			manager := &localIndexManager{lic: connector}
+			resource := &interfaces.Resource{
+				Category:    category,
+				IndexConfig: &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"tenant", "id"}},
+				SchemaDefinition: []*interfaces.Property{
+					{Name: "tenant", Type: interfaces.DataType_String},
+					{Name: "id", Type: interfaces.DataType_UnsignedInteger},
+				},
+			}
+			params := &interfaces.ResourceDataQueryParams{
+				Sort: []*interfaces.SortField{
+					{Field: interfaces.FieldScore, Direction: interfaces.DESC_DIRECTION},
+					{Field: "tenant", Direction: interfaces.DESC_DIRECTION},
+				},
+			}
+			expected := []*interfaces.SortField{
+				{Field: interfaces.FieldScore, Direction: interfaces.DESC_DIRECTION},
+				{Field: "tenant", Direction: interfaces.DESC_DIRECTION},
+				{Field: "id", Direction: interfaces.ASC_DIRECTION},
+			}
+			reader := vmock.NewMockQueryPageSession(ctrl)
+			connector.MockIndexReadSessionConnector.EXPECT().OpenIndexRead(t.Context(), "published", gomock.Any(), gomock.Cond(func(request *interfaces.ResourceDataQueryParams) bool {
+				return assert.ObjectsAreEqual(expected, request.Sort)
+			}), time.Minute).Return(reader, nil)
+
+			session, err := manager.OpenDocumentRead(t.Context(), "published", resource, params, time.Minute)
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			require.Len(t, params.Sort, 2)
+
+			t.Run("preserves time and explicit document ID order", func(t *testing.T) {
+				resource.SchemaDefinition[1].Type = interfaces.DataType_Timestamp
+				params := &interfaces.ResourceDataQueryParams{
+					Sort: []*interfaces.SortField{
+						{Field: "id", Direction: interfaces.DESC_DIRECTION},
+						{Field: interfaces.FieldID, Direction: interfaces.ASC_DIRECTION},
+					},
+				}
+				connector.MockIndexReadSessionConnector.EXPECT().
+					OpenIndexRead(t.Context(), "published", gomock.Any(), params, time.Minute).Return(reader, nil)
+				_, err := manager.OpenDocumentRead(t.Context(), "published", resource, params, time.Minute)
+				require.NoError(t, err)
+			})
+		})
+	}
+}
+
+func TestLocalIndexReadSessionReadPage(t *testing.T) {
+	reader := vmock.NewMockQueryPageSession(gomock.NewController(t))
+	resource := &interfaces.Resource{
+		Category:         interfaces.ResourceCategoryAPI,
+		SchemaDefinition: []*interfaces.Property{{Name: "payload", Type: interfaces.DataType_Json}},
+	}
+	session := &localIndexReadSession{QueryPageSession: reader, resource: resource}
+	first := map[string]any{"n": json.Number("9007199254740993")}
+	second := []any{true, nil}
+	gomock.InOrder(
+		reader.EXPECT().ReadPage(t.Context(), 1).Return(&interfaces.QueryPage{
+			Entries: []map[string]any{{"payload": first}},
+			HasMore: true,
+		}, nil),
+		reader.EXPECT().ReadPage(t.Context(), 1).Return(&interfaces.QueryPage{
+			Entries: []map[string]any{{"payload": second}},
+		}, nil),
+	)
+
+	page, err := session.ReadPage(t.Context(), 1)
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{"payload": first}}, page.Entries)
+	assert.True(t, page.HasMore)
+	page, err = session.ReadPage(t.Context(), 1)
+	require.NoError(t, err)
+	assert.Equal(t, []map[string]any{{"payload": second}}, page.Entries)
+	assert.False(t, page.HasMore)
+}
+
 func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
+	t.Run("missing decimal precision is allowed in a query schema but rejected before indexing", func(t *testing.T) {
+		connector := newLocalIndexTestConnector(gomock.NewController(t))
+		manager := &localIndexManager{lic: connector}
+		resource := &interfaces.Resource{
+			Category:         interfaces.ResourceCategoryTable,
+			SchemaDefinition: []*interfaces.Property{{Name: "amount", Type: interfaces.DataType_Decimal}},
+		}
+		schema, err := PrepareIndexSchema(resource)
+		require.NoError(t, err)
+		require.Len(t, schema, 1)
+		assert.NotContains(t, schema[0].Attributes, "precision")
+
+		projected, err := manager.SchemaForQuery(resource.SchemaDefinition)
+		require.NoError(t, err)
+		require.Len(t, projected, 1)
+		assert.Equal(t, interfaces.DataType_Decimal, projected[0].Type)
+
+		var failure *interfaces.DecimalIndexError
+		require.ErrorAs(t, manager.CreateIndex(t.Context(), "index", schema, nil, true), &failure)
+		assert.Equal(t, "missing_precision_scale", failure.Reason)
+		require.ErrorAs(t, manager.UpdateIndex(t.Context(), "index", schema), &failure)
+		assert.Equal(t, "missing_precision_scale", failure.Reason)
+	})
+
 	t.Run("local index manager delegates to index connector", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		t.Cleanup(ctrl.Finish)
@@ -441,7 +688,7 @@ func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
 		connector := newLocalIndexTestConnector(ctrl)
 		manager := &localIndexManager{lic: connector}
 		schema := []*interfaces.Property{{Name: "id", Type: "integer"}}
-		resource := &interfaces.Resource{ID: "resource-1", SchemaDefinition: schema}
+		resource := &interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"}, SchemaDefinition: schema}
 		params := &interfaces.ResourceDataQueryParams{}
 		docs := []map[string]any{{"id": 1}}
 		queryResult := &interfaces.ResourceDataQueryResult{
@@ -456,7 +703,7 @@ func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
 			"id": map[string]any{"type": "long"},
 		}
 
-		connector.EXPECT().CreateIndex(ctx, "idx", properties, nil).Return(nil)
+		connector.EXPECT().CreateIndex(ctx, "idx", properties, nil, true).Return(nil)
 		connector.EXPECT().UpdateIndex(ctx, "idx", properties).Return(nil)
 		connector.EXPECT().DeleteIndex(ctx, "idx").Return(nil)
 		connector.EXPECT().CheckIndexExist(ctx, "idx").Return(true, nil)
@@ -470,8 +717,10 @@ func TestLocalIndexManagerDelegatesToIndexConnector(t *testing.T) {
 		connector.EXPECT().DeleteDocument(ctx, "idx", "doc-1").Return(nil)
 		connector.EXPECT().DeleteDocuments(ctx, "idx", []string{"doc-1", "doc-2"}).Return(nil)
 
-		require.NoError(t, manager.CreateIndex(ctx, "idx", schema, nil))
-		require.NoError(t, manager.UpdateIndex(ctx, "idx", schema))
+		prepared, err := PrepareIndexSchema(resource)
+		require.NoError(t, err)
+		require.NoError(t, manager.CreateIndex(ctx, "idx", prepared, nil, true))
+		require.NoError(t, manager.UpdateIndex(ctx, "idx", prepared))
 		require.NoError(t, manager.DeleteIndex(ctx, "idx"))
 
 		exists, err := manager.CheckIndexExist(ctx, "idx")
@@ -525,7 +774,7 @@ func TestLocalIndexManagerDeleteDocumentsByQueryDelegatesToConnector(t *testing.
 			LocalIndexName: "saved-index",
 			SchemaDefinition: []*interfaces.Property{
 				{Name: "id", Type: "integer"},
-				{Name: "amount", Type: interfaces.DataType_Decimal, OriginalType: "decimal(12,2)"},
+				{Name: "amount", Type: interfaces.DataType_Decimal, Attributes: map[string]any{"precision": 12, "scale": 2}},
 			},
 		}
 		params := &interfaces.ResourceDataQueryParams{
@@ -559,6 +808,45 @@ func TestLocalIndexManagerDeleteDocumentsByQueryDelegatesToConnector(t *testing.
 
 func TestLocalIndexManagerSchemaForQuery(t *testing.T) {
 	manager := &localIndexManager{lic: &opensearchConnector.OpenSearchConnector{}}
+	t.Run("按源属性填充日期字段的物理类型", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, fieldType, sourceType, wantType string
+			attributes                            map[string]any
+		}{
+			{name: "default precision", fieldType: interfaces.DataType_Datetime, sourceType: "date_nanos", wantType: "date"},
+			{name: "explicit millisecond precision", fieldType: interfaces.DataType_Datetime, wantType: "date",
+				attributes: map[string]any{"datetime_precision": 3}},
+			{name: "sub-millisecond precision", fieldType: interfaces.DataType_Timestamp, sourceType: "timestamp(6)", wantType: "date_nanos",
+				attributes: map[string]any{"datetime_precision": 6}},
+			{name: "six digits with a stored milliseconds format", fieldType: interfaces.DataType_Datetime, wantType: "date_nanos",
+				attributes: map[string]any{"datetime_precision": 6, "format": "strict_date_optional_time||epoch_millis"}},
+			{name: "three digits with a stored nanos format", fieldType: interfaces.DataType_Datetime, wantType: "date",
+				attributes: map[string]any{"datetime_precision": 3, "format": "strict_date_optional_time_nanos"}},
+			{name: "stored custom format does not affect precision", fieldType: interfaces.DataType_Datetime, wantType: "date_nanos",
+				attributes: map[string]any{"datetime_precision": 6, "format": "yyyy-MM-dd HH:mm:ss"}},
+			{name: "calendar date", fieldType: interfaces.DataType_Date, wantType: "date"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				source := &interfaces.Property{Name: "at", OriginalName: "source_at", Type: tc.fieldType,
+					OriginalType: tc.sourceType, Attributes: tc.attributes}
+				projected, err := manager.SchemaForQuery([]*interfaces.Property{source})
+				require.NoError(t, err)
+				require.Len(t, projected, 1)
+				assert.Equal(t, "at", projected[0].OriginalName)
+				assert.Equal(t, tc.wantType, projected[0].OriginalType)
+				assert.Equal(t, tc.fieldType, projected[0].Type)
+				wantFormat := "strict_date_optional_time"
+				switch {
+				case tc.fieldType == interfaces.DataType_Date:
+					wantFormat = "strict_date"
+				case tc.wantType == "date_nanos":
+					wantFormat = "strict_date_optional_time_nanos"
+				}
+				assert.Equal(t, wantFormat, projected[0].Attributes["format"])
+				assert.Equal(t, tc.sourceType, source.OriginalType)
+			})
+		}
+	})
 	t.Run("Feature 目标独立校验并保持实际 DSL 字段一致", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, kind, operation, target, dslKey string
@@ -587,7 +875,7 @@ func TestLocalIndexManagerSchemaForQuery(t *testing.T) {
 				cfg := &interfaces.FilterCondCfg{Field: tc.name, Operation: tc.operation, Value: "value"}
 				condition, err := filter_condition.NewFilterCondition(t.Context(), cfg, fields)
 				require.NoError(t, err)
-				dsl, err := manager.lic.ConvertFilterCondition(condition, projected)
+				dsl, err := manager.lic.ConvertFilterCondition(condition, projected, nil)
 				require.NoError(t, err)
 				assert.Contains(t, dsl[tc.dslKey], tc.target)
 				assert.Equal(t, tc.name, cfg.Field)
@@ -654,22 +942,23 @@ func TestLocalIndexManagerSchemaForQuery(t *testing.T) {
 	t.Run("实际 lic 接收物理类型且其返回值覆盖源开关", func(t *testing.T) {
 		for _, tc := range []struct {
 			kind, original, native string
+			attributes             map[string]any
 		}{
-			{interfaces.DataType_Integer, "", "long"},
-			{interfaces.DataType_UnsignedInteger, "", "unsigned_long"},
-			{interfaces.DataType_Float, "", "double"},
-			{interfaces.DataType_Decimal, "decimal(12,2)", "scaled_float"},
-			{interfaces.DataType_Decimal, "decimal(12,0)", "long"},
-			{interfaces.DataType_Decimal, "numeric(2,-3)", "long"},
-			{interfaces.DataType_String, "", "keyword"},
-			{interfaces.DataType_LargeInteger, "", "keyword"},
-			{interfaces.DataType_Text, "", "text"},
-			{interfaces.DataType_Date, "", "date"},
-			{interfaces.DataType_Datetime, "", "date"},
-			{interfaces.DataType_Timestamp, "", "date"},
-			{interfaces.DataType_Time, "", "keyword"},
-			{interfaces.DataType_Boolean, "", "boolean"},
-			{interfaces.DataType_Vector, "", "knn_vector"},
+			{interfaces.DataType_Integer, "", "long", nil},
+			{interfaces.DataType_UnsignedInteger, "", "unsigned_long", nil},
+			{interfaces.DataType_Float, "", "double", nil},
+			{interfaces.DataType_Decimal, "decimal(12,2)", "scaled_float", map[string]any{"precision": 12, "scale": 2}},
+			{interfaces.DataType_Decimal, "decimal(12,0)", "long", map[string]any{"precision": 12, "scale": 0}},
+			{interfaces.DataType_Decimal, "numeric(2,-3)", "long", map[string]any{"precision": 2, "scale": -3}},
+			{interfaces.DataType_String, "", "keyword", nil},
+			{interfaces.DataType_LargeInteger, "", "keyword", nil},
+			{interfaces.DataType_Text, "", "text", nil},
+			{interfaces.DataType_Date, "", "date", nil},
+			{interfaces.DataType_Datetime, "", "date", nil},
+			{interfaces.DataType_Timestamp, "", "date", nil},
+			{interfaces.DataType_Time, "", "keyword", nil},
+			{interfaces.DataType_Boolean, "", "boolean", nil},
+			{interfaces.DataType_Vector, "", "knn_vector", nil},
 		} {
 			t.Run(tc.kind+"/"+tc.original, func(t *testing.T) {
 				for _, allowed := range []bool{false, true} {
@@ -681,8 +970,8 @@ func TestLocalIndexManagerSchemaForQuery(t *testing.T) {
 						return allowed
 					})
 					source := &interfaces.Property{Name: "field", OriginalName: "SOURCE_FIELD", Type: tc.kind,
-						OriginalType: tc.original, Filterable: new(!allowed)}
-					mapping, err := buildFieldMappings([]*interfaces.Property{source}, true)
+						OriginalType: tc.original, Attributes: tc.attributes, Filterable: new(!allowed)}
+					mapping, err := buildTestIndexMappings([]*interfaces.Property{source})
 					require.NoError(t, err)
 					assert.Equal(t, tc.native, mapping[source.Name].(map[string]any)["type"])
 					projected, projectionErr := (&localIndexManager{lic: connector}).SchemaForQuery([]*interfaces.Property{source})
@@ -710,7 +999,10 @@ func TestLocalIndexManagerSchemaForQuery(t *testing.T) {
 		assert.False(t, *source.Filterable)
 		assert.Equal(t, "body", projected[0].OriginalName)
 		assert.Equal(t, "source_body", source.OriginalName)
-		assert.Equal(t, source.Features, projected[0].Features)
+		assert.Equal(t, "body.fulltext", projected[0].Features[0].FeatureName)
+		assert.Equal(t, "body_vector", projected[0].Features[1].FeatureName)
+		assert.Empty(t, source.Features[0].FeatureName)
+		assert.Empty(t, source.Features[1].FeatureName)
 		fields := map[string]*interfaces.Property{"body": projected[0], "amount": projected[1]}
 		for _, operation := range []string{"match", "match_phrase", "multi_match"} {
 			cfg := &interfaces.FilterCondCfg{Operation: operation, Value: "hello", RemainCfg: map[string]any{"fields": []any{"body"}}}
@@ -820,22 +1112,26 @@ func TestLocalIndexManagerValidateQueryFieldsAggregationAliases(t *testing.T) {
 	manager := &localIndexManager{lic: &opensearchConnector.OpenSearchConnector{}}
 	t.Run("implicit count value is an output rather than a source field", func(t *testing.T) {
 		resource := &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "key", Type: interfaces.DataType_Integer}}}
+		projected, err := manager.SchemaForQuery(resource.SchemaDefinition)
+		require.NoError(t, err)
 		params := &interfaces.ResourceDataQueryParams{GroupBy: []*interfaces.GroupByItem{{Property: "key"}}, Having: &interfaces.HavingClause{Field: "count(*)", Operation: ">", Value: 0}, Sort: []*interfaces.SortField{{Field: "__value", Direction: interfaces.DESC_DIRECTION}}}
-		require.NoError(t, manager.validateQueryFields(resource, params))
+		require.NoError(t, validateQueryFields(projected, params))
 		params.Having = nil
-		require.ErrorContains(t, manager.validateQueryFields(resource, params), "not found")
+		require.ErrorContains(t, validateQueryFields(projected, params), "not found")
 	})
 
 	for _, alias := range []string{"payload", "__value"} {
 		resource := &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: alias, Type: interfaces.DataType_Json}, {Name: "amount", Type: interfaces.DataType_Integer}}}
+		projected, err := manager.SchemaForQuery(resource.SchemaDefinition)
+		require.NoError(t, err)
 		for _, declared := range []string{alias, ""} {
 			if declared == "" && alias != "__value" {
 				continue
 			}
 			params := &interfaces.ResourceDataQueryParams{Aggregation: &interfaces.Aggregation{Property: "amount", Aggr: "sum", Alias: declared}, Sort: []*interfaces.SortField{{Field: alias}}}
-			require.NoError(t, manager.validateQueryFields(resource, params))
+			require.NoError(t, validateQueryFields(projected, params))
 			params.Aggregation.Property = alias
-			require.ErrorContains(t, manager.validateQueryFields(resource, params), "not found")
+			require.ErrorContains(t, validateQueryFields(projected, params), "not found")
 		}
 	}
 }
@@ -843,15 +1139,17 @@ func TestLocalIndexManagerValidateQueryFieldsAggregationAliases(t *testing.T) {
 func TestLocalIndexManagerValidateQueryFieldsKnownSchema(t *testing.T) {
 	manager := &localIndexManager{lic: &opensearchConnector.OpenSearchConnector{}}
 	resource := &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}, {Name: "payload", Type: interfaces.DataType_Json}, {Name: "text", Type: interfaces.DataType_String, Features: []interfaces.PropertyFeature{{FeatureType: interfaces.PropertyFeatureType_Vector, Config: map[string]any{"dimension": 2}}}}}}
+	projected, err := manager.SchemaForQuery(resource.SchemaDefinition)
+	require.NoError(t, err)
 	for _, name := range []string{"missing", "payload", "payload.id"} {
 		for _, params := range []*interfaces.ResourceDataQueryParams{{Sort: []*interfaces.SortField{{Field: name}}}, {GroupBy: []*interfaces.GroupByItem{{Property: name}}}, {Aggregation: &interfaces.Aggregation{Property: name, Aggr: "count"}}} {
-			err := manager.validateQueryFields(resource, params)
+			err := validateQueryFields(projected, params)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "not found")
 		}
 	}
 	for _, name := range []string{"id", "text_vector", "_score"} {
-		require.NoError(t, manager.validateQueryFields(resource, &interfaces.ResourceDataQueryParams{Sort: []*interfaces.SortField{{Field: name}}}))
+		require.NoError(t, validateQueryFields(projected, &interfaces.ResourceDataQueryParams{Sort: []*interfaces.SortField{{Field: name}}}))
 	}
 }
 
@@ -899,7 +1197,9 @@ func TestLocalIndexManagerValidateFilterability(t *testing.T) {
 		source.SetDefaultFilterable()
 		require.NotNil(t, source.Filterable)
 		assert.False(t, *source.Filterable)
-		mapping, err := buildFieldMappings([]*interfaces.Property{source}, false)
+		prepared, err := prepareIndexProperties([]*interfaces.Property{source})
+		require.NoError(t, err)
+		mapping, err := renderFieldMappings(prepared)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"type": "ip"}, mapping["address"])
 		require.NoError(t, lim.ValidateFilterability([]*interfaces.Property{source}))

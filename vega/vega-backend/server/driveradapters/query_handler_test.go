@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/gin-gonic/gin"
@@ -22,7 +23,9 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query_control"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/raw_query"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/testutil"
 )
 
 func setupRawQueryHandlerTest(t *testing.T) *gin.Engine {
@@ -54,13 +57,18 @@ func Test_RawQueryRestHandler_RawQuery(t *testing.T) {
 
 				assert.Equal(t, 60, req.QueryTimeoutSec)
 				assert.True(t, req.NeedTotal)
+				created, err := time.Parse(time.RFC3339Nano, "2026-01-02T03:04:05.123456789+05:45")
+				require.NoError(t, err)
 				return &interfaces.ResourceDataQueryResult{
-					Columns:       []interfaces.ColumnInfo{{Name: "id", Type: "string", NativeType: "varchar"}},
-					Entries:       []map[string]any{{"id": "1"}},
+					Columns: []interfaces.ColumnInfo{
+						{Name: "id", Type: "string", NativeType: "varchar"},
+						{Name: "created", Type: interfaces.DataType_Timestamp},
+					},
+					Entries:       []map[string]any{{"id": "1", "created": []any{common.MillisTime{Time: created}, nil}}},
 					TotalCount:    &totalCount,
 					IsSorted:      true,
 					IsApproximate: true,
-					QuerySource:   interfaces.ResourceQuerySourceSource,
+					QuerySource:   interfaces.ResourceQueryFromSource,
 					ResourceIDs:   []string{"table-id"},
 					SearchAfter:   []any{"1"},
 					Warnings:      []string{"deprecated resource"},
@@ -68,7 +76,7 @@ func Test_RawQueryRestHandler_RawQuery(t *testing.T) {
 				}, nil
 			})
 		engine := setupRawQueryHandlerTest(t)
-		patches := gomonkey.ApplyFunc(query.NewRawQueryService, func(*common.AppSetting) interfaces.RawQueryService {
+		patches := gomonkey.ApplyFunc(raw_query.NewRawQueryService, func(*common.AppSetting) interfaces.RawQueryService {
 			return service
 		})
 		defer patches.Reset()
@@ -81,8 +89,8 @@ func Test_RawQueryRestHandler_RawQuery(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, w.Result().StatusCode)
 		assert.JSONEq(t, `{
-			"columns":[{"name":"id","type":"string"}],
-			"entries":[{"id":"1"}],
+			"columns":[{"name":"id","type":"string"},{"name":"created","type":"timestamp"}],
+			"entries":[{"id":"1","created":["2026-01-02T03:04:05.123+05:45",null]}],
 			"total_count":0,
 			"warnings":["deprecated resource"],
 			"paging":{"next_cursor":"cursor-1","expires_at_sec":10}
@@ -103,7 +111,7 @@ func Test_RawQueryRestHandler_RawQuery(t *testing.T) {
 				}, nil
 			})
 		engine := setupRawQueryHandlerTest(t)
-		patches := gomonkey.ApplyFunc(query.NewRawQueryService, func(*common.AppSetting) interfaces.RawQueryService {
+		patches := gomonkey.ApplyFunc(raw_query.NewRawQueryService, func(*common.AppSetting) interfaces.RawQueryService {
 			return service
 		})
 		defer patches.Reset()
@@ -138,7 +146,7 @@ func TestRestHandlerCloseCursor(t *testing.T) {
 
 	engine := setupRawQueryHandlerTest(t)
 	const path = "/api/vega-backend/in/v1/resources/cursors/cursor-1"
-	patches := gomonkey.ApplyFunc(query.CloseCursorSession, func(ctx context.Context, cursor string) error {
+	patches := gomonkey.ApplyFunc(query_control.CloseCursorSession, func(ctx context.Context, cursor string) error {
 		assert.Equal(t, interfaces.AccountInfo{ID: "account-a", Type: "user"}, ctx.Value(interfaces.ACCOUNT_INFO_KEY))
 		assert.Equal(t, "cursor-1", cursor)
 		return nil
@@ -157,15 +165,15 @@ func TestCloseCursorWithProxy(t *testing.T) {
 	owner := interfaces.AccountInfo{ID: "caller-1", Type: interfaces.ACCESSOR_TYPE_USER}
 	ctx := context.WithValue(t.Context(), interfaces.ACCOUNT_INFO_KEY, owner)
 	ctx = interfaces.WithProxyAccount(ctx, interfaces.AccountInfo{ID: "proxy-1", Type: interfaces.ProxyAccountTypeApp})
-	first, err := query.ExecuteInitialResourceDataCursor(ctx, sampleDatasetResource(),
-		&interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1}},
-		func(_ context.Context, _ *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+	first, err := query_control.ExecuteInitialResourceDataCursor(ctx, sampleDatasetResource(),
+		nil, interfaces.ResourceCategoryDataset, &interfaces.ResourceDataQueryParams{Paging: interfaces.PagingRequest{Mode: interfaces.PagingModeCursor, Limit: 1}},
+		testutil.ResourceDataPageRunnerFunc(func(_ context.Context, _ *interfaces.ResourceDataQueryParams, _ *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
 			return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": 1}, {"id": 2}}}, nil
-		})
+		}))
 	require.NoError(t, err)
 	require.NotNil(t, first.Paging.NextCursor)
 	cursor := *first.Paging.NextCursor
-	t.Cleanup(func() { _ = query.CloseCursorSession(ctx, cursor) })
+	t.Cleanup(func() { _ = query_control.CloseCursorSession(ctx, cursor) })
 
 	engine := gin.New()
 	(&restHandler{}).RegisterPublic(engine)

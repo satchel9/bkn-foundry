@@ -7,10 +7,7 @@
 package mariadb
 
 import (
-	"encoding/json"
 	"fmt"
-	"math"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,16 +22,16 @@ func (c *MariaDBConnector) ConvertFilterCondition(condition interfaces.FilterCon
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	switch condition.GetOperation() {
 	case filter_condition.OperationAnd:
-		return c.ConvertFilterConditionAnd(condition, properties, columns)
+		return c.convertFilterConditionAnd(condition, properties, columns)
 	case filter_condition.OperationOr:
-		return c.ConvertFilterConditionOr(condition, properties, columns)
+		return c.convertFilterConditionOr(condition, properties, columns)
 	default:
-		return c.ConvertFilterConditionWithOpr(condition)
+		return c.convertFilterConditionWithOpr(condition)
 	}
 }
 
-// ConvertFilterConditionAnd combines converted child conditions with AND.
-func (c *MariaDBConnector) ConvertFilterConditionAnd(condition interfaces.FilterCondition,
+// convertFilterConditionAnd combines converted child conditions with AND.
+func (c *MariaDBConnector) convertFilterConditionAnd(condition interfaces.FilterCondition,
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.AndCond)
 	if !ok {
@@ -51,8 +48,8 @@ func (c *MariaDBConnector) ConvertFilterConditionAnd(condition interfaces.Filter
 	return &convertedConds, nil
 }
 
-// ConvertFilterConditionOr combines converted child conditions with OR.
-func (c *MariaDBConnector) ConvertFilterConditionOr(condition interfaces.FilterCondition,
+// convertFilterConditionOr combines converted child conditions with OR.
+func (c *MariaDBConnector) convertFilterConditionOr(condition interfaces.FilterCondition,
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.OrCond)
 	if !ok {
@@ -69,65 +66,65 @@ func (c *MariaDBConnector) ConvertFilterConditionOr(condition interfaces.FilterC
 	return &convertedConds, nil
 }
 
-// ConvertFilterConditionWithOpr dispatches a non-composite filter operation to its SQL converter.
-func (c *MariaDBConnector) ConvertFilterConditionWithOpr(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionWithOpr dispatches a non-composite filter operation to its SQL converter.
+func (c *MariaDBConnector) convertFilterConditionWithOpr(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	switch condition.GetOperation() {
 	case filter_condition.OperationEqual, filter_condition.OperationEqual2:
-		return c.ConvertFilterConditionEqual(condition)
+		return c.convertFilterConditionEqual(condition)
 	case filter_condition.OperationNotEqual, filter_condition.OperationNotEqual2:
-		return c.ConvertFilterConditionNotEqual(condition)
+		return c.convertFilterConditionNotEqual(condition)
 	case filter_condition.OperationGt, filter_condition.OperationGt2:
-		return c.ConvertFilterConditionGt(condition)
+		return c.convertFilterConditionGt(condition)
 	case filter_condition.OperationGte, filter_condition.OperationGte2:
-		return c.ConvertFilterConditionGte(condition)
+		return c.convertFilterConditionGte(condition)
 	case filter_condition.OperationLt, filter_condition.OperationLt2:
-		return c.ConvertFilterConditionLt(condition)
+		return c.convertFilterConditionLt(condition)
 	case filter_condition.OperationLte, filter_condition.OperationLte2:
-		return c.ConvertFilterConditionLte(condition)
+		return c.convertFilterConditionLte(condition)
 	case filter_condition.OperationIn:
-		return c.ConvertFilterConditionIn(condition)
+		return c.convertFilterConditionIn(condition)
 	case filter_condition.OperationNotIn:
-		return c.ConvertFilterConditionNotIn(condition)
+		return c.convertFilterConditionNotIn(condition)
 	case filter_condition.OperationLike:
-		return c.ConvertFilterConditionLike(condition)
+		return c.convertFilterConditionLike(condition)
 	case filter_condition.OperationNotLike:
-		return c.ConvertFilterConditionNotLike(condition)
+		return c.convertFilterConditionNotLike(condition)
 	case filter_condition.OperationRegex:
-		return c.ConvertFilterConditionRegex(condition)
+		return c.convertFilterConditionRegex(condition)
 	case filter_condition.OperationContain:
-		return c.ConvertFilterConditionContain(condition)
+		return c.convertFilterConditionContain(condition)
 	case filter_condition.OperationNotContain:
-		return c.ConvertFilterConditionNotContain(condition)
+		return c.convertFilterConditionNotContain(condition)
 	case filter_condition.OperationRange:
-		return c.ConvertFilterConditionRange(condition)
+		return c.convertFilterConditionRange(condition)
 	case filter_condition.OperationOutRange:
-		return c.ConvertFilterConditionOutRange(condition)
+		return c.convertFilterConditionOutRange(condition)
 	case filter_condition.OperationBetween:
-		return c.ConvertFilterConditionBetween(condition)
+		return c.convertFilterConditionBetween(condition)
 	case filter_condition.OperationNull:
-		return c.ConvertFilterConditionNull(condition)
+		return c.convertFilterConditionNull(condition)
 	case filter_condition.OperationNotNull:
-		return c.ConvertFilterConditionNotNull(condition)
+		return c.convertFilterConditionNotNull(condition)
 	case filter_condition.OperationEmpty:
-		return c.ConvertFilterConditionEmpty(condition)
+		return c.convertFilterConditionEmpty(condition)
 	case filter_condition.OperationNotEmpty:
-		return c.ConvertFilterConditionNotEmpty(condition)
+		return c.convertFilterConditionNotEmpty(condition)
 	case filter_condition.OperationPrefix:
-		return c.ConvertFilterConditionPrefix(condition)
+		return c.convertFilterConditionPrefix(condition)
 	case filter_condition.OperationNotPrefix:
-		return c.ConvertFilterConditionNotPrefix(condition)
+		return c.convertFilterConditionNotPrefix(condition)
 	case filter_condition.OperationExist:
-		return c.ConvertFilterConditionExist(condition)
+		return c.convertFilterConditionExist(condition)
 	case filter_condition.OperationNotExist:
-		return c.ConvertFilterConditionNotExist(condition)
+		return c.convertFilterConditionNotExist(condition)
 	case filter_condition.OperationTrue:
-		return c.ConvertFilterConditionTrue(condition)
+		return c.convertFilterConditionTrue(condition)
 	case filter_condition.OperationFalse:
-		return c.ConvertFilterConditionFalse(condition)
+		return c.convertFilterConditionFalse(condition)
 	case filter_condition.OperationBefore:
-		return c.ConvertFilterConditionBefore(condition)
+		return c.convertFilterConditionBefore(condition)
 	case filter_condition.OperationCurrent:
-		return c.ConvertFilterConditionCurrent(condition)
+		return c.convertFilterConditionCurrent(condition)
 	default:
 		cause := fmt.Errorf("the sql query channel does not support this operation")
 		switch condition.GetOperation() {
@@ -140,8 +137,8 @@ func (c *MariaDBConnector) ConvertFilterConditionWithOpr(condition interfaces.Fi
 	}
 }
 
-// ConvertFilterConditionEqual builds an equality predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionEqual builds an equality predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.EqualCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.EqualCond")
@@ -150,8 +147,8 @@ func (c *MariaDBConnector) ConvertFilterConditionEqual(condition interfaces.Filt
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "=")
 }
 
-// ConvertFilterConditionNotEqual builds an inequality predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionNotEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotEqual builds an inequality predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionNotEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotEqualCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotEqualCond")
@@ -160,8 +157,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotEqual(condition interfaces.F
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<>")
 }
 
-// ConvertFilterConditionGt builds a greater-than predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionGt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionGt builds a greater-than predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionGt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.GtCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.GtCond")
@@ -170,8 +167,8 @@ func (c *MariaDBConnector) ConvertFilterConditionGt(condition interfaces.FilterC
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, ">")
 }
 
-// ConvertFilterConditionGte builds a greater-than-or-equal predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionGte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionGte builds a greater-than-or-equal predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionGte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.GteCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.GteCond")
@@ -180,8 +177,8 @@ func (c *MariaDBConnector) ConvertFilterConditionGte(condition interfaces.Filter
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, ">=")
 }
 
-// ConvertFilterConditionLt builds a less-than predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionLt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLt builds a less-than predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionLt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LtCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LtCond")
@@ -190,8 +187,8 @@ func (c *MariaDBConnector) ConvertFilterConditionLt(condition interfaces.FilterC
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<")
 }
 
-// ConvertFilterConditionLte builds a less-than-or-equal predicate for a constant or another field.
-func (c *MariaDBConnector) ConvertFilterConditionLte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLte builds a less-than-or-equal predicate for a constant or another field.
+func (c *MariaDBConnector) convertFilterConditionLte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LteCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LteCond")
@@ -200,21 +197,21 @@ func (c *MariaDBConnector) ConvertFilterConditionLte(condition interfaces.Filter
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<=")
 }
 
-// ConvertFilterConditionIn builds a predicate matching one of the supplied values.
-func (c *MariaDBConnector) ConvertFilterConditionIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionIn builds a predicate matching one of the supplied values.
+func (c *MariaDBConnector) convertFilterConditionIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.InCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.InCond")
 	}
 
 	if equal := cond.EqualIfSingleton(); equal != nil {
-		return c.ConvertFilterConditionEqual(equal)
+		return c.convertFilterConditionEqual(equal)
 	}
 	return sqlSetCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionNotIn builds a predicate excluding the supplied values.
-func (c *MariaDBConnector) ConvertFilterConditionNotIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotIn builds a predicate excluding the supplied values.
+func (c *MariaDBConnector) convertFilterConditionNotIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotInCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotInCond")
@@ -223,8 +220,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotIn(condition interfaces.Filt
 	return sqlSetCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, true)
 }
 
-// ConvertFilterConditionLike 将完整 SQL LIKE 模式作为绑定参数，显式指定转义字符。
-func (c *MariaDBConnector) ConvertFilterConditionLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLike 将完整 SQL LIKE 模式作为绑定参数，显式指定转义字符。
+func (c *MariaDBConnector) convertFilterConditionLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LikeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LikeCond")
@@ -240,8 +237,8 @@ func (c *MariaDBConnector) ConvertFilterConditionLike(condition interfaces.Filte
 	}, nil
 }
 
-// ConvertFilterConditionNotLike 沿用 SQL NOT LIKE 的模式及 NULL 三值语义。
-func (c *MariaDBConnector) ConvertFilterConditionNotLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotLike 沿用 SQL NOT LIKE 的模式及 NULL 三值语义。
+func (c *MariaDBConnector) convertFilterConditionNotLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotLikeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotLikeCond")
@@ -258,8 +255,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotLike(condition interfaces.Fi
 	}, nil
 }
 
-// ConvertFilterConditionRegex builds a regular-expression predicate.
-func (c *MariaDBConnector) ConvertFilterConditionRegex(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionRegex builds a regular-expression predicate.
+func (c *MariaDBConnector) convertFilterConditionRegex(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.RegexCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.RegexCond")
@@ -268,8 +265,8 @@ func (c *MariaDBConnector) ConvertFilterConditionRegex(condition interfaces.Filt
 	return &sb.Regex{Expr: sqlResourceColumn(cond.Lfield), Pattern: &sb.Param{Value: cond.Value}}, nil
 }
 
-// ConvertFilterConditionContain requires every supplied item to occur in a comma-separated field.
-func (c *MariaDBConnector) ConvertFilterConditionContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionContain requires every supplied item to occur in a comma-separated field.
+func (c *MariaDBConnector) convertFilterConditionContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.ContainCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.ContainCond")
@@ -278,8 +275,8 @@ func (c *MariaDBConnector) ConvertFilterConditionContain(condition interfaces.Fi
 	return sqlCSVCondition(cond.Lfield, cond.Value, false), nil
 }
 
-// ConvertFilterConditionNotContain matches when a supplied item is absent from a comma-separated field.
-func (c *MariaDBConnector) ConvertFilterConditionNotContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotContain matches when a supplied item is absent from a comma-separated field.
+func (c *MariaDBConnector) convertFilterConditionNotContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotContainCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotContainCond")
@@ -288,8 +285,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotContain(condition interfaces
 	return sqlCSVCondition(cond.Lfield, cond.Value, true), nil
 }
 
-// ConvertFilterConditionRange builds inclusive lower and upper bounds joined with AND.
-func (c *MariaDBConnector) ConvertFilterConditionRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionRange builds inclusive lower and upper bounds joined with AND.
+func (c *MariaDBConnector) convertFilterConditionRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.RangeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.RangeCond")
@@ -298,8 +295,8 @@ func (c *MariaDBConnector) ConvertFilterConditionRange(condition interfaces.Filt
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionOutRange builds exclusive outer bounds joined with OR.
-func (c *MariaDBConnector) ConvertFilterConditionOutRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionOutRange builds exclusive outer bounds joined with OR.
+func (c *MariaDBConnector) convertFilterConditionOutRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.OutRangeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.OutRangeCond")
@@ -308,8 +305,8 @@ func (c *MariaDBConnector) ConvertFilterConditionOutRange(condition interfaces.F
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, true)
 }
 
-// ConvertFilterConditionBetween builds an inclusive predicate between two values.
-func (c *MariaDBConnector) ConvertFilterConditionBetween(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionBetween builds an inclusive predicate between two values.
+func (c *MariaDBConnector) convertFilterConditionBetween(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.BetweenCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.BetweenCond")
@@ -318,8 +315,8 @@ func (c *MariaDBConnector) ConvertFilterConditionBetween(condition interfaces.Fi
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionNull builds an IS NULL predicate.
-func (c *MariaDBConnector) ConvertFilterConditionNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNull builds an IS NULL predicate.
+func (c *MariaDBConnector) convertFilterConditionNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NullCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NullCond")
@@ -328,8 +325,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNull(condition interfaces.Filte
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: false}, nil
 }
 
-// ConvertFilterConditionNotNull builds an IS NOT NULL predicate.
-func (c *MariaDBConnector) ConvertFilterConditionNotNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotNull builds an IS NOT NULL predicate.
+func (c *MariaDBConnector) convertFilterConditionNotNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotNullCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotNullCond")
@@ -338,8 +335,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotNull(condition interfaces.Fi
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: true}, nil
 }
 
-// ConvertFilterConditionEmpty matches an empty string.
-func (c *MariaDBConnector) ConvertFilterConditionEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionEmpty matches an empty string.
+func (c *MariaDBConnector) convertFilterConditionEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.EmptyCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.EmptyCond")
@@ -348,8 +345,8 @@ func (c *MariaDBConnector) ConvertFilterConditionEmpty(condition interfaces.Filt
 	return &sb.Eq{Left: sqlResourceColumn(cond.Lfield), Right: &sb.Literal{Value: ""}}, nil
 }
 
-// ConvertFilterConditionNotEmpty excludes empty strings.
-func (c *MariaDBConnector) ConvertFilterConditionNotEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotEmpty excludes empty strings.
+func (c *MariaDBConnector) convertFilterConditionNotEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotEmptyCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotEmptyCond")
@@ -358,8 +355,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotEmpty(condition interfaces.F
 	return &sb.NotEq{Left: sqlResourceColumn(cond.Lfield), Right: &sb.Literal{Value: ""}}, nil
 }
 
-// ConvertFilterConditionPrefix builds a prefix LIKE predicate with escaped input.
-func (c *MariaDBConnector) ConvertFilterConditionPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionPrefix builds a prefix LIKE predicate with escaped input.
+func (c *MariaDBConnector) convertFilterConditionPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.PrefixCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.PrefixCond")
@@ -368,8 +365,8 @@ func (c *MariaDBConnector) ConvertFilterConditionPrefix(condition interfaces.Fil
 	return sqlPrefixCondition(cond.Lfield, cond.Value, false), nil
 }
 
-// ConvertFilterConditionNotPrefix builds a negated prefix LIKE predicate with escaped input.
-func (c *MariaDBConnector) ConvertFilterConditionNotPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotPrefix builds a negated prefix LIKE predicate with escaped input.
+func (c *MariaDBConnector) convertFilterConditionNotPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotPrefixCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotPrefixCond")
@@ -378,8 +375,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotPrefix(condition interfaces.
 	return sqlPrefixCondition(cond.Lfield, cond.Value, true), nil
 }
 
-// ConvertFilterConditionExist matches non-NULL field values.
-func (c *MariaDBConnector) ConvertFilterConditionExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionExist matches non-NULL field values.
+func (c *MariaDBConnector) convertFilterConditionExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.ExistCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.ExistCond")
@@ -388,8 +385,8 @@ func (c *MariaDBConnector) ConvertFilterConditionExist(condition interfaces.Filt
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: true}, nil
 }
 
-// ConvertFilterConditionNotExist matches NULL field values.
-func (c *MariaDBConnector) ConvertFilterConditionNotExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotExist matches NULL field values.
+func (c *MariaDBConnector) convertFilterConditionNotExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotExistCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotExistCond")
@@ -398,8 +395,8 @@ func (c *MariaDBConnector) ConvertFilterConditionNotExist(condition interfaces.F
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: false}, nil
 }
 
-// ConvertFilterConditionTrue matches a true Boolean or nonzero TINYINT(1) value.
-func (c *MariaDBConnector) ConvertFilterConditionTrue(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionTrue matches a true Boolean or nonzero TINYINT(1) value.
+func (c *MariaDBConnector) convertFilterConditionTrue(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.TrueCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.TrueCond")
@@ -408,8 +405,8 @@ func (c *MariaDBConnector) ConvertFilterConditionTrue(condition interfaces.Filte
 	return sqlBooleanCondition(cond.Lfield, true)
 }
 
-// ConvertFilterConditionFalse matches a false Boolean or zero TINYINT(1) value.
-func (c *MariaDBConnector) ConvertFilterConditionFalse(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionFalse matches a false Boolean or zero TINYINT(1) value.
+func (c *MariaDBConnector) convertFilterConditionFalse(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.FalseCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.FalseCond")
@@ -418,8 +415,8 @@ func (c *MariaDBConnector) ConvertFilterConditionFalse(condition interfaces.Filt
 	return sqlBooleanCondition(cond.Lfield, false)
 }
 
-// ConvertFilterConditionBefore matches values before the specified interval relative to now.
-func (c *MariaDBConnector) ConvertFilterConditionBefore(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionBefore matches values before the specified interval relative to now.
+func (c *MariaDBConnector) convertFilterConditionBefore(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.BeforeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.BeforeCond")
@@ -436,8 +433,8 @@ func (c *MariaDBConnector) ConvertFilterConditionBefore(condition interfaces.Fil
 	return &sb.Lt{Left: sqlResourceColumn(cond.Lfield), Right: &sb.Function{Name: "DATE_SUB", Args: []sb.SqlNode{&sb.Function{Name: "NOW"}, &sb.Interval{Value: &sb.Param{Value: interval}, Unit: sb.IntervalUnit(unit)}}}}, nil
 }
 
-// ConvertFilterConditionCurrent matches values in the current calendar interval.
-func (c *MariaDBConnector) ConvertFilterConditionCurrent(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionCurrent matches values in the current calendar interval.
+func (c *MariaDBConnector) convertFilterConditionCurrent(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.CurrentCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.CurrentCond")
@@ -511,21 +508,25 @@ func sqlConditionValue(field *interfaces.Property, value any) (sb.SqlNode, error
 	if field == nil || !interfaces.DataType_IsDate(field.Type) {
 		return &sb.Param{Value: value}, nil
 	}
+	if interfaces.DataType_HasDatePart(field.Type) {
+		if operand, recognized, err := filter_condition.CalendarSQLValue(value); recognized || err != nil {
+			return operand, err
+		}
+	}
+	parsed, err := filter_condition.ParseTemporalValue(field.Type, value)
+	if err != nil {
+		return nil, err
+	}
 	if field.Type != interfaces.DataType_Timestamp {
-		parsed, err := filter_condition.ParseTemporalValue(field.Type, value, common.ServerTimeZone())
-		if err != nil {
-			return nil, err
+		if datetime, ok := parsed.(time.Time); ok {
+			return &sb.TemporalLiteral{Time: datetime}, nil
 		}
 		return &sb.Param{Value: parsed}, nil
 	}
-	if err := validateDateValue(field, value); err != nil {
-		return nil, err
+	if operand, recognized, err := filter_condition.CalendarSQLValue(parsed); recognized || err != nil {
+		return operand, err
 	}
-	normalized := normalizeTimestampValue(value)
-	if _, native := normalized.(time.Time); native {
-		return &sb.Param{Value: normalized}, nil
-	}
-	return &sb.Function{Name: "FROM_UNIXTIME", Args: []sb.SqlNode{&sb.Arithmetic{Left: &sb.Param{Value: normalized}, Op: sb.Divide, Right: &sb.Literal{Value: 1000}}}}, nil
+	return &sb.Function{Name: "FROM_UNIXTIME", Args: []sb.SqlNode{&sb.Arithmetic{Left: &sb.Param{Value: parsed}, Op: sb.Divide, Right: &sb.Literal{Value: 1000}}}}, nil
 }
 
 func sqlSetCondition(expr sb.SqlNode, field *interfaces.Property, values []any, negated bool) (sb.SqlNode, error) {
@@ -608,83 +609,6 @@ func sqlDateFormat(expr sb.SqlNode, format string) sb.SqlNode {
 // isNumericBoolean recognizes integer-mapped TINYINT(1) fields for Boolean predicates.
 func isNumericBoolean(field *interfaces.Property) bool {
 	return field.Type == interfaces.DataType_Integer && strings.EqualFold(strings.TrimSpace(field.OriginalType), "tinyint(1)")
-}
-
-// normalizeTimestampValue converts numeric epoch milliseconds and RFC3339 text for SQL binding.
-// time.Time values and other representations are preserved.
-func normalizeTimestampValue(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		if integer, err := v.Int64(); err == nil {
-			return integer
-		}
-		if number, err := v.Float64(); err == nil {
-			return int64(number)
-		}
-		return value
-	case float64:
-		return int64(v)
-	case float32:
-		return int64(v)
-	case int:
-		return int64(v)
-	case int32:
-		return int64(v)
-	case uint:
-		if uint64(v) > math.MaxInt64 {
-			return v
-		}
-		return int64(v)
-	case uint32:
-		return int64(v)
-	case time.Time:
-		return v
-	case string:
-		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(v)); err == nil {
-			return parsed
-		}
-		return value
-	default:
-		return value
-	}
-}
-
-// validateDateValue checks supported date and time value representations.
-// TIME requires a string; other date types accept epoch milliseconds, RFC3339 text, or time.Time.
-func validateDateValue(field *interfaces.Property, value any) error {
-	if field.Type == interfaces.DataType_Date || field.Type == interfaces.DataType_Time {
-		_, err := filter_condition.ParseTemporalValue(field.Type, value, common.ServerTimeZone())
-		return err
-	}
-
-	if value == nil {
-		return nil
-	}
-
-	switch value := value.(type) {
-	case json.Number:
-		if _, err := value.Float64(); err != nil {
-			return fmt.Errorf("MariaDB date field %q requires epoch milliseconds, got %q", field.Name, value)
-		}
-		return nil
-	case string:
-		trimmed := strings.TrimSpace(value)
-		if _, err := strconv.ParseFloat(trimmed, 64); err == nil {
-			return nil
-		}
-		if _, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
-			return nil
-		}
-		return fmt.Errorf("MariaDB date field %q requires epoch milliseconds, got %q", field.Name, value)
-	case time.Time:
-		return nil
-	case float32, float64,
-		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64:
-		return nil
-	default:
-		return fmt.Errorf("MariaDB date field %q requires epoch milliseconds, got %T", field.Name, value)
-	}
 }
 
 // calendarUnit allows MariaDB base interval units to enter SQL syntax.

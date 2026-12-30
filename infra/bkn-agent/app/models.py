@@ -421,8 +421,28 @@ ResponseFormat = Annotated[Optional[dict[str, Any]], AfterValidator(_check_json_
 class ExecutionScope(BaseModel):
     # A field this version does not know (sent by a newer page) is ignored and not
     # stored, so the request runs and its retries still match.
-    model_config = {"extra": "ignore"}
-    kn_id: str = Field(min_length=1, max_length=128, pattern=_ID_PATTERN)
+    model_config = {
+        "extra": "ignore",
+        "json_schema_extra": {
+            "oneOf": [
+                {"required": ["kn_id"], "properties": {"kn_id": {"type": "string"}, "project_id": {"type": "null"}}},
+                {"required": ["project_id"], "properties": {"project_id": {"type": "string"}, **{name: {"type": "null"} for name in ("kn_id", "purpose", "canvas", "workshop_task", "kn_version", "draft_revision")}}},
+            ]
+        },
+    }
+    kn_id: Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=_ID_PATTERN)
+    project_id: Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=_ID_PATTERN)
+
+    @model_validator(mode="after")
+    def _one_scope(self):
+        if (self.kn_id is None) == (self.project_id is None):
+            raise ValueError("exactly one execution scope is required")
+        if self.project_id is not None and any(value is not None for value in (
+            self.purpose, self.canvas, self.workshop_task, self.kn_version, self.draft_revision
+        )):
+            raise ValueError("project scope cannot contain knowledge network options")
+        return self
+
     # Analysis is inference over backend-collected evidence, never a tool runner.
     purpose: Optional[Literal["eval_root_cause"]] = Field(
         default=None,
@@ -486,6 +506,7 @@ class ExecutionRequest(BaseModel):
         ),
     )
     context: ExecutionScope
+    turn_context: Optional[dict[str, Any]] = None
 
 
 class AgentSetting(BaseModel):
@@ -527,9 +548,9 @@ class ExecutionOut(BaseModel):
     run_id: str
     agent_id: str
     thread_id: str
-    status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
+    status: Literal["pending", "running", "paused", "succeeded", "failed", "cancelled"]
     result: Optional[dict[str, Any]] = None
-    error: Optional[dict[str, str]] = None
+    error: Optional[dict[str, Any]] = None
 
 
 class ChatRequest(BaseModel):
@@ -561,6 +582,12 @@ class InvokeRequest(BaseModel):
     # Structured output: the task output stores the serialized JSON; see
     # ChatRequest.response_format.
     response_format: ResponseFormat = None
+    track_model_requests: bool = Field(
+        default=False,
+        description="Record individual model request usage. Disables automatic model client retries "
+                    "so every HTTP attempt can be associated with a distinct receipt; transient model "
+                    "errors can fail the task and may require a caller-managed retry.",
+    )
 
 
 class TaskVersionOut(BaseModel):
@@ -570,12 +597,28 @@ class TaskVersionOut(BaseModel):
     tool_free: bool
 
 
+class TaskModelBudget(BaseModel):
+    agent_version: int = Field(ge=1)
+    model_id: str = Field(min_length=1)
+    model_name: str = Field(min_length=1)
+    context_tokens: int = Field(ge=1)
+    max_output_tokens: int = Field(ge=1)
+    timeout_s: int = Field(ge=1)
+
+
+class PlannedTaskModel(BaseModel):
+    model_id: str = Field(min_length=1, max_length=200)
+    context_tokens: int = Field(ge=1, strict=True)
+    max_output_tokens: int = Field(ge=1, strict=True)
+
+
 class RunRequest(BaseModel):
     agent_id: str
     agent_version: Optional[int] = Field(
         default=None, ge=1, le=2147483647, strict=True,
         description="Run this existing agent version; omitted uses the current configuration.",
     )
+    planned_model: Optional[PlannedTaskModel] = None
     message: str = Field(min_length=1)
     skills: list[str] = Field(default_factory=list)
     prompt_override: Optional[str] = None
@@ -583,6 +626,12 @@ class RunRequest(BaseModel):
     # Structured output: the task output stores the serialized JSON; see
     # ChatRequest.response_format.
     response_format: ResponseFormat = None
+    track_model_requests: bool = Field(
+        default=False,
+        description="Record individual model request usage. Disables automatic model client retries "
+                    "so every HTTP attempt can be associated with a distinct receipt; transient model "
+                    "errors can fail the task and may require a caller-managed retry.",
+    )
 
 
 class PromptSpec(BaseModel):
@@ -696,6 +745,15 @@ class ThreadMessage(BaseModel):
     role: Literal["user", "assistant", "tool"]
     content: str
     tool_calls: list[str] = Field(default_factory=list)
+    tool_call_ids: list[str] = Field(
+        default_factory=list,
+        description="The ids of `tool_calls`, in their order; on a tool message, the one call it answers.",
+    )
+    is_error: bool = Field(default=False, description="On a tool message: the call failed or was turned down.")
+    run_id: Optional[str] = Field(
+        default=None, description="On a user message: the run it started, when that was kept."
+    )
+    files: list[str] = Field(default_factory=list, description="On a user message: the names of the attached files.")
 
 
 class ThreadOut(BaseModel):
@@ -704,6 +762,20 @@ class ThreadOut(BaseModel):
     create_time: int
     update_time: int
     messages: list[ThreadMessage]
+
+
+class ModelRequestReceipt(BaseModel):
+    client_request_id: str
+    gateway_request_id: Optional[str] = None
+    model_id: Optional[str] = None
+    started_at: int
+    finished_at: Optional[int] = None
+    status: Literal["running", "succeeded", "failed", "cancelled"]
+    http_status: Optional[int] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    metering_state: Optional[Literal["confirmed", "unconfirmed"]] = None
+    metering_records: Optional[list[dict]] = None
 
 
 class TaskOut(BaseModel):
@@ -720,7 +792,9 @@ class TaskOut(BaseModel):
     output_tokens: Optional[int] = None
     model_calls: Optional[int] = None
     unmetered_calls: Optional[int] = None
-    status: Literal["pending", "running", "succeeded", "failed"]
+    model_requests: Optional[list[ModelRequestReceipt]] = None
+    # paused: an assistant run that waits for its user.
+    status: Literal["pending", "running", "paused", "succeeded", "failed"]
     input: Optional[dict] = None
     output: Optional[str] = None
     failure_detail: Optional[str] = None

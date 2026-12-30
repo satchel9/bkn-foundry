@@ -411,7 +411,7 @@ async def update_shared_agent(
     if not row:
         return None
     if "model" in changes:
-        row.f_model = changes["model"]
+        row.f_model = changes["model"] or ""  # null: the platform default, too
     if "limits" in changes:
         row.f_limits = changes["limits"]
     if "status" in changes:
@@ -475,6 +475,7 @@ def _task_out(row: TaskRow) -> TaskOut:
         output_tokens=execution.get("output_tokens"),
         model_calls=execution.get("model_calls"),
         unmetered_calls=execution.get("unmetered_calls"),
+        model_requests=execution.get("model_requests"),
         status=row.f_status,
         input=row.f_input,
         output=row.f_output,
@@ -508,6 +509,20 @@ async def create_task(
     return _task_out(row)
 
 
+def idempotent_task_id(agent_id: str, account_id: str, account_type: str, key: str) -> str:
+    identity = json.dumps([account_type, account_id, agent_id, key], separators=(",", ":"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "openbkn:agent-task:" + identity))
+
+
+async def find_idempotent_task(session: AsyncSession, agent_id: str, account_id: str,
+                               account_type: str, key: str, request_hash: str) -> Optional[TaskOut]:
+    task_id = idempotent_task_id(agent_id, account_id, account_type, key)
+    task = await get_task(session, task_id, account_id=account_id)
+    if task is not None and (task.agent_id != agent_id or (task.input or {}).get("request_hash") != request_hash):
+        raise err(409, "BknAgent.Task.IdempotencyConflict")
+    return task
+
+
 async def create_idempotent_task(
     session: AsyncSession,
     agent_id: str,
@@ -518,9 +533,8 @@ async def create_idempotent_task(
     request_hash: str,
 ) -> tuple[TaskOut, bool]:
     """Reuse one durable task per caller/key; the PK arbitrates concurrent starts."""
-    identity = json.dumps([account_type, account_id, agent_id, key], separators=(",", ":"))
-    task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "openbkn:agent-task:" + identity))
-    task = await get_task(session, task_id, account_id=account_id)
+    task_id = idempotent_task_id(agent_id, account_id, account_type, key)
+    task = await find_idempotent_task(session, agent_id, account_id, account_type, key, request_hash)
     created = False
     if task is None:
         stored_input = {**task_input, "request_hash": request_hash, "idempotency_key": key}
@@ -1107,6 +1121,24 @@ async def reserve_execution(
         return False
 
 
+async def project_conversation_threads(
+    session: AsyncSession, account_id: str, agent_id: str, project_id: str, conversation_id: str,
+) -> list[str]:
+    # Execution records survive thread deletion and bind even an interrupted
+    # first turn to its project conversation before the answer is saved in EE.
+    result = await session.execute(
+        select(TaskRow.f_parent_thread_id).where(
+            TaskRow.f_agent_id == agent_id,
+            TaskRow.f_account_id == account_id,
+            TaskRow.f_parent_thread_id.is_not(None),
+            TaskRow.f_input["subject"]["account_type"].as_string() == "user",
+            TaskRow.f_input["request"]["context"]["project_id"].as_string() == project_id,
+            TaskRow.f_input["request"]["turn_context"]["conversation_id"].as_string() == conversation_id,
+        ).distinct()
+    )
+    return list(result.scalars().all())
+
+
 async def execution_thread_input(
     session: AsyncSession, thread_id: str
 ) -> Optional[dict]:
@@ -1150,6 +1182,64 @@ async def begin_execution(session: AsyncSession, run_id: str) -> bool:
     )
     await session.commit()
     return result.rowcount == 1
+
+
+async def pause_execution(session: AsyncSession, run_id: str, paused: dict) -> None:
+    """Keep a run that waits for its user, with what it needs to continue.
+    recover_stale_tasks leaves it alone: its state is in the checkpointer."""
+    row = await session.get(TaskRow, run_id, with_for_update=True)
+    if row and row.f_status in ("pending", "running"):
+        row.f_input = {**(row.f_input or {}), "paused": paused}
+        row.f_status = "paused"
+        row.f_update_time = _now_ms()
+    await session.commit()
+
+
+async def continue_execution(session: AsyncSession, run_id: str) -> bool:
+    """Take a paused run back into running; False when it no longer waits."""
+    result = await session.execute(
+        update(TaskRow)
+        .where(TaskRow.f_task_id == run_id, TaskRow.f_status == "paused")
+        .values(f_status="running", f_update_time=_now_ms())
+    )
+    await session.commit()
+    return result.rowcount == 1
+
+
+async def paused_execution(session: AsyncSession, thread_id: str) -> Optional[TaskRow]:
+    """The run of a thread that waits for its user; a thread has at most one."""
+    return (
+        await session.execute(
+            select(TaskRow)
+            .where(TaskRow.f_parent_thread_id == thread_id, TaskRow.f_status == "paused")
+            .order_by(TaskRow.f_create_time.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def drop_paused_executions(
+    session: AsyncSession, thread_id: str, run_id: Optional[str] = None
+) -> None:
+    """End the runs of a thread that wait for a user who moved on (one run, or
+    all of them). The caller commits."""
+    # Read first and update by key: an update over a thread without any locks the gap in
+    # the index, and two threads that start at once then wait for each other's insert.
+    waiting = (
+        await session.execute(
+            select(TaskRow.f_task_id).where(
+                TaskRow.f_parent_thread_id == thread_id,
+                TaskRow.f_status == "paused",
+                *([TaskRow.f_task_id == run_id] if run_id else []),
+            )
+        )
+    ).scalars().all()
+    if waiting:
+        await session.execute(
+            update(TaskRow)
+            .where(TaskRow.f_task_id.in_(waiting), TaskRow.f_status == "paused")
+            .values(f_status="failed", f_failure_detail="cancelled", f_update_time=_now_ms())
+        )
 
 
 async def put_prompt_translation(

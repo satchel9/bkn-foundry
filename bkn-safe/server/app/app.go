@@ -26,16 +26,24 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/config"
+	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/extension/adminwrite"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/extension/authzseed"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/extension/federation"
+	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/extension/identity"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/accesslog"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/audit"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/auth"
@@ -46,10 +54,12 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/directory"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/httpapi"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/license"
+	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/model"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/oauthorigin"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/permissionrequest"
 	"github.com/openbkn-ai/bkn-foundry/bkn-safe/server/internal/seed"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/entitlement"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/notify"
 )
 
 // Options configures Boot. The zero value is what the community entry point
@@ -68,6 +78,9 @@ type App struct {
 	deps         httpapi.Deps
 	licSvc       *license.Service
 	auditRuntime *audit.KafkaRuntime
+	// notifier publishes in-app notifications; nil while BKN_NOTIFY_URL is
+	// empty.
+	notifier notify.Publisher
 	// freshAuthorizationStore is captured before AutoMigrate creates the
 	// Casbin/marker schema. An old but empty store must still run the explicit
 	// offline migration and therefore is never inferred as fresh later.
@@ -198,12 +211,18 @@ func Boot(opts Options) (*App, error) {
 		entitlement.SetGate(license.Gate(licSvc))
 	}
 
+	var notifier notify.Publisher
+	if url := os.Getenv("BKN_NOTIFY_URL"); url != "" {
+		notifier = notify.NewPublisher(notify.Config{BaseURL: url, Source: permissionrequest.NotifySource, Logger: slogWarner{}})
+	}
+
 	return &App{
 		cfg:                     cfg,
 		db:                      db,
 		enforcer:                enforcer,
 		licSvc:                  licSvc,
 		auditRuntime:            auditRuntime,
+		notifier:                notifier,
 		freshAuthorizationStore: freshAuthorizationStore,
 		deps: httpapi.Deps{
 			Enforcer:                      enforcer,
@@ -225,6 +244,7 @@ func Boot(opts Options) (*App, error) {
 			AuthorizationResources:        authorizationResources,
 			PermissionRequestResources:    permissionRequestResources,
 			RowFilterPublishedObjectTypes: rowFilterPublishedObjectTypes,
+			Notifier:                      notifier,
 		},
 	}, nil
 }
@@ -234,6 +254,33 @@ func Boot(opts Options) (*App, error) {
 // path intact: ee migrations only add tables and columns, and never alter or
 // drop anything core owns (open-core-gating §2.6 constraint 1, enforced by CI).
 func (a *App) DB() *gorm.DB { return a.db }
+
+// DirectoryRoleTransaction commits membership changes for identity-managed custom roles.
+func (a *App) DirectoryRoleTransaction(ctx context.Context, apply func(*gorm.DB, func(string, string) (bool, error), func(string, string) error, func(string, string) error) error) error {
+	return a.enforcer.Transaction(ctx, func(tx *authz.PolicyTransaction) error {
+		db := tx.DB()
+		managedMutation := func(mutate func(string, string) error) func(string, string) error {
+			return func(accessorID, roleID string) error {
+				var role model.Role
+				if err := db.Select("source").First(&role, "id = ?", roleID).Error; err != nil {
+					return err
+				}
+				if role.Source != model.RoleSourceCustom {
+					return adminwrite.ErrImmutable
+				}
+				managed, err := identity.ManagedRoles(db, []string{roleID})
+				if err != nil {
+					return err
+				}
+				if !managed[roleID] {
+					return adminwrite.ErrImmutable
+				}
+				return mutate(accessorID, roleID)
+			}
+		}
+		return apply(db, tx.HasDirectRole, managedMutation(tx.AssignRole), managedMutation(tx.RemoveRole))
+	})
+}
 
 // RegisterIdentityProvider installs a private identity implementation before Run.
 // The extension initializes only its own tables using Runtime.DB.
@@ -258,8 +305,10 @@ func (a *App) RegisterIdentityProvider(factory func(federation.Runtime) (*federa
 // Addr is the configured listen address.
 func (a *App) Addr() string { return a.cfg.HTTPAddr }
 
-// Run closes the extension registry and serves until the listener fails.
-// Registering an extension after this point panics, by design.
+// Run closes the extension registry and serves until the listener fails or
+// SIGTERM or an interrupt arrives; then it lets the requests in flight
+// finish and returns nil, so the audit runtime and the notification queue
+// are flushed. Registering an extension after this point panics, by design.
 func (a *App) Run() error {
 	a.started = true
 	// Enterprise Setup calls happen between Boot and Run. Checking here lets a
@@ -276,6 +325,13 @@ func (a *App) Run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer a.auditRuntime.Close()
+	if a.notifier != nil {
+		defer func() {
+			if err := a.notifier.Shutdown(context.Background()); err != nil {
+				slog.Warn("notification publisher shutdown", "error", err)
+			}
+		}()
+	}
 	go a.enforcer.RunPolicyRefresh(ctx, a.cfg.Authz.PolicyRefreshInterval)
 	go a.deps.OAuthAccessOrigins.Run(ctx, a.cfg.OAuth.ReconcileInterval)
 	if worker, ok := a.db.Plugins["account-access-policy"].(interface {
@@ -285,9 +341,43 @@ func (a *App) Run() error {
 	}
 
 	r := httpapi.New(a.deps)
+	ln, err := net.Listen("tcp", a.cfg.HTTPAddr)
+	if err != nil {
+		return err
+	}
+	stop, release := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer release()
 	slog.Info("bkn-safe listening", "addr", a.cfg.HTTPAddr)
-	err := r.Run(a.cfg.HTTPAddr)
-	return err
+	return serve(stop, &http.Server{Handler: r.Handler(), ReadHeaderTimeout: readHeaderTimeout}, ln)
+}
+
+const (
+	// shutdownTimeout bounds the wait for requests in flight after a stop
+	// signal; Kubernetes kills the Pod 30 seconds after SIGTERM, and the
+	// audit and notification flushes come after this wait.
+	shutdownTimeout = 10 * time.Second
+	// readHeaderTimeout drops a client that never finishes its headers.
+	readHeaderTimeout = 30 * time.Second
+)
+
+// serve runs srv on ln until it fails or stop ends. After a stop it closes
+// the listener, waits up to shutdownTimeout for the requests in flight, and
+// returns nil: a stop is a clean exit.
+func serve(stop context.Context, srv *http.Server, ln net.Listener) error {
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stop.Done():
+	}
+	slog.Info("bkn-safe shutting down")
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return nil
 }
 
 func (a *App) ensureAuthorizationMigrationReady(ctx context.Context) error {
@@ -309,4 +399,11 @@ func dynamicRegistration(cfg *config.Config, hydraAdmin *auth.HydraAdmin) *httpa
 		AllowedRedirectOrigins: reg.AllowedRedirectOrigins,
 		RatePerMinute:          reg.RatePerMinute,
 	}
+}
+
+// slogWarner sends the notify client's dropped-request summaries to slog.
+type slogWarner struct{}
+
+func (slogWarner) Warnf(template string, args ...interface{}) {
+	slog.Warn(fmt.Sprintf(template, args...))
 }

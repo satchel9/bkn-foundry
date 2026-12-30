@@ -8,6 +8,13 @@ from app.utils.param_verify_utils import *
 from app.utils.reshape_utils import *
 from app.utils import log_redact, openai_error
 from sse_starlette import EventSourceResponse
+from app.controller.model_audit_controller import (
+    MODEL_REQUEST_HEADER,
+    begin_model_metering_request,
+    model_metering_request,
+    persist_model_request_receipt,
+)
+import json
 import time
 
 
@@ -32,24 +39,63 @@ def envelope_error_response(envelope, status, headers=None):
         openai_error.from_envelope(envelope, status), status, headers)
 
 
-async def used_model_openai(request, user_id, language, func_module, trace_headers=None, role=None, private=True):
-    thinking_mode = ""
-    if private and trace_headers:
-        candidate = str(trace_headers.get("x-bkn-model-thinking-mode", "")).strip().lower()
-        if candidate in {"enabled", "disabled"}:
-            thinking_mode = candidate
-    if "stream" not in request.keys():
-        stream = True
-    else:
-        stream = request["stream"]
-        if not isinstance(stream, bool):
-            error_dict = ModelFactory_Router_ParamError_TypeError_Error.copy()
-            error_dict["detail"] = "stream " + error_dict["detail"]
-            StandLogger.error(error_dict["detail"])
-            return envelope_error_response(error_dict, 400)
+def _parse_cached_quota(value):
+    quota_rows = json.loads(value)
+    if quota_rows == []:
+        return quota_rows
+    if not isinstance(quota_rows, list) or len(quota_rows) != 1 or not isinstance(quota_rows[0], dict):
+        raise ValueError("Invalid quota cache structure")
+    input_tokens = quota_rows[0].get("remaining_input_tokens")
+    output_tokens = quota_rows[0].get("remaining_output_tokens")
+    if type(input_tokens) is not int or (type(output_tokens) is not int and output_tokens is not True):
+        raise ValueError("Invalid remaining token values")
+    return quota_rows
 
-    model_name = request["model"]
-    model_id = request["model_id"]
+
+async def used_model_openai(request, user_id, language, func_module, trace_headers=None, role=None, private=True):
+    # Only trusted internal model calls opt into task-level metering correlation.
+    correlation = begin_model_metering_request(trace_headers) if private else None
+    if correlation is None:
+        return await _used_model_openai(request, user_id, language, func_module, trace_headers, role, private)
+    StandLogger.info_log(json.dumps({
+        "event": "model_request_started",
+        "request_id": correlation.request_id,
+        "client_request_id": correlation.client_request_id,
+        "agent_task_id": correlation.agent_task_id,
+    }))
+    account_type = (trace_headers or {}).get("x-account-type", "")
+    token = model_metering_request.set(correlation)
+    try:
+        response = await _used_model_openai(request, user_id, language, func_module, trace_headers, role, private)
+    except BaseException:
+        await persist_model_request_receipt(correlation, user_id, account_type, False)
+        raise
+    finally:
+        model_metering_request.reset(token)
+    response.headers[MODEL_REQUEST_HEADER] = correlation.request_id
+    if isinstance(response, EventSourceResponse):
+        # The async iterator can start after this handler returns.
+        original = response.body_iterator
+
+        async def correlated_stream():
+            stream_token = model_metering_request.set(correlation)
+            completed = False
+            try:
+                async for chunk in original:
+                    yield chunk
+                completed = True
+            finally:
+                model_metering_request.reset(stream_token)
+                await persist_model_request_receipt(correlation, user_id, account_type, completed)
+
+        response.body_iterator = correlated_stream()
+    else:
+        await persist_model_request_receipt(correlation, user_id, account_type, True)
+    return response
+
+
+async def resolve_model_data(model_name, model_id):
+    """Resolve the same cached configuration used for actual model calls."""
     is_default = False
     if not model_name and not model_id:
         model_name = "default_model_3ed523"
@@ -70,7 +116,6 @@ async def used_model_openai(request, user_id, language, func_module, trace_heade
         if res is not None and isinstance(res, (str, bytes)):
             try:
                 # Parse cached JSON without executing arbitrary expressions.
-                import json
                 if isinstance(res, bytes):
                     res = res.decode('utf-8')
                 model_info = json.loads(res)
@@ -100,14 +145,51 @@ async def used_model_openai(request, user_id, language, func_module, trace_heade
                 else:
                     return envelope_error_response(ModelFactory_DedaultModel_NotExist, 400)
             # Cache the database result as JSON.
-            import json
             await redis_util.set_str(key=cache_key, value=json.dumps(model_info), expire=60 if is_default else 3600 * 24)
     except Exception as e:
         StandLogger.error(e.args)
         error_dict = DataBaseError.copy()
         error_dict["detail"] = str(e)
         return envelope_error_response(error_dict, 500)
-    model_data = model_info[0]
+    return model_info[0]
+
+
+async def model_capacity(model_name: str):
+    model_data = await resolve_model_data(model_name, "")
+    if isinstance(model_data, JSONResponse):
+        return model_data
+    # The model catalog stores lengths in thousands of tokens. Export only
+    # the execution identity and capacity, never the provider configuration.
+    try:
+        capacity = int(model_data["f_max_model_len"]) * 1000
+        if capacity <= 0 or not model_data["f_model_name"] or not model_data["f_model_id"]:
+            raise ValueError("invalid model capacity")
+    except (TypeError, ValueError, KeyError):
+        return envelope_error_response(DataBaseError, 500)
+    return {"model_id": str(model_data["f_model_id"]), "model_name": model_data["f_model_name"],
+            "context_tokens": capacity}
+
+
+async def _used_model_openai(request, user_id, language, func_module, trace_headers=None, role=None, private=True):
+    # The caller's own choice for this call, on either face: whether the model thinks it through.
+    thinking_mode = ""
+    if trace_headers:
+        candidate = str(trace_headers.get("x-bkn-model-thinking-mode", "")).strip().lower()
+        if candidate in {"enabled", "disabled"}:
+            thinking_mode = candidate
+    if "stream" not in request.keys():
+        stream = True
+    else:
+        stream = request["stream"]
+        if not isinstance(stream, bool):
+            error_dict = ModelFactory_Router_ParamError_TypeError_Error.copy()
+            error_dict["detail"] = "stream " + error_dict["detail"]
+            StandLogger.error(error_dict["detail"])
+            return envelope_error_response(error_dict, 400)
+
+    model_data = await resolve_model_data(request["model"], request["model_id"])
+    if isinstance(model_data, JSONResponse):
+        return model_data
     model_series = model_data["f_model_series"]
     context_size = model_data["f_max_model_len"]
     model_id = model_data["f_model_id"]
@@ -123,22 +205,27 @@ async def used_model_openai(request, user_id, language, func_module, trace_heade
         if not permission:
             return envelope_error_response(NotPermissionError, 403)
     if quota:
-        quota_cache_key = f"{user_id}:dip:model-api:llm-quota:{model_name}:list"
-        res = await redis_util.get_str(quota_cache_key)
-        if res is not None and isinstance(res, (str, bytes)):
+        # Version the key so older replicas can keep using their cache during an upgrade.
+        quota_cache_key = f"{user_id}:dip:model-api:llm-quota:v2:{model_id}"
+        cached_quota = await redis_util.get_str(quota_cache_key)
+        model_quota_info = None
+        if cached_quota is not None:
             try:
-                model_quota_info = eval(res)
-            except Exception as e:
-                StandLogger.warn(f"解析缓存数据失败: {str(e)}, key={quota_cache_key}, value={res}")
-                # Fall back to the database when cached quota data is invalid.
-                model_quota_info = llm_model_dao.get_quota_by_user_and_model(user_id, model_id)
-                # Refresh the quota cache.
-                await redis_util.set_str(key=quota_cache_key, value=str(model_quota_info), expire=300)
-        else:
-            # Query the database when quota data is absent or malformed.
-            model_quota_info = llm_model_dao.get_quota_by_user_and_model(user_id, model_id)
-            # Cache the quota result.
-            await redis_util.set_str(key=quota_cache_key, value=str(model_quota_info), expire=300)
+                model_quota_info = _parse_cached_quota(cached_quota)
+            except (TypeError, ValueError, RecursionError):
+                StandLogger.warn(f"Invalid LLM quota cache entry, key={quota_cache_key}")
+        if model_quota_info is None:
+            quota_rows = llm_model_dao.get_quota_by_user_and_model(user_id, model_id)
+            model_quota_info = []
+            if quota_rows:
+                quota_row = quota_rows[0]
+                output_tokens = quota_row["remaining_output_tokens"]
+                # SQL SUM can return Decimal for integral usage. Keep the shared-quota marker.
+                model_quota_info.append({
+                    "remaining_input_tokens": int(quota_row["remaining_input_tokens"]),
+                    "remaining_output_tokens": True if output_tokens is True else int(output_tokens),
+                })
+            await redis_util.set_str(key=quota_cache_key, value=json.dumps(model_quota_info), expire=300)
         if len(model_quota_info) == 0 or model_quota_info[0]["remaining_input_tokens"] <= 0 or model_quota_info[0][
             "remaining_output_tokens"] <= 0:
             error_dict = ModelQuotaControllerUserModelConfigNoLeftSpaceError.copy()

@@ -22,6 +22,7 @@ import (
 	berrors "github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/interfaces"
 	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/cypher"
+	"github.com/openbkn-ai/bkn-foundry/adp/bkn/bkn-backend/server/logics/object_type"
 )
 
 func ValidateObjectTypes(ctx context.Context, knID string, objectTypes []*interfaces.ObjectType, strictMode bool) error {
@@ -116,11 +117,11 @@ func validateObjectTypeBasicInfo(ctx context.Context, objectType *interfaces.Obj
 		return err
 	}
 
-	// Trim and validate the name.
-	objectType.OTName = strings.TrimSpace(objectType.OTName)
+	// Validate the raw name before trimming surrounding whitespace.
 	if err := validateObjectName(ctx, objectType.OTName, interfaces.MODULE_TYPE_OBJECT_TYPE); err != nil {
 		return err
 	}
+	objectType.OTName = strings.TrimSpace(objectType.OTName)
 
 	// Validate tags.
 	if err := ValidateTags(ctx, objectType.Tags); err != nil {
@@ -185,6 +186,10 @@ func validateObjectTypeDataProperties(ctx context.Context, objectType *interface
 // Strict mode requires primary_keys and display_key.
 // Non-strict mode allows them to be omitted, but configured keys must reference valid fields.
 func validateObjectTypeKeys(ctx context.Context, objectType *interfaces.ObjectType, dataPropMap map[string]*interfaces.DataProperty, strictMode bool) error {
+	if err := object_type.ValidatePrimaryKeyUniqueness(ctx, objectType); err != nil {
+		return err
+	}
+
 	// Validate primary keys. Strict mode requires them; configured keys must exist and use supported types.
 	if len(objectType.PrimaryKeys) == 0 {
 		if strictMode {
@@ -203,7 +208,7 @@ func validateObjectTypeKeys(ctx context.Context, objectType *interfaces.ObjectTy
 					berrors.BknBackend_ObjectType_InvalidParameter).
 					WithErrorDetails(localizedText)
 			}
-			// Primary key properties support only integer, unsigned integer, string, and text.
+			// Primary key properties support only integer, unsigned integer, string, text, date, datetime, and timestamp.
 			if !interfaces.ValidPrimaryKeyTypes[prop.Type] {
 				localizedText, renderErr := i18n.Render(i18n.GetLanguageByCtx(ctx), "BknBackend.ObjectType.InvalidParameter.Detail.PrimaryKeyTypeInvalid", map[string]any{"objectType": objectType.OTName, "key": pKey, "type": prop.Type})
 				if renderErr != nil {

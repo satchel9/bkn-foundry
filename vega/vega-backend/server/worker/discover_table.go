@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
@@ -185,11 +186,13 @@ func (dtw *DiscoverTaskWorker) reconcileTableResources(ctx context.Context, task
 func (dtw *DiscoverTaskWorker) createTableResource(ctx context.Context, catalog *interfaces.Catalog,
 	table *interfaces.TableMeta, sourceIdentifier string) (*interfaces.Resource, error) {
 
-	req := &interfaces.ResourceRequest{
+	req := &interfaces.CreateResourceRequest{
+		EntityMetadata: interfaces.EntityMetadata{
+			Name:        table.Name,
+			Description: table.Description,
+		},
 		CatalogID:        catalog.ID,
 		Builtin:          &catalog.Builtin,
-		Name:             table.Name,
-		Description:      table.Description,
 		Category:         interfaces.ResourceCategoryTable,
 		Enabled:          true,
 		Schema:           table.Schema,
@@ -236,8 +239,6 @@ func (dtw *DiscoverTaskWorker) enrichTableMetadata(ctx context.Context, task *in
 			}
 			continue
 		}
-		beforeHash := sourceSnapshotHash(resource)
-
 		// Obtain detailed metadata
 		if err := tableConnector.GetTableMeta(ctx, table, task.ResourceID != ""); err != nil {
 			// 首次探查失败也保留已知源身份，使单资源刷新能够重试。
@@ -295,17 +296,20 @@ func (dtw *DiscoverTaskWorker) enrichTableMetadata(ctx context.Context, task *in
 
 		// Fill in the Resource metadata: schema_definition field
 		resource.Schema = table.Schema
-		existingProperties := make(map[string]*interfaces.Property, len(resource.SchemaDefinition))
-		for _, property := range resource.SchemaDefinition {
-			if property != nil {
-				existingProperties[property.Name] = property
+		existingProperties := propertiesByOriginalName(resource.SchemaDefinition)
+		originalNames := make([]string, len(table.Columns))
+		for i, column := range table.Columns {
+			if column.Name == "" {
+				return fmt.Errorf("table %q returned a column without a source name", table.Name)
 			}
+			originalNames[i] = column.Name
 		}
+		publicNames := resourcelogic.ResolveTablePublicPropertyNames(originalNames, existingProperties, resource.IndexConfig)
 
 		var props []*interfaces.Property
 		for _, column := range table.Columns {
 			property := &interfaces.Property{
-				Name:        column.Name,
+				Name:        publicNames[column.Name],
 				DisplayName: column.Name,
 				Type:        tableConnector.MapType(column.Type),
 				Description: column.Description,
@@ -320,9 +324,33 @@ func (dtw *DiscoverTaskWorker) enrichTableMetadata(ctx context.Context, task *in
 				property.DisplayName = existing.DisplayName
 				property.Description = resolveSourceDescription(existing.Description, existing.OriginalDescription, column.Description)
 				property.Features = existing.Features
+				property.Attributes = maps.Clone(existing.Attributes)
+			}
+			var precisionAttributes map[string]any
+			switch property.Type {
+			case interfaces.DataType_Decimal:
+				if column.NumPrecision > 0 {
+					precisionAttributes = map[string]any{
+						"precision": column.NumPrecision,
+						"scale":     column.NumScale,
+					}
+				} else {
+					delete(property.Attributes, "precision")
+					delete(property.Attributes, "scale")
+				}
+			case interfaces.DataType_Datetime, interfaces.DataType_Timestamp:
+				precisionAttributes = map[string]any{
+					"datetime_precision": column.DatetimePrecision,
+				}
+			}
+			if property.Attributes == nil {
+				property.Attributes = precisionAttributes
+			} else {
+				maps.Copy(property.Attributes, precisionAttributes)
 			}
 			props = append(props, property)
 		}
+		updateDiscoveredFeatureReferences(existingProperties, props)
 		resourcelogic.InitializeJSONIndexAttributes(props)
 		resource.SchemaDefinition = props
 
@@ -349,7 +377,7 @@ func (dtw *DiscoverTaskWorker) enrichTableMetadata(ctx context.Context, task *in
 			discoverStatus = interfaces.DiscoverStatusError
 			updateDiscoverResultForEnrichStatus(result, discoverStatus)
 		} else if item.markAfterEnrich {
-			discoverStatus = discoverStatusAfterEnrich(resource, beforeHash)
+			discoverStatus = discoverStatusForSourceSchema(existingProperties, props)
 			updateDiscoverResultForEnrichStatus(result, discoverStatus)
 		}
 

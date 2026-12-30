@@ -45,8 +45,14 @@ type Schema struct {
 
 	// unfilterable lists, per resource, the columns the resource data API
 	// cannot filter on (unfilterable.go). It is set only on the copy of the
-	// schema a query read through that API runs with.
+	// schema a query read through that API runs with, as is apiSources.
 	unfilterable map[string]map[string]bool
+	// apiSources lists the resources read through an HTTP API, with how they
+	// page (api_source.go).
+	apiSources map[string]apiSource
+	// unknownSources lists the resources whose definitions the identity
+	// reading them could not read, so any of them may be an HTTP API resource.
+	unknownSources map[string]bool
 }
 
 // Visibility answers which of a knowledge network's object types and relation
@@ -231,7 +237,8 @@ func (s *Schema) ResolveRelationType(name string,
 		if rt, ok := s.relationTypesByID[s.prefixed(name)]; ok {
 			return rt, nil
 		}
-		return nil, fmt.Errorf("unknown relationship type %q in knowledge network %q", name, s.KNID)
+		return nil, fmt.Errorf("unknown relationship type %q in knowledge network %q; %s",
+			name, s.KNID, s.connectingRelationTypes(connects))
 	case 1:
 		return named[0], nil
 	}
@@ -255,6 +262,47 @@ func (s *Schema) ResolveRelationType(name string,
 				"use the id to say which one, or write the direction when they run opposite ways",
 			name, s.describeRelationTypes(fitting))
 	}
+}
+
+// maxConnectingRelationTypes caps the relation types an unknown name's error
+// lists.
+const maxConnectingRelationTypes = 10
+
+// connectingRelationTypes says which relation types join the pattern's ends
+// the way it reads them, for the error on a name the network does not have. A
+// query written against a relation type since deleted or renamed, such as one
+// an agent repeats from earlier in a conversation, can then be rewritten
+// without first listing the network's relation types (openbkn-ee#1700). Only
+// relation types the caller may query are in the schema, so none is disclosed
+// that the caller could not use.
+func (s *Schema) connectingRelationTypes(connects func(*interfaces.RelationType) bool) string {
+	if fitting := s.fittingRelationTypes(connects); fitting != "" {
+		return "relation types that connect these object types the way this pattern reads it: " + fitting
+	}
+	return "no relation type in it connects these object types the way this pattern reads it"
+}
+
+// fittingRelationTypes lists the relation types connects accepts, in id order,
+// or nothing when there are none.
+func (s *Schema) fittingRelationTypes(connects func(*interfaces.RelationType) bool) string {
+	var fitting []*interfaces.RelationType
+	for _, rt := range s.relationTypesByID {
+		if connects(rt) {
+			fitting = append(fitting, rt)
+		}
+	}
+	sort.Slice(fitting, func(i, j int) bool { return fitting[i].RTID < fitting[j].RTID })
+	more := ""
+	if len(fitting) > maxConnectingRelationTypes {
+		more = fmt.Sprintf(", and %d more", len(fitting)-maxConnectingRelationTypes)
+		fitting = fitting[:maxConnectingRelationTypes]
+	}
+	parts := make([]string, 0, len(fitting))
+	for _, rt := range fitting {
+		parts = append(parts, fmt.Sprintf("%q named %q (%s -> %s)", rt.RTID, rt.RTName,
+			s.objectTypeName(rt.SourceObjectTypeID), s.objectTypeName(rt.TargetObjectTypeID)))
+	}
+	return strings.Join(parts, ", ") + more
 }
 
 // describeRelationTypes lists relation types by id with their ends, in id

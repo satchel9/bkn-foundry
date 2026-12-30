@@ -15,13 +15,14 @@ import (
 
 	verrors "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/errors"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 )
 
 // HasAvailableLocalIndex reports whether a resource may use its managed local index for queries.
-func HasAvailableLocalIndex(resource *interfaces.Resource) bool {
-	return resource != nil &&
-		IsReadableLocalIndexStatus(resource.LocalIndexStatus) &&
-		resource.LocalIndexName != ""
+func HasAvailableLocalIndex(res *interfaces.Resource) bool {
+	return res != nil &&
+		IsReadableLocalIndexStatus(res.LocalIndexStatus) &&
+		res.LocalIndexName != ""
 }
 
 // IsReadableLocalIndexStatus reports whether the published index can serve queries.
@@ -30,21 +31,65 @@ func IsReadableLocalIndexStatus(status string) bool {
 }
 
 // HasWritableLocalIndex reports whether an incremental build may target the published index.
-func HasWritableLocalIndex(resource *interfaces.Resource) bool {
-	return resource != nil &&
-		resource.LocalIndexStatus == interfaces.ResourceLocalIndexStatusAvailable &&
-		resource.LocalIndexName != ""
+func HasWritableLocalIndex(res *interfaces.Resource) bool {
+	return res != nil &&
+		res.LocalIndexStatus == interfaces.ResourceLocalIndexStatusAvailable &&
+		res.LocalIndexName != ""
 }
 
-// ShouldIgnoreLocalIndex 统一物理查询和逻辑视图的选路；表资源的精确去重优先使用源库。
-func ShouldIgnoreLocalIndex(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) bool {
+// IsSQLView reports whether the resource is a Query View or Composite View.
+func IsSQLView(res *interfaces.Resource) bool {
+	if res == nil || res.Category != interfaces.ResourceCategoryLogicalView {
+		return false
+	}
+	kind := res.LogicalType
+	if kind == "" {
+		kind = res.LogicType
+	}
+	return kind == "query" || kind == "composite"
+}
+
+// SupportsIndexBuild reports whether the resource type permits the requested build execution type.
+func SupportsIndexBuild(res *interfaces.Resource, executeType string) bool {
+	if res == nil {
+		return false
+	}
+	switch executeType {
+	case interfaces.BuildTaskExecuteTypeFull:
+		return res.Category == interfaces.ResourceCategoryTable || UsesResourceDataForIndexBuild(res)
+	case interfaces.BuildTaskExecuteTypeIncremental, interfaces.BuildTaskExecuteTypeKeys:
+		return res.Category == interfaces.ResourceCategoryTable
+	default:
+		return false
+	}
+}
+
+// UsesResourceDataForIndexBuild identifies API and SQL views that use Resource Data to scan their source.
+func UsesResourceDataForIndexBuild(res *interfaces.Resource) bool {
+	return res != nil && (res.Category == interfaces.ResourceCategoryAPI || IsSQLView(res))
+}
+
+// ShouldIgnoreLocalIndex applies source routing rules for Resource Data queries.
+func ShouldIgnoreLocalIndex(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) bool {
 	if params == nil {
 		return false
 	}
 	if params.IgnoreLocalIndex != nil && *params.IgnoreLocalIndex {
 		return true
 	}
-	return resource != nil && resource.Category == interfaces.ResourceCategoryTable &&
+	if res == nil {
+		return false
+	}
+	sqlView := IsSQLView(res)
+	if sqlView && (params.Aggregation != nil || len(params.GroupBy) > 0 || params.Having != nil) {
+		return true
+	}
+	if (res.Category == interfaces.ResourceCategoryAPI || sqlView) &&
+		params.Paging.Mode == interfaces.PagingModeCursor && params.Paging.Cursor == "" &&
+		(len(params.Sort) == 0 || !local_index.HasUniqueCursorSort(res, params.Sort)) {
+		return true
+	}
+	return res.Category == interfaces.ResourceCategoryTable &&
 		params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct" &&
 		params.Aggregation.AllowApproximate != nil && !*params.Aggregation.AllowApproximate
 }
@@ -61,33 +106,39 @@ func ShouldIgnoreLocalIndex(resource *interfaces.Resource, params *interfaces.Re
 // Unknown statuses are treated as queryable to avoid blocking legitimate
 // traffic when new statuses are introduced.
 func EnsureResourceQueryable(ctx context.Context, r *interfaces.Resource) (string, error) {
-	if r == nil {
-		return "", nil
-	}
-	if !r.Enabled {
-		return "", httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_NotQueryable).
-			WithErrorDetails(fmt.Sprintf("resource %s is disabled and cannot be queried", r.ID))
-	}
-	if r.Status == interfaces.ResourceStatusStale {
-		return "", httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_NotQueryable).
-			WithErrorDetails(fmt.Sprintf("resource %s is %s and cannot be queried", r.ID, r.Status))
-	}
-	if r.LastDiscoverStatus == interfaces.DiscoverStatusMissing {
-		return "", httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_MetadataUnavailable).
-			WithErrorDetails("resource is missing from its source; run discovery and restore the source resource before querying")
-	}
-	if len(r.SchemaDefinition) == 0 {
-		details := "resource schema definition is empty; refresh the resource schema before querying"
-		if r.LastDiscoverStatus == interfaces.DiscoverStatusError {
-			details = "resource metadata discovery failed; refresh the resource schema before querying"
+	if failure := CheckResourceQueryable(r); failure != nil {
+		code := verrors.VegaBackend_Resource_NotQueryable
+		if failure.MetadataUnavailable {
+			code = verrors.VegaBackend_Resource_MetadataUnavailable
 		}
-		return "", httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_MetadataUnavailable).
-			WithErrorDetails(details)
+		return "", httperrors.NewHTTPError(ctx, http.StatusConflict, code).WithErrorDetails(failure.Error())
 	}
-	if r.Status == interfaces.ResourceStatusDeprecated {
+	if r != nil && r.Status == interfaces.ResourceStatusDeprecated {
 		return fmt.Sprintf("resource %s (%s) is deprecated", r.ID, r.Name), nil
 	}
 	return "", nil
+}
+
+// CheckResourceQueryable validates resource state without mapping it to an HTTP response.
+func CheckResourceQueryable(r *interfaces.Resource) *interfaces.ResourceQueryabilityError {
+	switch {
+	case r == nil:
+		return nil
+	case !r.Enabled:
+		return interfaces.NewResourceQueryabilityError(fmt.Sprintf("resource %s is disabled and cannot be queried", r.ID), false)
+	case r.Status == interfaces.ResourceStatusStale:
+		return interfaces.NewResourceQueryabilityError(fmt.Sprintf("resource %s is %s and cannot be queried", r.ID, r.Status), false)
+	case r.LastDiscoverStatus == interfaces.DiscoverStatusMissing:
+		return interfaces.NewResourceQueryabilityError("resource is missing from its source; run discovery and restore the source resource before querying", true)
+	case len(r.SchemaDefinition) == 0:
+		detail := "resource schema definition is empty; refresh the resource schema before querying"
+		if r.LastDiscoverStatus == interfaces.DiscoverStatusError {
+			detail = "resource metadata discovery failed; refresh the resource schema before querying"
+		}
+		return interfaces.NewResourceQueryabilityError(detail, true)
+	default:
+		return nil
+	}
 }
 
 // EnsureResourcesQueryable applies EnsureResourceQueryable across a slice and

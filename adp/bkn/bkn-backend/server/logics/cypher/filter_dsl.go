@@ -33,6 +33,9 @@ type pushedFilter struct {
 	// constant is set when the condition is the same for every row: true
 	// drops it, false means the table contributes no row.
 	constant *bool
+	// term is the condition as planned, for a read that has to leave it out
+	// and evaluate it here.
+	term PlanPredicate
 }
 
 var (
@@ -98,6 +101,8 @@ func walkPredicateColumns(predicate PlanPredicate, visit func(table int, column 
 		visit(node.RightTable, node.RightColumn)
 	case PlanSemiJoin:
 		visit(node.Table, node.Column)
+	case PlanExpressionStringMatch:
+		walkExpressionColumns(node.Left, visit)
 	case PlanExpressionComparison:
 		walkExpressionColumns(node.Left, visit)
 		walkExpressionColumns(node.Right, visit)
@@ -107,8 +112,6 @@ func walkPredicateColumns(predicate PlanPredicate, visit func(table int, column 
 		for _, operand := range node.Operands {
 			walkPredicateColumns(operand, visit)
 		}
-	case dateComparison:
-		walkPredicateColumns(node.PlanPredicate, visit)
 	}
 }
 
@@ -132,6 +135,18 @@ func walkExpressionColumns(value PlanExpression, visit func(table int, column st
 		walkExpressionColumns(node.Right, visit)
 	case PlanNegative:
 		walkExpressionColumns(node.Operand, visit)
+	case PlanDateShift:
+		for _, argument := range node.Arguments {
+			walkExpressionColumns(argument, visit)
+		}
+	case PlanDateDiff:
+		for _, argument := range node.Arguments {
+			walkExpressionColumns(argument, visit)
+		}
+	case PlanScalarFunction:
+		for _, argument := range node.Arguments {
+			walkExpressionColumns(argument, visit)
+		}
 	case PlanConditionValue:
 		walkPredicateColumns(node.Predicate, visit)
 	}
@@ -140,13 +155,16 @@ func walkExpressionColumns(value PlanExpression, visit func(table int, column st
 // pushFilter writes a condition over one table as a filter_condition tree. ok
 // is false when the data source cannot evaluate it exactly as the SQL path
 // would, and the executor has to evaluate it instead.
-func pushFilter(predicate PlanPredicate) (pushedFilter, bool) {
-	return pushFilterNegated(predicate, false)
+func pushFilter(predicate PlanPredicate, dates *dateEvaluation) (pushedFilter, bool) {
+	return pushFilterNegated(predicate, false, dates)
 }
 
-func pushFilterNegated(predicate PlanPredicate, negated bool) (pushedFilter, bool) {
+func pushFilterNegated(predicate PlanPredicate, negated bool, dates *dateEvaluation) (pushedFilter, bool) {
 	switch node := predicate.(type) {
 	case PlanCondition:
+		if dates.column(node.Table, node.Column) != notCalendar {
+			return pushedFilter{}, false
+		}
 		operators := dslOperators
 		if negated {
 			operators = dslNegations
@@ -173,6 +191,9 @@ func pushFilterNegated(predicate PlanPredicate, negated bool) (pushedFilter, boo
 		return pushedFilter{condition: map[string]any{"field": node.Column, "operation": operation}}, true
 
 	case PlanMembership:
+		if dates.column(node.Table, node.Column) != notCalendar {
+			return pushedFilter{}, false
+		}
 		excluded := node.Negated != negated
 		if len(node.Values) == 0 {
 			// An empty list matches nothing, so NOT IN an empty list matches
@@ -206,7 +227,8 @@ func pushFilterNegated(predicate PlanPredicate, negated bool) (pushedFilter, boo
 		case LikePattern:
 			operation = "like"
 		default:
-			// ENDS WITH has no filter operation that writes LIKE '%v'.
+			// ENDS WITH is left to the executor: a source that cannot match a
+			// pattern on the field would refuse a read it answers today.
 			return pushedFilter{}, false
 		}
 		value := node.Value
@@ -229,15 +251,15 @@ func pushFilterNegated(predicate PlanPredicate, negated bool) (pushedFilter, boo
 		return pushedFilter{constant: &alwaysFalse}, true
 
 	case PlanNegation:
-		return pushFilterNegated(node.Operand, !negated)
+		return pushFilterNegated(node.Operand, !negated, dates)
 
 	case PlanLogical:
 		operator := node.Operator
 		switch {
 		case operator == "AND" && !negated, operator == "OR" && negated:
-			return pushJunction("and", node.Operands, negated)
+			return pushJunction("and", node.Operands, negated, dates)
 		case operator == "OR" && !negated, operator == "AND" && negated:
-			return pushJunction("or", node.Operands, negated)
+			return pushJunction("or", node.Operands, negated, dates)
 		default:
 			// XOR has no filter operation.
 			return pushedFilter{}, false
@@ -252,11 +274,11 @@ func pushFilterNegated(predicate PlanPredicate, negated bool) (pushedFilter, boo
 
 // pushJunction writes an AND or OR, folding constant operands away the way
 // the logic would: a false operand decides an AND, a true one decides an OR.
-func pushJunction(operation string, operands []PlanPredicate, negated bool) (pushedFilter, bool) {
+func pushJunction(operation string, operands []PlanPredicate, negated bool, dates *dateEvaluation) (pushedFilter, bool) {
 	deciding := operation == "or"
 	subConditions := make([]map[string]any, 0, len(operands))
 	for _, operand := range operands {
-		pushed, ok := pushFilterNegated(operand, negated)
+		pushed, ok := pushFilterNegated(operand, negated, dates)
 		if !ok {
 			return pushedFilter{}, false
 		}
@@ -330,6 +352,17 @@ func andFilters(filters []pushedFilter) (map[string]any, bool) {
 	return junction("and", subConditions), true
 }
 
+// bothConditions joins two conditions, either of which may be absent.
+func bothConditions(a, b map[string]any) map[string]any {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	}
+	return junction("and", []map[string]any{a, b})
+}
+
 // literalFilterValue is the JSON value a literal is sent as. ok is false for a
 // literal the filter tree cannot carry, which leaves the condition to the
 // executor.
@@ -370,59 +403,4 @@ func keyInCondition(columns []string, tuples [][]any) (map[string]any, error) {
 		subConditions = append(subConditions, fieldCondition(column, "in", values))
 	}
 	return junction("and", subConditions), nil
-}
-
-// dateComparison is a comparison over a date or time property. vega-backend
-// accepts only epoch milliseconds or RFC 3339 for such a field and converts
-// them with the session's time zone, while the SQL path lets the database read
-// the literal as a wall-clock value. It is therefore never pushed; the
-// executor compares the values as wall-clock times, as the database would.
-type dateComparison struct {
-	PlanPredicate
-}
-
-// dateValue reports whether a computed comparison's side is a date column or
-// min or max over one, as max(s.shipped_on) > o.due is.
-func dateValue(value PlanExpression, isDate func(table int, column string) bool) bool {
-	switch node := value.(type) {
-	case PlanValueColumn:
-		return isDate(node.Table, node.Column)
-	case PlanAggregate:
-		return (node.Function == "MIN" || node.Function == "MAX") && !node.Star && node.Argument == nil &&
-			node.Column != "" && isDate(node.Table, node.Column)
-	default:
-		return false
-	}
-}
-
-// markDateComparisons wraps every comparison and IN over a date or time
-// column, at any depth, so that pushFilter leaves it to the executor.
-func markDateComparisons(predicate PlanPredicate, isDate func(table int, column string) bool) PlanPredicate {
-	switch node := predicate.(type) {
-	case PlanCondition:
-		if isDate(node.Table, node.Column) {
-			return dateComparison{PlanPredicate: node}
-		}
-	case PlanMembership:
-		if isDate(node.Table, node.Column) {
-			return dateComparison{PlanPredicate: node}
-		}
-	case PlanColumnComparison:
-		if isDate(node.LeftTable, node.LeftColumn) || isDate(node.RightTable, node.RightColumn) {
-			return dateComparison{PlanPredicate: node}
-		}
-	case PlanExpressionComparison:
-		if dateValue(node.Left, isDate) || dateValue(node.Right, isDate) {
-			return dateComparison{PlanPredicate: node}
-		}
-	case PlanNegation:
-		return PlanNegation{Operand: markDateComparisons(node.Operand, isDate)}
-	case PlanLogical:
-		operands := make([]PlanPredicate, len(node.Operands))
-		for i, operand := range node.Operands {
-			operands[i] = markDateComparisons(operand, isDate)
-		}
-		return PlanLogical{Operator: node.Operator, Operands: operands}
-	}
-	return predicate
 }

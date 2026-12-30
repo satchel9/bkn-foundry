@@ -48,8 +48,8 @@ LEGACY_OBJECT_METRIC_DESIGNER = """你是对象指标设计助手，只帮助用
 
 
 def add_legacy_smart_qa(db):
-    # The #2206 body, above the official v3 a fresh install seeds.
-    for version in (4, 5):
+    # The #2206 body, above the official v10 a fresh install seeds.
+    for version in (11, 12):
         db.execute(
             "INSERT INTO t_agent_prompt_version (f_prompt_id,f_version,f_content,f_create_user,f_create_time) VALUES (?,?,?,?,?)",
             (
@@ -61,10 +61,10 @@ def add_legacy_smart_qa(db):
             ),
         )
     db.execute(
-        "UPDATE t_agent_prompt SET f_current_version=5 WHERE f_prompt_id='studio_smart_qa_prompt'"
+        "UPDATE t_agent_prompt SET f_current_version=12 WHERE f_prompt_id='studio_smart_qa_prompt'"
     )
     db.execute(
-        "UPDATE t_agent_version SET f_prompt_version=5 WHERE f_agent_id='studio_smart_qa' AND f_initial=1"
+        "UPDATE t_agent_version SET f_prompt_version=12 WHERE f_agent_id='studio_smart_qa' AND f_initial=1"
     )
 
 
@@ -73,7 +73,7 @@ def add_legacy_smart_qa(db):
 METRIC_DESIGNER_RELEASE = "0.2.2"
 
 
-def official_database(*, legacy_initial=False, release="0.3.0"):
+def official_database(*, legacy_initial=False, release="0.3.1"):
     db = seeds.database()
     seeds.apply(db, seeds.MIGRATIONS / release / "init.sql")
     if legacy_initial:
@@ -137,7 +137,7 @@ def test_official_locale_migration_preserves_versions_and_is_idempotent():
     "agent_id", ["resource-semantic-understanding", "object_metric_designer"]
 )
 def test_source_language_migration_preserves_unmarked_legacy_data(agent_id):
-    release = METRIC_DESIGNER_RELEASE if agent_id == "object_metric_designer" else "0.3.0"
+    release = METRIC_DESIGNER_RELEASE if agent_id == "object_metric_designer" else "0.3.1"
     with official_database(release=release) as db:
         row = db.execute(
             "SELECT v.* FROM t_agent a JOIN t_agent_prompt p ON p.f_prompt_id=a.f_prompt_id "
@@ -235,7 +235,7 @@ async def localized_database(*, legacy_initial=False, legacy_metric=False):
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     async with factory() as session:
-        release = METRIC_DESIGNER_RELEASE if legacy_metric else "0.3.0"
+        release = METRIC_DESIGNER_RELEASE if legacy_metric else "0.3.1"
         with official_database(legacy_initial=legacy_initial, release=release) as db:
             if legacy_metric:
                 db.execute(
@@ -543,22 +543,22 @@ def test_legacy_initial_smart_qa_locale_backfill_is_guarded_and_idempotent():
     with official_database() as db:
         add_legacy_smart_qa(db)
         for version, content, creator, schema, variants in (
-            (6, LEGACY_SMART_QA, "administrator", None, None),
+            (13, LEGACY_SMART_QA, "administrator", None, None),
             (
-                7,
+                14,
                 LEGACY_SMART_QA + "custom",
                 "266c6a42-6131-4d62-8f39-853e7093701c",
                 None,
                 None,
             ),
             (
-                8,
+                15,
                 LEGACY_SMART_QA,
                 "266c6a42-6131-4d62-8f39-853e7093701c",
                 None,
                 '{"en-US":"Existing translation"}',
             ),
-            (9, LEGACY_SMART_QA, "266c6a42-6131-4d62-8f39-853e7093701c", "{}", None),
+            (16, LEGACY_SMART_QA, "266c6a42-6131-4d62-8f39-853e7093701c", "{}", None),
         ):
             db.execute(
                 "INSERT INTO t_agent_prompt_version (f_prompt_id,f_version,f_content,f_vars_schema,f_create_user,f_create_time,f_localized_content) VALUES (?,?,?,?,?,?,?)",
@@ -576,7 +576,7 @@ def test_legacy_initial_smart_qa_locale_backfill_is_guarded_and_idempotent():
         seeds.apply(db, seeds.BUILTIN_LOCALES)
         after = seeds.snapshot(db)
         assert before[:2] == after[:2] and before[3] == after[3]
-        for version in (5,):
+        for version in (12,):
             row = db.execute(
                 "SELECT f_content,f_localized_content FROM t_agent_prompt_version WHERE f_prompt_id='studio_smart_qa_prompt' AND f_version=?",
                 (version,),
@@ -597,7 +597,7 @@ def test_legacy_initial_smart_qa_locale_backfill_is_guarded_and_idempotent():
                     "WHERE",
                 )
             )
-        for version in (4, 6, 7, 8, 9):
+        for version in (11, 13, 14, 15, 16):
             assert [
                 r
                 for r in before[2]
@@ -621,7 +621,7 @@ def test_initial_agent_configuration_with_legacy_prompt_localizes_everywhere(lan
                 for item in await dao.list_versions(session, agent.agent_id)
                 if item.f_initial
             )
-            assert initial.f_prompt_version == 5
+            assert initial.f_prompt_version == 12
             await dao.activate_version(
                 session, agent.agent_id, initial.f_version, "admin"
             )
@@ -632,7 +632,7 @@ def test_initial_agent_configuration_with_legacy_prompt_localizes_everywhere(lan
                     session, agent, "user", None, {}, shared_only=True
                 )
                 history = await _versions_out(session, agent)
-                assert version == 5
+                assert version == 12
                 assert shared.prompt.content == runtime
                 assert (
                     next(

@@ -26,6 +26,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/factory"
+
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
 
@@ -139,22 +140,23 @@ func (m *analyzerValidatingIndexManager) ValidateAnalyzer(_ context.Context, ana
 
 func TestBuildTaskServiceFillBuildTaskIndexSnapshot(t *testing.T) {
 	t.Run("rejects invalid decimal declarations before creating a task", func(t *testing.T) {
-		for _, original := range []string{"numeric", "decimal(0,13)", "decimal(1000,309)"} {
+		for _, attributes := range []map[string]any{nil, {"precision": 0, "scale": 13}, {"precision": 1000, "scale": 309}} {
 			service := &buildTaskService{}
 			task := &interfaces.BuildTask{}
-			err := service.fillBuildTaskIndexSnapshot(context.Background(), &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "amount", Type: interfaces.DataType_Decimal, OriginalType: original}}}, task)
+			err := service.fillBuildTaskIndexSnapshot(context.Background(), &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "amount", Type: interfaces.DataType_Decimal, Attributes: attributes}}}, task)
 			_ = requireHTTPError(t, err, verrors.VegaBackend_InvalidParameter_RequestBody)
 			assert.Nil(t, task.IndexConfig)
 		}
 	})
 	t.Run("snapshots wide decimal declarations without rejecting their unused value range", func(t *testing.T) {
-		for _, original := range []string{"decimal(18,2)", "decimal(38,18)", "numeric(3,5)", "decimal(12,13)"} {
+		for _, config := range []interfaces.DecimalIndexConfig{{Precision: 18, Scale: 2}, {Precision: 38, Scale: 18}, {Precision: 3, Scale: 5}, {Precision: 12, Scale: 13}} {
 			service := &buildTaskService{}
 			task := &interfaces.BuildTask{}
-			err := service.fillBuildTaskIndexSnapshot(context.Background(), &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "amount", Type: interfaces.DataType_Decimal, OriginalType: original}}}, task)
+			attributes := map[string]any{"precision": config.Precision, "scale": config.Scale}
+			err := service.fillBuildTaskIndexSnapshot(context.Background(), &interfaces.Resource{SchemaDefinition: []*interfaces.Property{{Name: "amount", Type: interfaces.DataType_Decimal, Attributes: attributes}}}, task)
 			require.NoError(t, err)
 			require.Len(t, task.IndexConfig.Fields, 1)
-			assert.NotNil(t, task.IndexConfig.Fields[0].Decimal)
+			assert.Equal(t, &config, task.IndexConfig.Fields[0].Decimal)
 		}
 	})
 	t.Run("rejects missing embedding model", func(t *testing.T) {
@@ -257,10 +259,10 @@ func TestBuildTaskServiceList(t *testing.T) {
 
 		mockBTA.EXPECT().List(gomock.Any(), gomock.Any()).Return(tasks, int64(2), nil)
 		mockRS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"resource-1", "resource-2"}).Return(map[string]*interfaces.Resource{
-			"resource-1": {ID: "resource-1", Name: "orders"},
-			"resource-2": {ID: "resource-2", Name: "customers"},
+			"resource-1": {EntityMetadata: interfaces.EntityMetadata{ID: "resource-1", Name: "orders"}},
+			"resource-2": {EntityMetadata: interfaces.EntityMetadata{ID: "resource-2", Name: "customers"}},
 		}, nil)
-		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {ID: "catalog-1", Name: "production"}}, nil)
+		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1", Name: "production"}}}, nil)
 		mockUMS.EXPECT().GetAccountNames(gomock.Any(), gomock.Any()).Return(nil)
 
 		got, total, err := service.List(context.Background(), interfaces.BuildTasksQueryParams{})
@@ -285,7 +287,7 @@ func TestBuildTaskServiceList(t *testing.T) {
 
 		mockBTA.EXPECT().List(gomock.Any(), gomock.Any()).Return(tasks, int64(1), nil)
 		mockRS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"resource-1"}).Return(nil, errors.New("resource service down"))
-		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {ID: "catalog-1", Name: "production"}}, nil)
+		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1", Name: "production"}}}, nil)
 		mockUMS.EXPECT().GetAccountNames(gomock.Any(), gomock.Any()).Return(nil)
 
 		got, total, err := service.List(context.Background(), interfaces.BuildTasksQueryParams{})
@@ -335,9 +337,9 @@ func TestBuildTaskServicePopulateBuildTaskReferences(t *testing.T) {
 				ScheduleID: "plan-1", TriggerType: interfaces.BuildTaskTriggerScheduled,
 			}
 			rs.EXPECT().InternalGetByIDs(gomock.Any(), []string{task.ResourceID}).Return(
-				map[string]*interfaces.Resource{task.ResourceID: {Name: "orders"}}, nil)
+				map[string]*interfaces.Resource{task.ResourceID: {EntityMetadata: interfaces.EntityMetadata{Name: "orders"}}}, nil)
 			cs.EXPECT().InternalGetByIDs(gomock.Any(), []string{task.CatalogID}).Return(
-				map[string]*interfaces.Catalog{task.CatalogID: {Name: "warehouse"}}, nil)
+				map[string]*interfaces.Catalog{task.CatalogID: {EntityMetadata: interfaces.EntityMetadata{Name: "warehouse"}}}, nil)
 			plans := map[string]*interfaces.BuildSchedule{
 				task.ScheduleID: {ID: task.ScheduleID, Name: "Nightly rebuild"},
 			}
@@ -504,8 +506,8 @@ func TestBuildTaskServiceGetByID(t *testing.T) {
 		task := &interfaces.BuildTask{ID: "task-1", ResourceID: "resource-1", CatalogID: "catalog-1"}
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").Return(task, nil)
-		mockRS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"resource-1"}).Return(map[string]*interfaces.Resource{"resource-1": {ID: "resource-1", Name: "orders"}}, nil)
-		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {ID: "catalog-1", Name: "production"}}, nil)
+		mockRS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"resource-1"}).Return(map[string]*interfaces.Resource{"resource-1": {EntityMetadata: interfaces.EntityMetadata{ID: "resource-1", Name: "orders"}}}, nil)
+		mockCS.EXPECT().InternalGetByIDs(gomock.Any(), []string{"catalog-1"}).Return(map[string]*interfaces.Catalog{"catalog-1": {EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1", Name: "production"}}}, nil)
 		mockBSS.EXPECT().InternalGetByIDs(gomock.Any(), []string{}).Return(map[string]*interfaces.BuildSchedule{}, nil)
 		mockUMS.EXPECT().GetAccountNames(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -567,7 +569,7 @@ func TestBuildTaskServiceGetByID(t *testing.T) {
 }
 
 func TestBuildTaskServiceCreate(t *testing.T) {
-	t.Run("API resources cannot create batch or streaming build tasks", func(t *testing.T) {
+	t.Run("API resources require keys and reject streaming tasks", func(t *testing.T) {
 		for _, mode := range []string{interfaces.BuildTaskModeBatch, interfaces.BuildTaskModeStreaming} {
 			t.Run(mode, func(t *testing.T) {
 				ctrl := gomock.NewController(t)
@@ -575,12 +577,16 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				cs := vmock.NewMockCatalogService(ctrl)
 				access := vmock.NewMockBuildTaskAccess(ctrl)
 				service := &buildTaskService{rs: rs, cs: cs, bta: access}
-				rs.EXPECT().GetByID(gomock.Any(), "api-resource").Return(&interfaces.Resource{ID: "api-resource", CatalogID: "api-catalog", Category: interfaces.ResourceCategoryAPI}, nil)
+				rs.EXPECT().GetByID(gomock.Any(), "api-resource").Return(&interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "api-resource"}, CatalogID: "api-catalog", Category: interfaces.ResourceCategoryAPI}, nil)
 				cs.EXPECT().CheckCatalogPermission(gomock.Any(), "api-catalog", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, nil, nil)
 				access.EXPECT().Create(gomock.Any(), gomock.Any()).Times(0)
 				id, err := service.Create(t.Context(), &interfaces.CreateBuildTaskRequest{ResourceID: "api-resource", Mode: mode})
 				assert.Empty(t, id)
-				failure := requireHTTPError(t, err, verrors.VegaBackend_Resource_InternalError_InvalidCategory)
+				code := verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields
+				if mode == interfaces.BuildTaskModeStreaming {
+					code = verrors.VegaBackend_BuildTask_StreamingUnsupported
+				}
+				failure := requireHTTPError(t, err, code)
 				assert.Equal(t, http.StatusBadRequest, failure.HTTPCode)
 			})
 		}
@@ -596,7 +602,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 			resource.IndexConfig.IncrementalFields = nil
 			rs.EXPECT().GetByID(gomock.Any(), resource.ID).Return(resource, nil)
 			cs.EXPECT().CheckCatalogPermission(gomock.Any(), resource.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, nil, nil)
-			cs.EXPECT().GetByID(gomock.Any(), resource.CatalogID, false).Return(&interfaces.Catalog{ID: resource.CatalogID, Enabled: true}, nil)
+			cs.EXPECT().GetByID(gomock.Any(), resource.CatalogID, false).Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true}, nil)
 			bta.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 			req := &interfaces.CreateBuildTaskRequest{ResourceID: resource.ID, Mode: interfaces.BuildTaskModeBatch}
 			wantTrigger := interfaces.BuildTaskTriggerManual
@@ -706,7 +712,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		lim := vmock.NewMockLocalIndexManager(ctrl)
 		service := &buildTaskService{cs: cs, rs: rs, bta: bta, cf: cf, lim: lim, dispatchCh: make(chan struct{}, 1)}
 		resource := buildTaskTestResource()
-		catalog := &interfaces.Catalog{ID: resource.CatalogID, Enabled: true, ConnectorType: "custom-table"}
+		catalog := &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true, ConnectorType: "custom-table"}
 		cs.EXPECT().CheckCatalogPermission(gomock.Any(), resource.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, catalog, nil)
 		rs.EXPECT().GetByID(gomock.Any(), resource.ID).Return(resource, nil)
 		cf.EXPECT().ValidateBuildSchema(catalog.ConnectorType, resource).Return(errors.New("field price does not support local index builds"))
@@ -735,9 +741,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		}
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(&interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 			IndexConfig: &interfaces.ResourceIndexConfig{
 				PrimaryKeyFields:        []string{"id"},
 				IncrementalFields:       []string{"id"},
@@ -749,7 +755,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				{Name: "status", Features: []interfaces.PropertyFeature{{FeatureType: interfaces.PropertyFeatureType_Fulltext, Config: map[string]any{"analyzer": "hanlp_index"}}}},
 			},
 		}, nil)
-		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 
 		_, err := service.Create(context.Background(), &interfaces.CreateBuildTaskRequest{ResourceID: "resource-1", Mode: interfaces.BuildTaskModeBatch})
@@ -766,9 +772,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		service := &buildTaskService{cf: buildTaskTestConnectorFactory(t), rs: mockRS, cs: mockCS}
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(&interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 		}, nil)
 
 		_, err := service.Create(context.Background(), &interfaces.CreateBuildTaskRequest{
@@ -786,9 +792,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		service := &buildTaskService{cf: buildTaskTestConnectorFactory(t), rs: mockRS, cs: mockCS}
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(&interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 			IndexConfig: &interfaces.ResourceIndexConfig{
 				PrimaryKeyFields:  []string{"id"},
 				IncrementalFields: []string{"id"},
@@ -824,9 +830,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		service := &buildTaskService{cf: buildTaskTestConnectorFactory(t), rs: mockRS, cs: mockCS}
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(&interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 		}, nil)
 
 		_, err := service.Create(context.Background(), &interfaces.CreateBuildTaskRequest{
@@ -850,7 +856,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		)
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(resource, nil)
-		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		mockBTA.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -867,14 +873,14 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:               "resource-1",
+				EntityMetadata:   interfaces.EntityMetadata{ID: "resource-1"},
 				CatalogID:        "catalog-1",
 				Category:         interfaces.ResourceCategoryTable,
 				IndexConfig:      &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
 				SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: false}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: false}, nil)
 
 		_, err := service.Create(context.Background(), &interfaces.CreateBuildTaskRequest{ResourceID: "resource-1"})
 		assertCatalogDisabledError(t, err)
@@ -889,14 +895,14 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:               "resource-1",
+				EntityMetadata:   interfaces.EntityMetadata{ID: "resource-1"},
 				CatalogID:        "catalog-1",
 				Category:         interfaces.ResourceCategoryTable,
 				IndexConfig:      &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
 				SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_Integer}},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).
 			Return([]*interfaces.BuildTaskSummary{{ID: "active-task", ResourceID: "resource-1", Status: interfaces.BuildTaskStatusRunning}}, nil)
 
@@ -921,7 +927,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(resource, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		var captured *interfaces.BuildTask
 		mockBTA.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
@@ -955,9 +961,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		}
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(&interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 			IndexConfig: &interfaces.ResourceIndexConfig{
 				PrimaryKeyFields:  []string{"supplier_id"},
 				IncrementalFields: []string{"supplier_id"},
@@ -980,9 +986,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:        "resource-1",
-				CatalogID: "catalog-1",
-				Category:  interfaces.ResourceCategoryTable,
+				EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+				CatalogID:      "catalog-1",
+				Category:       interfaces.ResourceCategoryTable,
 			}, nil)
 
 		_, err := service.Create(context.Background(), &interfaces.CreateBuildTaskRequest{
@@ -1004,9 +1010,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:        "resource-1",
-				CatalogID: "catalog-1",
-				Category:  interfaces.ResourceCategoryTable,
+				EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+				CatalogID:      "catalog-1",
+				Category:       interfaces.ResourceCategoryTable,
 				IndexConfig: &interfaces.ResourceIndexConfig{
 					PrimaryKeyFields:        []string{"id"},
 					IncrementalFields:       []string{"id"},
@@ -1031,7 +1037,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, params interfaces.BuildTasksQueryParams) ([]*interfaces.BuildTaskSummary, error) {
 				if params.ResourceID != "resource-1" {
@@ -1073,9 +1079,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		service := &buildTaskService{cf: buildTaskTestConnectorFactory(t), cs: mockCS, rs: mockRS, bta: mockBTA, mfs: mockMFS}
 
 		resource := &interfaces.Resource{
-			ID:        "resource-1",
-			CatalogID: "catalog-1",
-			Category:  interfaces.ResourceCategoryTable,
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			Category:       interfaces.ResourceCategoryTable,
 			IndexConfig: &interfaces.ResourceIndexConfig{
 				PrimaryKeyFields:        []string{"id"},
 				IncrementalFields:       []string{"id"},
@@ -1096,7 +1102,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 		expectedFields := mustBuildTaskIndexConfig(t, resource).Fields
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(resource, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		mockMFS.EXPECT().GetModelByID(gomock.Any(), "2064382281006583808").
 			Return(&interfaces.SmallModel{ModelID: "2064382281006583808", ModelName: "text-embedding-v4", EmbeddingDim: 1024}, nil)
@@ -1135,9 +1141,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:        "resource-1",
-				CatalogID: "catalog-1",
-				Category:  interfaces.ResourceCategoryTable,
+				EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+				CatalogID:      "catalog-1",
+				Category:       interfaces.ResourceCategoryTable,
 				IndexConfig: &interfaces.ResourceIndexConfig{
 					PrimaryKeyFields:      []string{"id"},
 					IncrementalFields:     []string{"id"},
@@ -1158,7 +1164,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, params interfaces.BuildTasksQueryParams) ([]*interfaces.BuildTaskSummary, error) {
 				if params.ResourceID != "resource-1" {
@@ -1196,9 +1202,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:        "resource-1",
-				CatalogID: "catalog-1",
-				Category:  interfaces.ResourceCategoryTable,
+				EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+				CatalogID:      "catalog-1",
+				Category:       interfaces.ResourceCategoryTable,
 				IndexConfig: &interfaces.ResourceIndexConfig{
 					PrimaryKeyFields:        []string{"id"},
 					IncrementalFields:       []string{"id"},
@@ -1236,7 +1242,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		mockMFS.EXPECT().GetModelByID(gomock.Any(), "model-a-id").
 			Return(&interfaces.SmallModel{ModelID: "model-a-id", ModelName: "model-a", EmbeddingDim: 768}, nil)
@@ -1275,9 +1281,9 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").
 			Return(&interfaces.Resource{
-				ID:        "resource-1",
-				CatalogID: "catalog-1",
-				Category:  interfaces.ResourceCategoryTable,
+				EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+				CatalogID:      "catalog-1",
+				Category:       interfaces.ResourceCategoryTable,
 				IndexConfig: &interfaces.ResourceIndexConfig{
 					PrimaryKeyFields:      []string{"id"},
 					IncrementalFields:     []string{"id"},
@@ -1294,7 +1300,7 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 				},
 			}, nil)
 		mockCS.EXPECT().GetByID(gomock.Any(), "catalog-1", false).
-			Return(&interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).
 			DoAndReturn(func(_ context.Context, params interfaces.BuildTasksQueryParams) ([]*interfaces.BuildTaskSummary, error) {
 				if params.ResourceID != "resource-1" {
@@ -1315,6 +1321,24 @@ func TestBuildTaskServiceCreate(t *testing.T) {
 }
 
 func TestValidateKeys(t *testing.T) {
+	t.Run("rejects malformed temporal values", func(t *testing.T) {
+		for _, tc := range []struct {
+			dataType string
+			value    string
+		}{
+			{interfaces.DataType_Date, "2026-02-29"},
+			{interfaces.DataType_Date, "2026-08-13T09:00:00Z"},
+			{interfaces.DataType_Datetime, "2026-08-13"},
+			{interfaces.DataType_Timestamp, "2026-08-13T09:00:00.1234567890Z"},
+		} {
+			resource := &interfaces.Resource{
+				IndexConfig:      &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"temporal"}},
+				SchemaDefinition: []*interfaces.Property{{Name: "temporal", Type: tc.dataType}},
+			}
+			_, err := ValidateKeys(resource, []map[string]any{{"temporal": tc.value}})
+			require.ErrorContains(t, err, "does not match the resource schema")
+		}
+	})
 	resource := &interfaces.Resource{
 		IndexConfig: &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"tenant", "id"}},
 		SchemaDefinition: []*interfaces.Property{
@@ -1343,6 +1367,57 @@ func TestValidateKeys(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []map[string]any{sameKey, otherKey}, got)
 		assert.Equal(t, json.Number("18446744073709551615"), key["id"])
+	})
+	t.Run("normalizes declared Oracle integer NUMBER keys without a floating point conversion", func(t *testing.T) {
+		resource := &interfaces.Resource{
+			Category:         interfaces.ResourceCategoryTable,
+			IndexConfig:      &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}},
+			SchemaDefinition: []*interfaces.Property{{Name: "id", OriginalName: "ID", Type: interfaces.DataType_Decimal}},
+			SourceMetadata:   map[string]any{"columns": []interfaces.TableColumnMeta{{Name: "ID", Type: "number", NumPrecision: 38}}},
+		}
+		values := []string{"100", "100.0", "1e2", "9007199254740992", "9007199254740993", "-9223372036854775808", "9223372036854775807"}
+		keys := make([]map[string]any, 0, len(values))
+		for _, value := range values {
+			keys = append(keys, map[string]any{"id": json.Number(value)})
+		}
+
+		got, err := ValidateKeys(resource, keys)
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{
+			{"id": int64(100)}, {"id": int64(9007199254740992)}, {"id": int64(9007199254740993)},
+			{"id": int64(-9223372036854775808)}, {"id": int64(9223372036854775807)},
+		}, got)
+		for _, rejected := range []string{"100.1", "-9223372036854775809", "9223372036854775808", "1e1000000000"} {
+			got, err := ValidateKeys(resource, []map[string]any{{"id": json.Number(rejected)}})
+			require.ErrorContains(t, err, `primary key field "id"`)
+			assert.NotContains(t, err.Error(), rejected)
+			assert.Nil(t, got)
+		}
+	})
+	t.Run("normalizes request keys without reapplying declared precision or scale", func(t *testing.T) {
+		for _, test := range []struct {
+			name       string
+			precision  int
+			scale      int
+			requestKey json.Number
+			want       int64
+		}{
+			{name: "key exceeds declared precision", precision: 2, requestKey: "123", want: 123},
+			{name: "key is not a declared scale multiple", precision: 8, scale: -2, requestKey: "201", want: 201},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				resource := &interfaces.Resource{
+					Category:         interfaces.ResourceCategoryTable,
+					IndexConfig:      &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}},
+					SchemaDefinition: []*interfaces.Property{{Name: "id", OriginalName: "ID", Type: interfaces.DataType_Decimal}},
+					SourceMetadata:   map[string]any{"columns": []interfaces.TableColumnMeta{{Name: "ID", Type: "numeric", NumPrecision: test.precision, NumScale: test.scale}}},
+				}
+
+				got, err := ValidateKeys(resource, []map[string]any{{"id": test.requestKey}})
+				require.NoError(t, err)
+				assert.Equal(t, []map[string]any{{"id": test.want}}, got)
+			})
+		}
 	})
 	for _, test := range []struct {
 		name string
@@ -1395,7 +1470,7 @@ func TestBuildTaskServiceCreateKeys(t *testing.T) {
 				Return(true, nil, nil)
 			if test.status == 0 {
 				catalogs.EXPECT().GetByID(gomock.Any(), resource.CatalogID, false).
-					Return(&interfaces.Catalog{ID: resource.CatalogID, Enabled: true}, nil)
+					Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true}, nil)
 				access.EXPECT().Create(gomock.Any(), gomock.Cond(func(task *interfaces.BuildTask) bool {
 					return task != nil && task.Status == interfaces.BuildTaskStatusPending &&
 						task.IndexName == "" && task.SyncedMark == "" && task.TotalCount == 1 &&
@@ -1452,7 +1527,7 @@ func TestCreateIncrementalBuildWithPublishedIndex(t *testing.T) {
 			var queued *interfaces.BuildTask
 			if tc.wantHTTP == 0 {
 				catalogs.EXPECT().GetByID(gomock.Any(), resource.CatalogID, false).
-					Return(&interfaces.Catalog{ID: resource.CatalogID, Enabled: true}, nil)
+					Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true}, nil)
 				access.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 				access.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, task *interfaces.BuildTask) error {
@@ -1520,7 +1595,7 @@ func TestCreateBuildTaskWithActiveKeys(t *testing.T) {
 			catalogs.EXPECT().CheckCatalogPermission(gomock.Any(), resource.CatalogID,
 				[]string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, nil, nil)
 			catalogs.EXPECT().GetByID(gomock.Any(), resource.CatalogID, false).
-				Return(&interfaces.Catalog{ID: resource.CatalogID, Enabled: true}, nil)
+				Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true}, nil)
 			access.EXPECT().InternalList(gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, params interfaces.BuildTasksQueryParams) ([]*interfaces.BuildTaskSummary, error) {
 					if tc.activeType == params.ExcludeExecuteType {
@@ -1671,7 +1746,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			service := &buildTaskService{cs: cs, rs: rs, bta: bta, dispatchCh: make(chan struct{}, 1)}
 			task := &interfaces.BuildTask{ID: "task-1", ResourceID: "resource-1", CatalogID: "catalog-1", Status: interfaces.BuildTaskStatusStopped, Mode: interfaces.BuildTaskModeBatch, IndexName: "test-index"}
 			bta.EXPECT().GetByID(gomock.Any(), task.ID).Return(task, nil)
-			cs.EXPECT().CheckCatalogPermission(gomock.Any(), task.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, &interfaces.Catalog{ID: task.CatalogID, Enabled: true}, nil)
+			cs.EXPECT().CheckCatalogPermission(gomock.Any(), task.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: task.CatalogID}, Enabled: true}, nil)
 			bta.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 			code := httperrors.PublicError_Forbidden
 			if status == http.StatusNotFound {
@@ -1709,7 +1784,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			if changed {
 				resource.SchemaDefinition[0].OriginalType = "LARGEINT"
 			}
-			catalog := &interfaces.Catalog{ID: resource.CatalogID, Enabled: true, ConnectorType: "test-table"}
+			catalog := &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: resource.CatalogID}, Enabled: true, ConnectorType: "test-table"}
 			cs.EXPECT().CheckCatalogPermission(gomock.Any(), resource.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).Return(true, catalog, nil)
 			rs.EXPECT().GetByID(gomock.Any(), resource.ID).Return(resource, nil)
 			bta.EXPECT().GetByID(gomock.Any(), task.ID).Return(task, nil)
@@ -1765,7 +1840,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), task.ID).Return(task, nil)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), task.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: task.CatalogID, Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: task.CatalogID}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		mockRS.EXPECT().GetByID(gomock.Any(), resource.ID).Return(resource, nil)
 
@@ -1782,7 +1857,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			mockCS := vmock.NewMockCatalogService(ctrl)
 			mockRS := vmock.NewMockResourceService(ctrl)
 			mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-				Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+				Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 			mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 			service := &buildTaskService{cf: buildTaskTestConnectorFactory(t),
 				cs:         mockCS,
@@ -1832,7 +1907,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 
 		bta.EXPECT().GetByID(gomock.Any(), task.ID).Return(task, nil)
 		cs.EXPECT().CheckCatalogPermission(gomock.Any(), task.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: task.CatalogID, Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: task.CatalogID}, Enabled: true}, nil)
 		bta.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		rs.EXPECT().GetByID(gomock.Any(), resource.ID).Return(resource, nil)
 
@@ -1846,7 +1921,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockCS := vmock.NewMockCatalogService(ctrl)
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		service := &buildTaskService{cs: mockCS, bta: mockBTA}
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").Return(&interfaces.BuildTask{
@@ -1903,7 +1978,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			mockRS := vmock.NewMockResourceService(ctrl)
 			mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 			mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-				Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+				Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 			service := &buildTaskService{cs: mockCS, rs: mockRS, bta: mockBTA, lim: vmock.NewMockLocalIndexManager(ctrl), dispatchCh: make(chan struct{}, 1)}
 			resource := buildTaskTestResource()
 			resource.IndexConfig.IncrementalFields = tc.fields
@@ -1946,13 +2021,14 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockCS := vmock.NewMockCatalogService(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		service := &buildTaskService{cs: mockCS, rs: mockRS, bta: mockBTA}
 
 		resource := buildTaskTestResource()
 		task := &interfaces.BuildTask{
 			ID: "task-1", ResourceID: "resource-1", CatalogID: "catalog-1",
+			ExecuteType: interfaces.BuildTaskExecuteTypeFull,
 			Status:      interfaces.BuildTaskStatusStopped,
 			IndexName:   "vega-build-test-index",
 			IndexConfig: mustBuildTaskIndexConfig(t, resource),
@@ -1973,7 +2049,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: false}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: false}, nil)
 		service := &buildTaskService{cs: mockCS, bta: mockBTA, rs: mockRS}
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").
@@ -1993,7 +2069,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: false}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: false}, nil)
 		service := &buildTaskService{cs: mockCS, bta: mockBTA, rs: mockRS}
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").
@@ -2029,7 +2105,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		service := &buildTaskService{cs: mockCS, bta: mockBTA, rs: mockRS}
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").
@@ -2060,14 +2136,15 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockCS := vmock.NewMockCatalogService(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		service := &buildTaskService{cs: mockCS, rs: mockRS, bta: mockBTA}
 		originalResource := buildTaskTestResource()
 		currentResource := &interfaces.Resource{
-			ID:          "resource-1",
-			CatalogID:   "catalog-1",
-			IndexConfig: &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"updated_at", "id"}},
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			IndexConfig:    &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"updated_at", "id"}},
+			Category:       interfaces.ResourceCategoryTable,
 			SchemaDefinition: []*interfaces.Property{
 				{Name: "id", Type: interfaces.DataType_Integer},
 				{Name: "updated_at", Type: interfaces.DataType_Timestamp},
@@ -2078,6 +2155,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			ID:          "task-1",
 			ResourceID:  "resource-1",
 			CatalogID:   "catalog-1",
+			ExecuteType: interfaces.BuildTaskExecuteTypeFull,
 			Status:      interfaces.BuildTaskStatusStopped,
 			IndexName:   "vega-build-test-index",
 			IndexConfig: mustBuildTaskIndexConfig(t, originalResource),
@@ -2093,7 +2171,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockCS := vmock.NewMockCatalogService(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		service := &buildTaskService{cs: mockCS, rs: mockRS, bta: mockBTA}
 		resource := buildTaskTestResource()
@@ -2102,6 +2180,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			ID:          "task-1",
 			ResourceID:  "resource-1",
 			CatalogID:   "catalog-1",
+			ExecuteType: interfaces.BuildTaskExecuteTypeFull,
 			Status:      interfaces.BuildTaskStatusStopped,
 			CreateTime:  100,
 			IndexName:   "vega-build-test-index",
@@ -2129,6 +2208,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			ID:          "task-1",
 			ResourceID:  "resource-1",
 			CatalogID:   "catalog-1",
+			ExecuteType: interfaces.BuildTaskExecuteTypeFull,
 			Status:      interfaces.BuildTaskStatusStopped,
 			IndexName:   "vega-build-test-index",
 			IndexConfig: mustBuildTaskIndexConfig(t, resource),
@@ -2136,7 +2216,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 
 		mockBTA.EXPECT().GetByID(gomock.Any(), "task-1").Return(task, nil)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
 		mockRS.EXPECT().GetByID(gomock.Any(), "resource-1").Return(resource, nil)
 		mockBTA.EXPECT().MarkPending(gomock.Any(), nil, "task-1", false).Return(true, nil)
@@ -2148,7 +2228,7 @@ func TestBuildTaskServiceStart(t *testing.T) {
 		mockCS := vmock.NewMockCatalogService(ctrl)
 		mockRS := vmock.NewMockResourceService(ctrl)
 		mockCS.EXPECT().CheckCatalogPermission(gomock.Any(), "catalog-1", []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
-			Return(true, &interfaces.Catalog{ID: "catalog-1", Enabled: true}, nil)
+			Return(true, &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "catalog-1"}, Enabled: true}, nil)
 		mockBTA := vmock.NewMockBuildTaskAccess(ctrl)
 		validator := &analyzerValidatingIndexManager{}
 		service := &buildTaskService{cf: buildTaskTestConnectorFactory(t),
@@ -2158,9 +2238,10 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			rs:  mockRS,
 		}
 		resource := &interfaces.Resource{
-			ID:          "resource-1",
-			CatalogID:   "catalog-1",
-			IndexConfig: &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
+			EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+			CatalogID:      "catalog-1",
+			IndexConfig:    &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
+			Category:       interfaces.ResourceCategoryTable,
 			SchemaDefinition: []*interfaces.Property{
 				{Name: "id", Type: interfaces.DataType_Integer},
 				{
@@ -2173,11 +2254,12 @@ func TestBuildTaskServiceStart(t *testing.T) {
 			},
 		}
 		task := &interfaces.BuildTask{
-			ID:         "task-1",
-			ResourceID: "resource-1",
-			CatalogID:  "catalog-1",
-			Status:     interfaces.BuildTaskStatusStopped,
-			IndexName:  "vega-build-test-index",
+			ID:          "task-1",
+			ResourceID:  "resource-1",
+			CatalogID:   "catalog-1",
+			ExecuteType: interfaces.BuildTaskExecuteTypeFull,
+			Status:      interfaces.BuildTaskStatusStopped,
+			IndexName:   "vega-build-test-index",
 			IndexConfig: func() *interfaces.BuildTaskIndexConfig {
 				config := mustBuildTaskIndexConfig(t, resource)
 				config.Features = map[string]interfaces.BuildTaskFieldIndexFeature{
@@ -2216,10 +2298,10 @@ func requireHTTPError(t *testing.T, err error, wantErrorCode string) *httperrors
 
 func buildTaskTestResource() *interfaces.Resource {
 	return &interfaces.Resource{
-		ID:          "resource-1",
-		CatalogID:   "catalog-1",
-		Category:    interfaces.ResourceCategoryTable,
-		IndexConfig: &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
+		EntityMetadata: interfaces.EntityMetadata{ID: "resource-1"},
+		CatalogID:      "catalog-1",
+		Category:       interfaces.ResourceCategoryTable,
+		IndexConfig:    &interfaces.ResourceIndexConfig{PrimaryKeyFields: []string{"id"}, IncrementalFields: []string{"id"}},
 		SchemaDefinition: []*interfaces.Property{
 			{Name: "id", Type: interfaces.DataType_Integer},
 		},
@@ -2564,6 +2646,117 @@ func TestBuildTaskServiceValidateConnectorBuildSchema(t *testing.T) {
 			var httpErr *httperrors.HTTPError
 			require.ErrorAs(t, err, &httpErr)
 			assert.Equal(t, tc.status, httpErr.HTTPCode)
+		})
+	}
+}
+
+type fullBuildExtension struct {
+	interfaces.APIResourceService
+	interfaces.LogicalViewService
+}
+
+func (*fullBuildExtension) ValidateFullScan(_ context.Context, r *interfaces.Resource) error {
+	if r.APIDefinition == nil {
+		return errors.New("missing protected API definition")
+	}
+	return nil
+}
+
+func (*fullBuildExtension) ValidateIndexSource(_ context.Context, r *interfaces.Resource) error {
+	if r.LogicalViewDefinition == nil {
+		return errors.New("missing protected view definition")
+	}
+	return nil
+}
+
+func TestBuildTaskServiceFullOnlyResources(t *testing.T) {
+	previousAPI, previousView := resourcelogic.GetAPIResourceService(), resourcelogic.GetLogicalViewService()
+	t.Cleanup(func() {
+		resourcelogic.SetAPIResourceService(previousAPI)
+		resourcelogic.SetLogicalViewService(previousView)
+	})
+	extension := &fullBuildExtension{}
+	resourcelogic.SetAPIResourceService(extension)
+	resourcelogic.SetLogicalViewService(extension)
+	for _, kind := range []string{"api", "query", "composite", "derived"} {
+		t.Run(kind, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			rs, cs := vmock.NewMockResourceService(ctrl), vmock.NewMockCatalogService(ctrl)
+			bta := vmock.NewMockBuildTaskAccess(ctrl)
+			s := &buildTaskService{cf: buildTaskTestConnectorFactory(t), rs: rs, cs: cs, bta: bta}
+			ctx := t.Context()
+			r := buildTaskTestResource()
+			r.Enabled = true
+			r.IndexConfig.IncrementalFields = nil
+			r.Category, r.LogicalType = interfaces.ResourceCategoryLogicalView, kind
+			r.LogicalViewDefinition = map[string]any{"query": "private-definition"}
+			if kind == "api" {
+				r.Category, r.LogicalType, r.LogicalViewDefinition = interfaces.ResourceCategoryAPI, "", nil
+				r.APIDefinition = &interfaces.APIDefinition{Variables: map[string]interfaces.CatalogVariable{"secret": {Value: "private-definition", Sensitive: true}}}
+			}
+			visible := *r
+			visible.APIDefinition, visible.LogicalViewDefinition = nil, nil
+			allowManage := func() {
+				rs.EXPECT().GetByID(gomock.Any(), r.ID).Return(&visible, nil)
+				cs.EXPECT().CheckCatalogPermission(gomock.Any(), r.CatalogID, []string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true).
+					Return(true, &interfaces.Catalog{ID: r.CatalogID, Enabled: true}, nil)
+			}
+			req := &interfaces.CreateBuildTaskRequest{ResourceID: r.ID, Mode: interfaces.BuildTaskModeBatch}
+			if kind == "derived" {
+				allowManage()
+				_, err := s.Create(ctx, req)
+				assert.Equal(t, http.StatusBadRequest, requireHTTPError(t, err, verrors.VegaBackend_Resource_InternalError_InvalidCategory).HTTPCode)
+				return
+			}
+			for _, executeType := range []string{interfaces.BuildTaskExecuteTypeIncremental, interfaces.BuildTaskExecuteTypeKeys} {
+				req.ExecuteType = executeType
+				allowManage()
+				_, err := s.Create(ctx, req)
+				assert.Equal(t, http.StatusBadRequest, requireHTTPError(t, err, verrors.VegaBackend_BuildTask_InvalidExecuteType).HTTPCode)
+			}
+			req.ExecuteType = interfaces.BuildTaskExecuteTypeFull
+			allowManage()
+			denied := httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden)
+			rs.EXPECT().CheckResourcePermission(gomock.Any(), r.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(denied)
+			_, err := s.Create(ctx, req)
+			require.ErrorIs(t, err, denied)
+
+			allowRead := func() {
+				allowManage()
+				rs.EXPECT().CheckResourcePermission(gomock.Any(), r.ID, interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
+				rs.EXPECT().InternalGetByID(gomock.Any(), nil, r.ID).Return(r, nil)
+				bta.EXPECT().InternalList(gomock.Any(), gomock.Any()).Return(nil, nil)
+			}
+			allowRead()
+			cs.EXPECT().GetByID(gomock.Any(), r.CatalogID, false).Return(&interfaces.Catalog{ID: r.CatalogID, Enabled: true}, nil)
+			var task *interfaces.BuildTask
+			bta.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, created *interfaces.BuildTask) error {
+				task = created
+				return nil
+			})
+			id, err := s.Create(ctx, req)
+			require.NoError(t, err)
+			require.NotEmpty(t, id)
+			data, err := json.Marshal(task.IndexConfig)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "private-definition")
+			assert.NotContains(t, string(data), "definition_hash")
+			task.Status = interfaces.BuildTaskStatusFailed
+			// The next run reads the current source definition from the beginning.
+			if r.APIDefinition != nil {
+				r.APIDefinition.PagingRule = &interfaces.APIPagingRule{Mode: "offset", DefaultLimit: 10, MaxLimit: 100}
+			} else {
+				r.LogicalViewDefinition = map[string]any{"query": "changed"}
+			}
+			allowRead()
+			bta.EXPECT().GetByID(gomock.Any(), id).Return(task, nil)
+			bta.EXPECT().MarkPending(gomock.Any(), nil, id, false).Return(true, nil)
+			require.NoError(t, s.Start(ctx, id, false))
+
+			r.SchemaDefinition[0].OriginalType = "changed"
+			allowRead()
+			bta.EXPECT().GetByID(gomock.Any(), id).Return(task, nil)
+			assert.Equal(t, http.StatusConflict, requireHTTPError(t, s.Start(ctx, id, false), verrors.VegaBackend_BuildTask_IndexConfigChanged).HTTPCode)
 		})
 	}
 }

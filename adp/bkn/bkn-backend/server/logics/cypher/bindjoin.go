@@ -48,13 +48,6 @@ type bindJoinLimits struct {
 
 var defaultBindJoinLimits = bindJoinLimits{batchSize: 500, pageSize: 5000, maxRows: 100000, workers: 4}
 
-// dateTypes are the property types whose comparisons stay in the executor; see
-// dateComparison.
-var dateTypes = map[string]bool{
-	dtype.DATATYPE_DATE: true, dtype.DATATYPE_DATETIME: true,
-	dtype.DATATYPE_TIMESTAMP: true, dtype.DATATYPE_TIME: true,
-}
-
 // cursorKeepAliveSec is the shortest cursor lifetime vega-backend accepts. A
 // read follows its cursor straight through, so it never needs more.
 const cursorKeepAliveSec = 60
@@ -62,11 +55,69 @@ const cursorKeepAliveSec = 60
 // ReadBudgetError is a query that would read more rows than one execution may.
 type ReadBudgetError struct {
 	Limit int
+	// ObjectType names the table whose rows went past the limit, or is empty
+	// when the matched combinations did, or the backing resource of an
+	// indirect relation.
+	ObjectType string
 }
 
 func (e *ReadBudgetError) Error() string {
+	if e.ObjectType != "" {
+		return fmt.Sprintf("the query reads more than %d rows, passing it while reading %q; narrow it with conditions on that object type",
+			e.Limit, e.ObjectType)
+	}
 	return fmt.Sprintf("the query reads more than %d rows; narrow it with conditions on the nodes it matches", e.Limit)
 }
+
+// ReadRejectedError is the data source refusing, as a bad request, a read that
+// carried no condition: the first page of an unconditioned table, or any
+// continuation page. Nothing the statement wrote reached the data source, so
+// the refusal is the resource's, not the statement's. ObjectType is empty for
+// the backing resource of an indirect relation.
+type ReadRejectedError struct {
+	ObjectType string
+	err        error
+}
+
+func (e *ReadRejectedError) Error() string {
+	if e.ObjectType == "" {
+		return fmt.Sprintf("the data source rejected an unconditioned read: %v", e.err)
+	}
+	return fmt.Sprintf("the data source rejected an unconditioned read of object type %q: %v", e.ObjectType, e.err)
+}
+
+func (e *ReadRejectedError) Unwrap() error { return e.err }
+
+// PagingRejectedError is an HTTP API resource refusing the page size it was
+// read with: a page larger than its paging rule allows, or any page size when
+// it has none. The executor chose that size, not the statement, so neither its
+// conditions nor its sort are at fault, even when the page carried them; the
+// resource's paging settings, or the executor's knowledge of them, are.
+type PagingRejectedError struct {
+	ObjectType string
+	err        error
+}
+
+func (e *PagingRejectedError) Error() string {
+	return fmt.Sprintf("the data source rejected the page size a read of object type %q asked for: %v", e.ObjectType, e.err)
+}
+
+func (e *PagingRejectedError) Unwrap() error { return e.err }
+
+// SortedReadRejectedError is the data source refusing, as a bad request, the
+// one page of a single-table window, which carries the query's ORDER BY as its
+// sort. The sort, or the condition that went with it, is the statement's to
+// change; Conditioned says whether a condition went with it.
+type SortedReadRejectedError struct {
+	Conditioned bool
+	err         error
+}
+
+func (e *SortedReadRejectedError) Error() string {
+	return fmt.Sprintf("the data source rejected a read sorted by the query's ORDER BY: %v", e.err)
+}
+
+func (e *SortedReadRejectedError) Unwrap() error { return e.err }
 
 // residual is a condition the executor evaluates itself, as soon as every
 // table it reads is bound.
@@ -77,10 +128,12 @@ type residual struct {
 }
 
 type bindJoinExecutor struct {
-	plan   *Plan
-	schema *Schema
-	read   dataReader
-	limits bindJoinLimits
+	plan        *Plan
+	schema      *Schema
+	read        dataReader
+	closeCursor cursorCloser
+	limits      bindJoinLimits
+	dates       *dateEvaluation
 
 	// fields lists, per table, the columns read from it.
 	fields [][]string
@@ -97,18 +150,22 @@ type bindJoinExecutor struct {
 	nothing bool
 	// window, when set, reads the single table of the plan as one sorted,
 	// limited page: the data source applies ORDER BY, SKIP and LIMIT, as the
-	// SQL path's statement does, so nothing past the page is read.
+	// SQL path's statement does, so nothing past the page is read. Over an
+	// HTTP API it may follow its cursor instead; see apiWindow.
 	window *readWindow
 
 	rowsRead atomic.Int64
 }
 
-func newBindJoinExecutor(plan *Plan, schema *Schema, read dataReader, limits bindJoinLimits) (*bindJoinExecutor, error) {
+func newBindJoinExecutor(plan *Plan, schema *Schema, read dataReader, closeCursor cursorCloser,
+	limits bindJoinLimits) (*bindJoinExecutor, error) {
 	e := &bindJoinExecutor{
 		plan:          plan,
 		schema:        schema,
 		read:          read,
+		closeCursor:   closeCursor,
 		limits:        limits,
+		dates:         newDateEvaluation(plan, schema),
 		fields:        make([][]string, len(plan.Tables)),
 		primaryKeys:   make([][]string, len(plan.Tables)),
 		filters:       make([][]pushedFilter, len(plan.Tables)),
@@ -153,8 +210,7 @@ func (e *bindJoinExecutor) prepare() error {
 		}
 	}
 
-	isDate := dateColumnCheck(e.plan, e.schema)
-	terms := conjuncts(markDateComparisons(e.plan.Where, isDate))
+	terms := conjuncts(e.plan.Where)
 	for _, join := range e.plan.Joins {
 		for _, reading := range join.Readings {
 			for _, key := range reading {
@@ -166,7 +222,7 @@ func (e *bindJoinExecutor) prepare() error {
 			// On an inner join a condition in ON and one in WHERE keep the same
 			// rows, so they are handled together.
 			for _, condition := range join.Conditions {
-				terms = append(terms, conjuncts(markDateComparisons(condition, isDate))...)
+				terms = append(terms, conjuncts(condition)...)
 			}
 		}
 	}
@@ -174,17 +230,18 @@ func (e *bindJoinExecutor) prepare() error {
 	for _, term := range terms {
 		tables := predicateTables(term)
 		walkPredicateColumns(term, need)
+		if err := e.checkFilterable(tables, term); err != nil {
+			return err
+		}
 		if len(tables) == 1 && !e.plan.Tables[tables[0]].Optional {
-			if pushed, ok := pushFilter(term); ok {
-				if err := e.checkFilterable(tables[0], term); err != nil {
-					return err
-				}
+			if pushed, ok := pushFilter(term, e.dates); ok {
+				pushed.term = term
 				e.filters[tables[0]] = append(e.filters[tables[0]], pushed)
 				continue
 			}
 		}
 		if len(tables) == 0 {
-			if pushed, ok := pushFilter(term); ok && pushed.constant != nil {
+			if pushed, ok := pushFilter(term, e.dates); ok && pushed.constant != nil {
 				if !*pushed.constant {
 					e.nothing = true
 				}
@@ -199,16 +256,20 @@ func (e *bindJoinExecutor) prepare() error {
 			continue
 		}
 		for _, condition := range join.Conditions {
-			for _, term := range conjuncts(markDateComparisons(condition, isDate)) {
+			for _, term := range conjuncts(condition) {
 				tables := predicateTables(term)
 				walkPredicateColumns(term, need)
+				// A condition on the anchor alone is refused too, though it
+				// narrows no read: one rule for every condition the caller
+				// writes is one the caller can follow.
+				if err := e.checkFilterable(tables, term); err != nil {
+					return err
+				}
 				// A condition on the attached table alone narrows the rows it
 				// can attach, which is exactly what reading it filtered does.
 				if len(tables) == 1 && tables[0] == join.OptionalTable {
-					if pushed, ok := pushFilter(term); ok {
-						if err := e.checkFilterable(join.OptionalTable, term); err != nil {
-							return err
-						}
+					if pushed, ok := pushFilter(term, e.dates); ok {
+						pushed.term = term
 						e.filters[join.OptionalTable] = append(e.filters[join.OptionalTable], pushed)
 						continue
 					}
@@ -284,7 +345,7 @@ func (e *bindJoinExecutor) run(ctx context.Context) ([]binding, error) {
 	if start < 0 {
 		return nil, fmt.Errorf("the plan has no table to start from")
 	}
-	rows, err := e.readTable(ctx, start, nil)
+	rows, err := e.readRows(ctx, start, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -430,39 +491,31 @@ func (e *bindJoinExecutor) unboundRequiredTable(bound []bool) int {
 	return -1
 }
 
-// readTable reads every row of a table that passes its pushed conditions and,
-// when extra is set, that condition as well.
-func (e *bindJoinExecutor) readTable(ctx context.Context, table int, extra map[string]any) ([]map[string]any, error) {
-	pushed, possible := andFilters(e.filters[table])
-	if !possible {
-		return nil, nil
-	}
-	condition := pushed
-	if extra != nil {
-		if condition == nil {
-			condition = extra
-		} else {
-			condition = junction("and", []map[string]any{condition, extra})
-		}
-	}
-
+// readTable reads every row of a table that passes condition, or as many as
+// window takes when it is set.
+func (e *bindJoinExecutor) readTable(ctx context.Context, table int, condition map[string]any,
+	window *readWindow) ([]map[string]any, error) {
 	// vega-backend pages a table by re-running it with an offset, so the sort
 	// has to be total or a page boundary can repeat or skip rows. A primary key
-	// is; without one, every column read is the closest there is.
-	sortFields := e.primaryKeys[table]
-	if len(sortFields) == 0 {
-		sortFields = e.fields[table]
-	}
-	sortParams := make([]*interfaces.SortParams, 0, len(sortFields))
-	for _, field := range sortFields {
-		sortParams = append(sortParams, &interfaces.SortParams{Field: field, Direction: "asc"})
+	// is; without one, every column read is the closest there is. An HTTP API
+	// pages in its own order and ignores a sort, so it is sent none.
+	var sortParams []*interfaces.SortParams
+	if _, isAPI := e.apiSource(table); !isAPI {
+		sortFields := e.primaryKeys[table]
+		if len(sortFields) == 0 {
+			sortFields = e.fields[table]
+		}
+		sortParams = make([]*interfaces.SortParams, 0, len(sortFields))
+		for _, field := range sortFields {
+			sortParams = append(sortParams, &interfaces.SortParams{Field: field, Direction: "asc"})
+		}
 	}
 	paging := interfaces.ResourceDataPagingRequest{
-		Mode: "cursor", Limit: e.limits.pageSize, KeepAliveSec: cursorKeepAliveSec,
+		Mode: "cursor", Limit: e.pageLimit(table), KeepAliveSec: cursorKeepAliveSec,
 	}
-	if e.window != nil {
-		sortParams = e.window.sort
-		paging = interfaces.ResourceDataPagingRequest{Mode: interfaces.VEGA_PAGING_MODE_SINGLE, Limit: e.window.limit}
+	if window != nil && !window.follow {
+		sortParams = window.sort
+		paging = interfaces.ResourceDataPagingRequest{Mode: interfaces.VEGA_PAGING_MODE_SINGLE, Limit: window.limit}
 	}
 	// The SQL path reads the data source itself, so this does too: a local
 	// index may lag it, and may compare and match strings differently.
@@ -475,28 +528,71 @@ func (e *bindJoinExecutor) readTable(ctx context.Context, table int, extra map[s
 		Paging:           paging,
 	}
 
+	// The statement reaches the data source as a condition, or as the sort
+	// of a window's one page; a refused read that carries neither is the
+	// read's own, not the statement's.
+	statementSorted := window != nil && len(e.plan.OrderBy) > 0
+	// follow reads the cursor's pages, all of them or a window's worth; a
+	// window read as one page stops after it.
+	follow := window == nil || window.follow
+	first := true
+
 	var rows []map[string]any
 	resourceID := e.plan.Tables[table].ResourceID
+	// open is the cursor to pages not read yet. However the read stops before
+	// its last page (enough rows, the read budget, a failure, a cancellation),
+	// the cursor is released rather than left open until it expires.
+	var open string
+	defer func() {
+		if open != "" {
+			e.releaseCursor(ctx, open)
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		response, err := e.read(ctx, resourceID, params)
+		if err != nil && first && pagingRejected(err) && e.mayReadAgain(params) {
+			e.logPagingRejected(table, params.Paging, err, true)
+			params = pageSizeLeftToTheSource(params)
+			follow = true
+			response, err = e.read(ctx, resourceID, params)
+		}
+		first = false
 		if err != nil {
+			if pagingRejected(err) {
+				e.logPagingRejected(table, params.Paging, err, false)
+				return nil, &PagingRejectedError{ObjectType: e.objectTypeName(table), err: err}
+			}
+			if statementSorted && conditionRejected(err) {
+				return nil, &SortedReadRejectedError{Conditioned: params.FilterCondition != nil, err: err}
+			}
+			if params.FilterCondition == nil && conditionRejected(err) {
+				return nil, &ReadRejectedError{ObjectType: e.objectTypeName(table), err: err}
+			}
 			return nil, err
 		}
+		// The page read took the cursor it continued; the one it returns, if
+		// any, is the cursor now open.
+		open = ""
+		if response.Paging != nil && response.Paging.NextCursor != nil {
+			open = *response.Paging.NextCursor
+		}
 		if e.rowsRead.Add(int64(len(response.Entries))) > int64(e.limits.maxRows) {
-			return nil, &ReadBudgetError{Limit: e.limits.maxRows}
+			return nil, &ReadBudgetError{Limit: e.limits.maxRows, ObjectType: e.objectTypeName(table)}
 		}
 		rows = append(rows, response.Entries...)
-		if e.window != nil || len(response.Entries) == 0 || response.Paging == nil ||
-			response.Paging.NextCursor == nil || *response.Paging.NextCursor == "" {
+		if !follow || len(response.Entries) == 0 || open == "" {
+			return rows, nil
+		}
+		if window != nil && len(rows) >= window.limit {
 			return rows, nil
 		}
 		// A continuation carries the cursor alone; vega-backend refuses
 		// anything else beside it.
 		params = &interfaces.ResourceDataQueryParams{
-			Paging: interfaces.ResourceDataPagingRequest{Cursor: *response.Paging.NextCursor},
+			Paging: interfaces.ResourceDataPagingRequest{Cursor: open},
 		}
 	}
 }
@@ -619,7 +715,7 @@ func (e *bindJoinExecutor) hop(ctx context.Context, bindings []binding, index, n
 			for _, r := range matchingRows(b[boundTable], sides, indexes) {
 				candidate := extend(b, next, rows[r])
 				if len(conditions) > 0 {
-					keep, err := allHold(conditions, candidate)
+					keep, err := e.allHold(conditions, candidate)
 					if err != nil {
 						return nil, err
 					}
@@ -671,16 +767,14 @@ func matchingRows(row map[string]any, sides []joinSide, indexes []map[string][]i
 }
 
 // readKeyed reads the rows of table next whose join keys appear among the
-// bindings, in batches of batchSize keys run workers at a time. A row read by
+// bindings, in batches of keys run workers at a time. A row read by
 // more than one batch -- possible with a composite key or an undirected
-// relationship -- is kept once, by primary key.
+// relationship -- is kept once, by primary key. A table whose resource cannot
+// filter on a key column is read whole instead, but for its own conditions;
+// hop matches its rows to the bindings either way.
 func (e *bindJoinExecutor) readKeyed(ctx context.Context, bindings []binding, boundTable, next int,
 	sides []joinSide) ([]map[string]any, error) {
-	type batch struct {
-		columns []string
-		tuples  [][]any
-	}
-	var batches []batch
+	var keys []joinKeys
 	for _, side := range sides {
 		seen := map[string]bool{}
 		var tuples [][]any
@@ -699,59 +793,87 @@ func (e *bindJoinExecutor) readKeyed(ctx context.Context, bindings []binding, bo
 				tuples = append(tuples, values)
 			}
 		}
-		for from := 0; from < len(tuples); from += e.limits.batchSize {
-			to := min(from+e.limits.batchSize, len(tuples))
-			batches = append(batches, batch{columns: side.next, tuples: tuples[from:to]})
+		if len(tuples) > 0 {
+			keys = append(keys, joinKeys{columns: side.next, tuples: tuples})
 		}
 	}
-	if len(batches) == 0 {
+	if len(keys) == 0 {
 		return nil, nil
 	}
-
-	// The first failure stops the other batches; it is the one reported, not
-	// the cancellations it caused.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	results := make([][]map[string]any, len(batches))
-	var (
-		failure     error
-		failureOnce sync.Once
-		wg          sync.WaitGroup
-	)
-	slots := make(chan struct{}, max(e.limits.workers, 1))
-	for i, bt := range batches {
-		wg.Add(1)
-		go func(i int, bt batch) {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			condition, err := keyInCondition(bt.columns, bt.tuples)
-			if err == nil {
-				results[i], err = e.readTable(ctx, next, condition)
-			}
-			if err != nil {
-				failureOnce.Do(func() {
-					failure = err
-					cancel()
-				})
-			}
-		}(i, bt)
+	if e.keyUnfilterable(next, sides) {
+		return e.readRows(ctx, next, nil)
 	}
-	wg.Wait()
-	if failure != nil {
-		return nil, failure
-	}
+	return e.readRows(ctx, next, keys)
+}
 
-	if len(batches) == 1 {
+// joinKeys are the values one reading of a join looks a table up by.
+type joinKeys struct {
+	columns []string
+	tuples  [][]any
+}
+
+// conditions restricts reads to the keys, size of them to a read.
+func (k joinKeys) conditions(size int) ([]map[string]any, error) {
+	var conditions []map[string]any
+	for tuples := range slices.Chunk(k.tuples, size) {
+		condition, err := keyInCondition(k.columns, tuples)
+		if err != nil {
+			return nil, err
+		}
+		conditions = append(conditions, condition)
+	}
+	return conditions, nil
+}
+
+// readRows reads the rows of a table that pass its pushed conditions and, when
+// keys are given, carry one of them. An HTTP API resource takes far fewer
+// values in one condition than a database, so it is read in smaller parts; so
+// is a resource that may be one and refused the read.
+func (e *bindJoinExecutor) readRows(ctx context.Context, table int, keys []joinKeys) ([]map[string]any, error) {
+	pushed, possible := andFilters(e.filters[table])
+	if !possible {
+		return nil, nil
+	}
+	if _, isAPI := e.apiSource(table); isAPI {
+		return e.readInParts(ctx, table, keys)
+	}
+	rows, err := e.readBatches(ctx, table, pushed, keys)
+	if err != nil && e.sourceUnknown(table) && filterRefused(err) {
+		return e.readInParts(ctx, table, keys)
+	}
+	return rows, err
+}
+
+// readBatches reads a table with batchSize keys to a read.
+func (e *bindJoinExecutor) readBatches(ctx context.Context, table int, pushed map[string]any,
+	keys []joinKeys) ([]map[string]any, error) {
+	if len(keys) == 0 {
+		return e.readTable(ctx, table, pushed, e.window)
+	}
+	var conditions []map[string]any
+	for _, k := range keys {
+		batches, err := k.conditions(e.limits.batchSize)
+		if err != nil {
+			return nil, err
+		}
+		for _, batch := range batches {
+			conditions = append(conditions, bothConditions(pushed, batch))
+		}
+	}
+	results, err := e.readAll(ctx, table, conditions, e.window)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) == 1 {
 		return results[0], nil
 	}
 	var rows []map[string]any
-	keys := e.primaryKeys[next]
+	primaryKeys := e.primaryKeys[table]
 	seen := map[string]bool{}
 	for _, part := range results {
 		for _, row := range part {
-			if len(keys) > 0 {
-				identity, ok := tupleKey(row, keys)
+			if len(primaryKeys) > 0 {
+				identity, ok := tupleKey(row, primaryKeys)
 				if ok {
 					if seen[identity] {
 						continue
@@ -765,9 +887,46 @@ func (e *bindJoinExecutor) readKeyed(ctx context.Context, bindings []binding, bo
 	return rows, nil
 }
 
+// readAll reads a table once per condition, workers reads at a time, and
+// returns the rows of each.
+func (e *bindJoinExecutor) readAll(ctx context.Context, table int, conditions []map[string]any,
+	window *readWindow) ([][]map[string]any, error) {
+	// The first failure stops the other batches; it is the one reported, not
+	// the cancellations it caused.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make([][]map[string]any, len(conditions))
+	var (
+		failure     error
+		failureOnce sync.Once
+		wg          sync.WaitGroup
+	)
+	slots := make(chan struct{}, max(e.limits.workers, 1))
+	for i, condition := range conditions {
+		wg.Add(1)
+		go func(i int, condition map[string]any) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			var err error
+			if results[i], err = e.readTable(ctx, table, condition, window); err != nil {
+				failureOnce.Do(func() {
+					failure = err
+					cancel()
+				})
+			}
+		}(i, condition)
+	}
+	wg.Wait()
+	if failure != nil {
+		return nil, failure
+	}
+	return results, nil
+}
+
 // crossJoin pairs every binding with every row of a table nothing joins to.
 func (e *bindJoinExecutor) crossJoin(ctx context.Context, bindings []binding, next int) ([]binding, error) {
-	rows, err := e.readTable(ctx, next, nil)
+	rows, err := e.readRows(ctx, next, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +988,7 @@ func (e *bindJoinExecutor) applyResiduals(bindings []binding, bound []bool) ([]b
 	}
 	kept := bindings[:0]
 	for _, b := range bindings {
-		keep, err := allHold(ready, b)
+		keep, err := e.allHold(ready, b)
 		if err != nil {
 			return nil, err
 		}
@@ -842,9 +1001,9 @@ func (e *bindJoinExecutor) applyResiduals(bindings []binding, bound []bool) ([]b
 
 // allHold reports whether every condition is true for a binding; unknown, as in
 // WHERE, does not keep it.
-func allHold(conditions []PlanPredicate, b binding) (bool, error) {
+func (e *bindJoinExecutor) allHold(conditions []PlanPredicate, b binding) (bool, error) {
 	for _, condition := range conditions {
-		value, err := evaluatePredicate(condition, scope{row: b})
+		value, err := evaluatePredicate(condition, scope{row: b, dates: e.dates})
 		if err != nil {
 			return false, err
 		}
@@ -901,32 +1060,44 @@ func tupleKeyAs(row map[string]any, columns []string, numeric []bool) (string, b
 
 // runBindJoin executes a compiled plan through the bind-join executor and
 // returns the result in the shape the raw query route gives.
-func runBindJoin(ctx context.Context, plan *Plan, schema *Schema, read dataReader, limits bindJoinLimits,
-	defaultLimit int64) ([]interfaces.RawQueryColumn, []map[string]any, error) {
+func runBindJoin(ctx context.Context, plan *Plan, schema *Schema, read dataReader, closeCursor cursorCloser,
+	limits bindJoinLimits, defaultLimit int64) ([]interfaces.RawQueryColumn, []map[string]any, error) {
 	if plan.SQLOnly {
 		// The service sends these to SQL; answering one here would give a
 		// wrong result, such as the groups rather than their totals.
 		return nil, nil, fmt.Errorf("the bind-join executor does not run this query; the SQL path does")
 	}
-	if len(plan.Branches) > 0 {
-		rows, err := runBranches(ctx, plan, schema, read, limits)
+	if plan.Limit != nil && *plan.Limit == 0 {
+		// LIMIT 0 keeps no row, whatever the rows are, so none is read. A
+		// statement the executor refuses before reading is refused all the
+		// same, as it is with any other LIMIT.
+		if err := checkConditions(plan, schema); err != nil {
+			return nil, nil, err
+		}
+		entries, _, err := finishRows(plan, nil, defaultLimit, false, newDateEvaluation(plan, schema))
 		if err != nil {
 			return nil, nil, err
 		}
-		plan = markConditionValueDates(plan, dateColumnCheck(plan, schema))
-		entries, _, err := finishRows(plan, rows, defaultLimit, false)
+		return bindJoinColumns(plan, schema, entries), entries, nil
+	}
+	if len(plan.Branches) > 0 {
+		rows, err := runBranches(ctx, plan, schema, read, closeCursor, limits)
+		if err != nil {
+			return nil, nil, err
+		}
+		dates := newDateEvaluation(plan, schema)
+		entries, _, err := finishRows(plan, rows, defaultLimit, false, dates)
 		if err != nil {
 			return nil, nil, err
 		}
 		return bindJoinColumns(plan, schema, entries), entries, nil
 	}
 	plan = throughBackings(plan)
-	plan, err := resolveSemiJoins(ctx, plan, schema, read, limits)
+	plan, err := resolveSemiJoins(ctx, plan, schema, read, closeCursor, limits)
 	if err != nil {
 		return nil, nil, err
 	}
-	plan = markConditionValueDates(plan, dateColumnCheck(plan, schema))
-	executor, err := newBindJoinExecutor(plan, schema, read, limits)
+	executor, err := newBindJoinExecutor(plan, schema, read, closeCursor, limits)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -935,28 +1106,64 @@ func runBindJoin(ctx context.Context, plan *Plan, schema *Schema, read dataReade
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, _, err := finishRows(plan, rows, defaultLimit, executor.window != nil)
+	entries, _, err := finishRows(plan, rows, defaultLimit, executor.window != nil, executor.dates)
 	if err != nil {
 		return nil, nil, err
 	}
 	return bindJoinColumns(plan, schema, entries), entries, nil
 }
 
+// checkConditions refuses, without reading anything, what running plan would
+// refuse before its first read: a condition on a property its resource cannot
+// filter on (checkFilterable). It looks at the plans runBindJoin runs: each
+// branch of a branched plan, the stage of each semi-join, and the plan itself.
+func checkConditions(plan *Plan, schema *Schema) error {
+	if len(plan.Branches) > 0 {
+		for _, branch := range plan.Branches {
+			if err := checkConditions(branch.Plan, schema); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var stages []*Plan
+	var walk func(PlanPredicate)
+	walk = func(predicate PlanPredicate) {
+		switch node := predicate.(type) {
+		case PlanSemiJoin:
+			stages = append(stages, node.Sub)
+		case PlanLogical:
+			for _, operand := range node.Operands {
+				walk(operand)
+			}
+		case PlanNegation:
+			walk(node.Operand)
+		}
+	}
+	walk(plan.Where)
+	for _, stage := range stages {
+		if err := checkConditions(stage, schema); err != nil {
+			return err
+		}
+	}
+	_, err := newBindJoinExecutor(throughBackings(plan), schema, nil, nil, defaultBindJoinLimits)
+	return err
+}
+
 // runBranches matches the pattern of a branched plan: each branch as a query
 // of its own, sharing one read budget, its rows read as rows of the plan's
 // tables with the branch's number on the first.
-func runBranches(ctx context.Context, plan *Plan, schema *Schema, read dataReader,
+func runBranches(ctx context.Context, plan *Plan, schema *Schema, read dataReader, closeCursor cursorCloser,
 	limits bindJoinLimits) ([]binding, error) {
 	var rows []binding
 	var spent int64
 	for index, branch := range plan.Branches {
 		matched := throughBackings(branch.Plan)
-		matched, err := resolveSemiJoins(ctx, matched, schema, read, limits)
+		matched, err := resolveSemiJoins(ctx, matched, schema, read, closeCursor, limits)
 		if err != nil {
 			return nil, err
 		}
-		matched = markConditionValueDates(matched, dateColumnCheck(matched, schema))
-		executor, err := newBindJoinExecutor(matched, schema, read, limits)
+		executor, err := newBindJoinExecutor(matched, schema, read, closeCursor, limits)
 		if err != nil {
 			return nil, err
 		}
@@ -1020,6 +1227,9 @@ func throughBackings(plan *Plan) *Plan {
 type readWindow struct {
 	sort  []*interfaces.SortParams
 	limit int
+	// follow reads the cursor's pages until there are limit rows, rather than
+	// one page of them, for an HTTP API that serves fewer at once.
+	follow bool
 }
 
 // readWindowFor decides whether the data source can apply ORDER BY, SKIP and
@@ -1050,6 +1260,16 @@ func (e *bindJoinExecutor) readWindowFor(defaultLimit int64) *readWindow {
 		limit += *plan.Skip
 	}
 	if limit <= 0 || limit > interfaces.CYPHER_MAX_LIMIT {
+		return nil
+	}
+	if _, isAPI := e.apiSource(0); isAPI {
+		return e.apiWindow(int(limit))
+	}
+	// A resource whose definition could not be read may be an HTTP API
+	// resource, which returns rows in its own order whatever sort it is
+	// asked for, and a page of a few rows cannot show whether it did. So its
+	// rows are read and sorted here, as an API resource's are.
+	if len(plan.OrderBy) > 0 && e.sourceUnknown(0) {
 		return nil
 	}
 
@@ -1160,6 +1380,13 @@ func columnType(plan *Plan, schema *Schema, column PlanColumn) string {
 }
 
 func propertyType(plan *Plan, schema *Schema, table int, property string) string {
+	if table == carriedTable {
+		// The value is a column the earlier stage selects, typed as that
+		// stage types it.
+		if column, known := plan.stageColumn(property); known {
+			return columnType(plan.Carried.Stage, schema, column)
+		}
+	}
 	if table >= 0 && table < len(plan.Tables) {
 		if objectType := schema.objectTypesByID[plan.Tables[table].ObjectTypeID]; objectType != nil {
 			for _, dp := range objectType.DataProperties {
@@ -1211,15 +1438,16 @@ func expressionType(plan *Plan, schema *Schema, value PlanExpression) string {
 		return expressionType(plan, schema, node.Operand)
 	case PlanConditionValue:
 		return "boolean"
-	case PlanCarriedValue:
-		// The value is a column the carried stage selects, typed as that
-		// stage types it.
-		if plan.Carried != nil {
-			for _, column := range plan.Carried.Stage.Select {
-				if column.Alias == node.Alias {
-					return columnType(plan.Carried.Stage, schema, column)
-				}
-			}
+	case PlanDateShift:
+		return node.Result
+	case PlanDateDiff:
+		return "integer"
+	case PlanScalarFunction:
+		if stringFunctions[node.Name] {
+			return "string"
+		}
+		if dateParts[node.Name] != "" {
+			return "integer"
 		}
 		return "float"
 	case PlanArithmetic:
@@ -1235,64 +1463,43 @@ func expressionType(plan *Plan, schema *Schema, value PlanExpression) string {
 	}
 }
 
-// dateColumnCheck reports which columns of the plan's tables hold dates or
-// times, which the executor compares as wall-clock values.
-func dateColumnCheck(plan *Plan, schema *Schema) func(table int, column string) bool {
-	dateColumns := make([]map[string]bool, len(plan.Tables))
+func newDateEvaluation(plan *Plan, schema *Schema) *dateEvaluation {
+	return &dateEvaluation{
+		columnKind: dateColumnCheck(plan, schema),
+		location:   sync.OnceValues(queryLocation),
+	}
+}
+
+// dateColumnCheck uses model property types to compare mapped columns.
+func dateColumnCheck(plan *Plan, schema *Schema) func(table int, column string) calendarKind {
+	dateColumns := make([]map[string]calendarKind, len(plan.Tables))
 	for i, table := range plan.Tables {
-		dateColumns[i] = map[string]bool{}
+		dateColumns[i] = map[string]calendarKind{}
 		objectType := schema.objectTypesByID[table.ObjectTypeID]
 		if objectType == nil {
 			continue
 		}
-		for _, dp := range objectType.DataProperties {
-			if dp != nil && dp.MappedField != nil && dateTypes[strings.ToLower(dp.Type)] {
-				dateColumns[i][dp.MappedField.Name] = true
-			}
-		}
-	}
-	return func(table int, column string) bool {
-		return table >= 0 && table < len(dateColumns) && dateColumns[table][column]
-	}
-}
-
-// markConditionValueDates marks the date comparisons inside returned
-// conditions the way prepare marks the ones in WHERE, so a condition reads a
-// date the same wherever it is written. The plan is copied rather than
-// changed, since the caller still holds it.
-func markConditionValueDates(plan *Plan, isDate func(table int, column string) bool) *Plan {
-	mark := func(columns []PlanColumn) ([]PlanColumn, bool) {
-		var marked []PlanColumn
-		for i, column := range columns {
-			condition, ok := column.Expression.(PlanConditionValue)
-			if !ok {
+		for _, property := range objectType.DataProperties {
+			if property == nil || property.MappedField == nil {
 				continue
 			}
-			if marked == nil {
-				marked = append([]PlanColumn(nil), columns...)
+			column := property.MappedField.Name
+			switch strings.ToLower(property.Type) {
+			case dtype.DATATYPE_DATE:
+				dateColumns[i][column] = calendarDate
+			case dtype.DATATYPE_DATETIME, dtype.DATATYPE_TIMESTAMP:
+				dateColumns[i][column] = calendarDateTime
+			case dtype.DATATYPE_TIME:
+				dateColumns[i][column] = timeOfDay
 			}
-			marked[i].Expression = PlanConditionValue{Predicate: markDateComparisons(condition.Predicate, isDate)}
 		}
-		return marked, marked != nil
 	}
-	selected, selectChanged := mark(plan.Select)
-	grouped, groupChanged := mark(plan.GroupBy)
-	having := plan.Having
-	if having != nil {
-		having = markDateComparisons(having, isDate)
+	return func(table int, column string) calendarKind {
+		if table < 0 || table >= len(dateColumns) {
+			return notCalendar
+		}
+		return dateColumns[table][column]
 	}
-	if !selectChanged && !groupChanged && plan.Having == nil {
-		return plan
-	}
-	copied := *plan
-	if selectChanged {
-		copied.Select = selected
-	}
-	if groupChanged {
-		copied.GroupBy = grouped
-	}
-	copied.Having = having
-	return &copied
 }
 
 // maxSemiJoinValues bounds the values one membership filter sends to the
@@ -1303,7 +1510,7 @@ const maxSemiJoinValues = 10000
 // values in place of it, as an IN the data source can filter by. No values
 // means no row can be kept, and more than one read takes falls back to SQL.
 // The plan is copied, not changed.
-func resolveSemiJoins(ctx context.Context, plan *Plan, schema *Schema, read dataReader,
+func resolveSemiJoins(ctx context.Context, plan *Plan, schema *Schema, read dataReader, closeCursor cursorCloser,
 	limits bindJoinLimits) (*Plan, error) {
 	if len(plan.subPlans()) == 0 {
 		return plan, nil
@@ -1312,7 +1519,7 @@ func resolveSemiJoins(ctx context.Context, plan *Plan, schema *Schema, read data
 	resolve = func(predicate PlanPredicate) (PlanPredicate, error) {
 		switch node := predicate.(type) {
 		case PlanSemiJoin:
-			_, entries, err := runBindJoin(ctx, node.Sub, schema, read, limits, -1)
+			_, entries, err := runBindJoin(ctx, node.Sub, schema, read, closeCursor, limits, -1)
 			if err != nil {
 				return nil, err
 			}

@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,12 +19,63 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/table"
 )
 
-var decimalTypePattern = regexp.MustCompile(`(?i)^\s*(?:decimal|numeric|number|dec|fixed)\s*\(\s*([0-9]+)\s*,\s*(-?[0-9]+)\s*\)(?:\s+unsigned)?\s*$`)
+// TableColumnMetadata 为 Decimal 读取源列元数据。Dataset、API 和视图使用字段声明的精度。
+func TableColumnMetadata(resource *interfaces.Resource) (map[string]interfaces.TableColumnMeta, error) {
+	if resource != nil && (resource.Category == interfaces.ResourceCategoryDataset ||
+		resource.Category == interfaces.ResourceCategoryAPI || resource.Category == interfaces.ResourceCategoryLogicalView) {
+		return nil, nil //nolint:nilnil // 没有物理表列。
+	}
+	return table.ColumnMetadata(resource)
+}
 
-// DecimalIndexConfig 解析元数据，不缩小源端可查询的 DECIMAL 类型范围。
-// 源列元数据优先，其次是 Dataset 的显式属性及历史资源保存的完整原生类型。
+// NormalizeDecimalBuildKey converts an exact source value to the integer key format.
+func NormalizeDecimalBuildKey(field string, value any) (int64, error) {
+	switch typed := value.(type) {
+	case string:
+		value = json.Number(typed)
+	case []byte:
+		value = json.Number(typed)
+	case float32, float64:
+		return 0, interfaces.NewDecimalIndexError(field, "unsafe_integer_input")
+	}
+	if integer, ok := common.NumberAsInt64(value); ok {
+		return integer, nil
+	}
+	text, ok := value.(json.Number)
+	if !ok {
+		return 0, interfaces.NewDecimalIndexError(field, "invalid_value")
+	}
+	number, err := parseDecimalText(field, text.String())
+	if err != nil {
+		return 0, err
+	}
+	if !number.IsInteger() {
+		return 0, interfaces.NewDecimalIndexError(field, "value_out_of_range")
+	}
+	integer := number.BigInt()
+	if !integer.IsInt64() {
+		return 0, interfaces.NewDecimalIndexError(field, "value_out_of_range")
+	}
+	return integer.Int64(), nil
+}
+
+// NormalizeKeyValue normalizes request and checkpoint values for fields admitted as build keys.
+func NormalizeKeyValue(field, dataType string, value any) (any, error) {
+	if dataType == interfaces.DataType_Decimal {
+		switch value.(type) {
+		case json.Number, int64:
+			return NormalizeDecimalBuildKey(field, value)
+		default:
+			return nil, interfaces.NewDecimalIndexError(field, "invalid_value")
+		}
+	}
+	return interfaces.NormalizeIndexKeyValue(value, dataType)
+}
+
+// ResolveDecimalIndexConfig 解析元数据，不缩小源端可查询的 DECIMAL 类型范围。
+// 源列元数据优先，其次是字段显式声明的 precision 和 scale。
 // 未知精度返回 precision=0，只有实际创建/使用托管索引时才拒绝。
-func DecimalIndexConfig(property *interfaces.Property, column interfaces.TableColumnMeta) (*interfaces.DecimalIndexConfig, error) {
+func ResolveDecimalIndexConfig(property *interfaces.Property, column interfaces.TableColumnMeta) (*interfaces.DecimalIndexConfig, error) {
 	config := &interfaces.DecimalIndexConfig{}
 	precision, hasPrecision := property.Attributes["precision"]
 	scale, hasScale := property.Attributes["scale"]
@@ -38,15 +89,6 @@ func DecimalIndexConfig(property *interfaces.Property, column interfaces.TableCo
 			return nil, interfaces.NewDecimalIndexError(property.Name, "invalid_precision_scale")
 		}
 		config.Precision, config.Scale = int(p), int(s)
-	default:
-		if match := decimalTypePattern.FindStringSubmatch(property.OriginalType); match != nil {
-			p, pErr := strconv.Atoi(match[1])
-			s, sErr := strconv.Atoi(match[2])
-			if pErr != nil || sErr != nil {
-				return nil, interfaces.NewDecimalIndexError(property.Name, "invalid_precision_scale")
-			}
-			config.Precision, config.Scale = p, s
-		}
 	}
 	return config, nil
 }
@@ -66,26 +108,50 @@ func ValidateDecimalIndexConfig(field string, config *interfaces.DecimalIndexCon
 	return nil
 }
 
+// ValidateIndexDecimalPrecision 在写入索引或安装 mapping 前校验准备好的 Decimal 字段。
+func ValidateIndexDecimalPrecision(schema []*interfaces.Property) error {
+	for _, property := range schema {
+		if property.Type != interfaces.DataType_Decimal {
+			continue
+		}
+		config, err := ResolveDecimalIndexConfig(property, interfaces.TableColumnMeta{})
+		if err != nil {
+			return err
+		}
+		if err := ValidateDecimalIndexConfig(property.Name, config); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DecimalIndexSchema 在传入的 schema 中原地补齐 Decimal 字段的缩放元数据。
 func DecimalIndexSchema(schema []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) ([]*interfaces.Property, error) {
 	for _, property := range schema {
 		if property.Type != interfaces.DataType_Decimal {
 			continue
 		}
-		config, err := DecimalIndexConfig(property, columns[property.OriginalName])
-		if err != nil {
+		if err := setDecimalIndexAttributes(property, columns[property.OriginalName]); err != nil {
 			return nil, err
 		}
-		if err := ValidateDecimalIndexConfig(property.Name, config); err != nil {
-			return nil, err
-		}
-		if property.Attributes == nil {
-			property.Attributes = make(map[string]any, 2)
-		}
-		property.Attributes["precision"] = config.Precision
-		property.Attributes["scale"] = config.Scale
 	}
 	return schema, nil
+}
+
+func setDecimalIndexAttributes(property *interfaces.Property, column interfaces.TableColumnMeta) error {
+	config, err := ResolveDecimalIndexConfig(property, column)
+	if err != nil {
+		return err
+	}
+	if err := ValidateDecimalIndexConfig(property.Name, config); err != nil {
+		return err
+	}
+	if property.Attributes == nil {
+		property.Attributes = make(map[string]any, 2)
+	}
+	property.Attributes["precision"] = config.Precision
+	property.Attributes["scale"] = config.Scale
+	return nil
 }
 
 // ValidateDecimalDocument 校验声明和实际值，不修改调用方文档。
@@ -95,13 +161,14 @@ func ValidateDecimalDocument(resource *interfaces.Resource, document map[string]
 }
 
 // EncodeDecimalDocument 在副本中将整数 Decimal 精确编码为 int64；正 scale 保留原值。
+// 已校验的构建键必须是非空的精确整数来源。
 // 任一字段失败时不返回部分文档，也不修改原始 map 或多值数组。
-func EncodeDecimalDocument(resource *interfaces.Resource, document map[string]any) (map[string]any, error) {
+func EncodeDecimalDocument(resource *interfaces.Resource, document map[string]any, keyFields ...string) (map[string]any, error) {
 	result := make(map[string]any, len(document))
 	for name, value := range document {
 		result[name] = value
 	}
-	columns, err := table.ColumnMetadata(resource)
+	columns, err := TableColumnMetadata(resource)
 	if err != nil {
 		return nil, err
 	}
@@ -109,11 +176,25 @@ func EncodeDecimalDocument(resource *interfaces.Resource, document map[string]an
 		if property.Type != interfaces.DataType_Decimal {
 			continue
 		}
-		value, exists := document[property.Name]
-		if !exists || value == nil {
+		value := document[property.Name]
+		switch typed := value.(type) {
+		case nil, []any:
+			if slices.Contains(keyFields, property.Name) {
+				return nil, interfaces.NewDecimalIndexError(property.Name, "invalid_value")
+			}
+		case float32, float64:
+			if slices.Contains(keyFields, property.Name) {
+				return nil, interfaces.NewDecimalIndexError(property.Name, "unsafe_integer_input")
+			}
+		case []byte:
+			if slices.Contains(keyFields, property.Name) {
+				value = string(typed)
+			}
+		}
+		if value == nil {
 			continue
 		}
-		config, err := DecimalIndexConfig(property, columns[property.OriginalName])
+		config, err := ResolveDecimalIndexConfig(property, columns[property.OriginalName])
 		if err != nil {
 			return nil, err
 		}
@@ -171,19 +252,9 @@ func encodeDecimalValue(field string, config *interfaces.DecimalIndexConfig, fac
 	default:
 		return nil, interfaces.NewDecimalIndexError(field, "invalid_value")
 	}
-	// 在解析前限制输入与指数，避免恶意声明引起无界十进制展开。
-	if len(text) == 0 || len(text) > 1024 || strings.TrimSpace(text) != text {
-		return nil, interfaces.NewDecimalIndexError(field, "invalid_value")
-	}
-	if index := strings.IndexAny(text, "eE"); index >= 0 {
-		exponent, err := strconv.ParseInt(text[index+1:], 10, 32)
-		if err != nil || exponent < -1024 || exponent > 1024 {
-			return nil, interfaces.NewDecimalIndexError(field, "invalid_value")
-		}
-	}
-	number, err := decimal.NewFromString(text)
+	number, err := parseDecimalText(field, text)
 	if err != nil {
-		return nil, interfaces.NewDecimalIndexError(field, "invalid_value")
+		return nil, err
 	}
 	if scale < -19 {
 		if !number.IsZero() {
@@ -226,8 +297,26 @@ func encodeDecimalValue(field string, config *interfaces.DecimalIndexConfig, fac
 	return value, nil
 }
 
-// decimalAggregateConfig 解析需要按输入 scale 归一化的聚合定义；其他聚合返回零值。
-func decimalAggregateConfig(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (interfaces.DecimalIndexConfig, error) {
+func parseDecimalText(field, text string) (decimal.Decimal, error) {
+	// Limit text length and exponent before performing any power-of-ten expansion.
+	if len(text) == 0 || len(text) > 1024 || strings.TrimSpace(text) != text {
+		return decimal.Zero, interfaces.NewDecimalIndexError(field, "invalid_value")
+	}
+	if index := strings.IndexAny(text, "eE"); index >= 0 {
+		exponent, err := strconv.ParseInt(text[index+1:], 10, 32)
+		if err != nil || exponent < -1024 || exponent > 1024 {
+			return decimal.Zero, interfaces.NewDecimalIndexError(field, "invalid_value")
+		}
+	}
+	number, err := decimal.NewFromString(text)
+	if err != nil {
+		return decimal.Zero, interfaces.NewDecimalIndexError(field, "invalid_value")
+	}
+	return number, nil
+}
+
+// decimalAggregateConfig 读取已准备的字段精度，用于按输入 scale 归一化聚合结果。
+func decimalAggregateConfig(schema []*interfaces.Property, params *interfaces.ResourceDataQueryParams) (interfaces.DecimalIndexConfig, error) {
 	if params == nil || params.Aggregation == nil {
 		return interfaces.DecimalIndexConfig{}, nil
 	}
@@ -235,15 +324,11 @@ func decimalAggregateConfig(resource *interfaces.Resource, params *interfaces.Re
 	if aggregation.Aggr != "sum" && aggregation.Aggr != "min" && aggregation.Aggr != "max" {
 		return interfaces.DecimalIndexConfig{}, nil
 	}
-	for _, property := range resource.SchemaDefinition {
+	for _, property := range schema {
 		if property.Name != aggregation.Property || property.Type != interfaces.DataType_Decimal {
 			continue
 		}
-		columns, err := table.ColumnMetadata(resource)
-		if err != nil {
-			return interfaces.DecimalIndexConfig{}, err
-		}
-		config, err := DecimalIndexConfig(property, columns[property.OriginalName])
+		config, err := ResolveDecimalIndexConfig(property, interfaces.TableColumnMeta{})
 		if err != nil {
 			return interfaces.DecimalIndexConfig{}, err
 		}

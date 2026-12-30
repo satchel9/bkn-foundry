@@ -9,12 +9,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
+	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/semantic_understanding_task"
 )
 
@@ -173,11 +176,13 @@ func (dtw *DiscoverTaskWorker) reconcileIndexResources(ctx context.Context,
 func (dtw *DiscoverTaskWorker) createIndexResource(ctx context.Context,
 	catalog *interfaces.Catalog, index *interfaces.IndexMeta) (*interfaces.Resource, error) {
 
-	req := &interfaces.ResourceRequest{
+	req := &interfaces.CreateResourceRequest{
+		EntityMetadata: interfaces.EntityMetadata{
+			Name:        index.Name,
+			Description: index.Description,
+		},
 		CatalogID:        catalog.ID,
 		Builtin:          &catalog.Builtin,
-		Name:             index.Name,
-		Description:      index.Description,
 		Category:         interfaces.ResourceCategoryIndex,
 		Enabled:          true,
 		SourceIdentifier: index.Name,
@@ -213,8 +218,6 @@ func (dtw *DiscoverTaskWorker) enrichIndexMetadata(ctx context.Context, task *in
 			}
 			continue
 		}
-
-		beforeHash := sourceSnapshotHash(resource)
 
 		if err := indexConnector.GetIndexMeta(ctx, idx); err != nil {
 			logger.Warnf("Failed to get metadata for index %s: %v", idx.Name, err)
@@ -261,15 +264,16 @@ func (dtw *DiscoverTaskWorker) enrichIndexMetadata(ctx context.Context, task *in
 			exactCount = &count
 		}
 
-		existingProperties := make(map[string]*interfaces.Property, len(resource.SchemaDefinition))
-		for _, property := range resource.SchemaDefinition {
-			if property != nil {
-				existingProperties[property.Name] = property
-			}
-		}
+		existingProperties := propertiesByOriginalName(resource.SchemaDefinition)
+		originalNames := slices.Sorted(maps.Keys(idx.Mapping))
+		publicNames := resourcelogic.ResolveIndexPublicPropertyNames(originalNames, existingProperties, idx.ObjectFields)
 
 		var props []*interfaces.Property
-		for _, field := range idx.Mapping {
+		for _, originalName := range originalNames {
+			if originalName == "" {
+				return fmt.Errorf("index %q returned a field without a source name", idx.Name)
+			}
+			field := idx.Mapping[originalName]
 			delete(field.Attributes, "type")
 			nativeType := field.Type
 			if field.ResolvedType != "" {
@@ -277,26 +281,27 @@ func (dtw *DiscoverTaskWorker) enrichIndexMetadata(ctx context.Context, task *in
 			}
 
 			property := &interfaces.Property{
-				Name:        field.Name,
-				DisplayName: field.Name,
+				Name:        publicNames[originalName],
+				DisplayName: originalName,
 				Type:        indexConnector.MapType(nativeType),
 				Description: field.Description,
 
-				OriginalName:        field.Name,
+				OriginalName:        originalName,
 				OriginalType:        field.Type,
 				OriginalDescription: field.Description,
 				Attributes:          field.Attributes,
-				Features:            buildSubFieldFeatures(field.Name, field.SubFields),
+				Features:            buildSubFieldFeatures(originalName, field.SubFields),
 
 				Filterable: field.Filterable,
 			}
-			if existing, ok := existingProperties[field.Name]; ok {
+			if existing, ok := existingProperties[originalName]; ok {
 				property.DisplayName = existing.DisplayName
 				property.Description = resolveSourceDescription(existing.Description, existing.OriginalDescription, field.Description)
-				property.Features = mergeIndexFeatures(existing.Features, property.Features)
+				property.Features = mergeIndexFeatures(existing, property)
 			}
 			props = append(props, property)
 		}
+		updateDiscoveredFeatureReferences(existingProperties, props)
 		resource.SchemaDefinition = props
 
 		resource.Description = resolveSourceDescription(resource.Description, semantic_understanding_task.SourceOriginalDescription(resource.SourceMetadata), idx.Description)
@@ -320,7 +325,7 @@ func (dtw *DiscoverTaskWorker) enrichIndexMetadata(ctx context.Context, task *in
 
 		discoverStatus := resource.LastDiscoverStatus
 		if item.markAfterEnrich {
-			discoverStatus = discoverStatusAfterEnrich(resource, beforeHash)
+			discoverStatus = discoverStatusForSourceSchema(existingProperties, props)
 			updateDiscoverResultForEnrichStatus(result, discoverStatus)
 		}
 
@@ -347,14 +352,29 @@ func (dtw *DiscoverTaskWorker) enrichIndexMetadata(ctx context.Context, task *in
 }
 
 // mergeIndexFeatures preserves business features and refreshes native features from the source mapping.
-func mergeIndexFeatures(existing, native []interfaces.PropertyFeature) []interfaces.PropertyFeature {
-	features := make([]interfaces.PropertyFeature, 0, len(existing)+len(native))
-	for _, feature := range existing {
-		if !feature.IsNative {
-			features = append(features, feature)
+func mergeIndexFeatures(existing, discovered *interfaces.Property) []interfaces.PropertyFeature {
+	features := make([]interfaces.PropertyFeature, 0, len(existing.Features)+len(discovered.Features))
+	physicalVector := resourcelogic.IsPhysicalIndexVector(existing) && resourcelogic.IsPhysicalIndexVector(discovered)
+	for _, feature := range existing.Features {
+		vectorBinding := physicalVector && feature.FeatureType == interfaces.PropertyFeatureType_Vector &&
+			(feature.RefProperty == "" || feature.RefProperty == existing.Name)
+		if feature.IsNative {
+			// 旧客户端曾把物理向量字段的模型绑定误标为探查特征。源端多字段仍按新 mapping 刷新。
+			_, hasModelBinding := feature.Config["embedding_model"].(string)
+			if !vectorBinding || !hasModelBinding || slices.ContainsFunc(discovered.Features, func(native interfaces.PropertyFeature) bool {
+				return native.FeatureType == feature.FeatureType && native.FeatureName == feature.FeatureName
+			}) {
+				continue
+			}
+			feature.IsNative = false
 		}
+		if _, copiedDimension := feature.Config["dimension"]; vectorBinding && copiedDimension {
+			feature.Config = maps.Clone(feature.Config)
+			delete(feature.Config, "dimension")
+		}
+		features = append(features, feature)
 	}
-	features = append(features, native...)
+	features = append(features, discovered.Features...)
 	if len(features) == 0 {
 		return nil
 	}

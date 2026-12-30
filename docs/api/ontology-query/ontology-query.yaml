@@ -27,6 +27,9 @@ info:
     absent; a known zero is preserved.
     Changing `ignore_local_index` requires a new query rather than continuing
     an existing cursor.
+    Instance, subgraph and object-property reads marked `channel=mcp` (the Context
+    Loader's agent queries) that leave `ignore_local_index` unset follow the network's
+    `mcp_ignore_local_index` setting; full-text and vector conditions keep the index.
 
     ## Knowledge-network versions
 
@@ -100,6 +103,12 @@ paths:
                     items:
                       type: object
                       additionalProperties: true
+                  effective_permissions:
+                    description: Effective access level of the caller for each property, keyed by property name. Absent when there is nothing to report.
+                    type: object
+                    additionalProperties:
+                      type: string
+                      enum: [none, schema, masked, full]
         '403': { description: "Caller permission is denied, or the managed proxy lacks resource permission (`OntologyQuery.Proxy.PermissionDenied`)." }
         '404': { description: The published object type or proxy mapping does not exist (`OntologyQuery.Proxy.MappingNotFound` for the latter). }
         '503': { description: "Proxy binding is invalid, disabled, pending, failed, or unavailable; see the stable `OntologyQuery.Proxy.*` error code." }
@@ -254,6 +263,13 @@ paths:
         description: 是否跳过资源的本地索引并查询数据源，默认 false；参数是否适用及 match/knn 等算子是否受支持，由 Vega 根据资源的查询能力决定。
         schema:
           type: boolean
+        in: query
+        required: false
+      - name: channel
+        description: 查询经由的接入渠道，可为空或 mcp。为 mcp 且未传 ignore_local_index 时，由知识网络的 MCP 设置（mcp_ignore_local_index）决定是否跳过本地索引；条件含 match、match_phrase、multi_match、knn、knn_vector 时仍走本地索引；读不到设置时走本地索引。其他取值返回 400。
+        schema:
+          type: string
+          enum: ["", "mcp"]
         in: query
         required: false
       - name: X-HTTP-Method-Override
@@ -813,6 +829,13 @@ paths:
         description: 是否跳过资源的本地索引并查询数据源，默认 false；参数是否适用及 match/knn 等算子是否受支持，由 Vega 根据资源的查询能力决定。
         schema:
           type: boolean
+        in: query
+        required: false
+      - name: channel
+        description: 查询经由的接入渠道，可为空或 mcp。为 mcp 且未传 ignore_local_index 时，由知识网络的 MCP 设置（mcp_ignore_local_index）决定是否跳过本地索引；条件含 match、match_phrase、multi_match、knn、knn_vector 时仍走本地索引；读不到设置时走本地索引。其他取值返回 400。
+        schema:
+          type: string
+          enum: ["", "mcp"]
         in: query
         required: false
       - name: x-http-method-override
@@ -2059,6 +2082,19 @@ paths:
         explode: true
         in: query
         required: false
+      - name: ignore_local_index
+        description: 读取对象时是否跳过资源的本地索引并查询数据源，默认 false；参数是否适用由 Vega 根据资源的查询能力决定。逻辑属性的计算不受此参数影响。
+        schema:
+          type: boolean
+        in: query
+        required: false
+      - name: channel
+        description: 查询经由的接入渠道，可为空或 mcp。为 mcp 且未传 ignore_local_index 时，由知识网络的 MCP 设置（mcp_ignore_local_index）决定读取对象时是否跳过本地索引；读不到设置时走本地索引。其他取值返回 400。
+        schema:
+          type: string
+          enum: ["", "mcp"]
+        in: query
+        required: false
       - name: x-http-method-override
         description: 重载 post，实际上是 get 方法
         schema:
@@ -2256,9 +2292,6 @@ components:
         id:
           description: 数据来源ID
           type: string
-        name:
-          description: 名称。查看详情时返回。
-          type: string
     CypherProperty:
       description: |
         Cypher 逻辑属性在对象数据中的取值，仅在 include_logic_params=true 时返回：不是计算结果，而是计算所需的参数。
@@ -2365,6 +2398,34 @@ components:
           enum:
           - object_type
           type: string
+        status:
+          description: 对象类的索引信息。没有时省略。
+          type: object
+          properties:
+            incremental_key:
+              description: 增量同步使用的属性名
+              type: string
+            incremental_value:
+              description: 最近一次增量同步到达的位置
+              type: string
+            index:
+              description: 关联的索引名
+              type: string
+            index_available:
+              description: 旧版索引标志，不代表资源索引当前是否可用。
+              type: boolean
+            doc_count:
+              description: 索引中的文档数
+              type: integer
+              format: int64
+            storage_size:
+              description: 索引占用的存储字节数
+              type: integer
+              format: int64
+            update_time:
+              description: 索引信息的更新时间
+              type: integer
+              format: int64
     DataProperty:
       description: 数据属性
       required:
@@ -2390,6 +2451,13 @@ components:
         mapped_field:
           $ref: '#/components/schemas/ViewField'
           description: 属性映射到数据来源中的字段名
+        mask_rule:
+          $ref: '../bkn/object-type.yaml#/components/schemas/MaskRule'
+        condition_operations:
+          description: 该属性支持的过滤操作符。没有时省略。
+          type: array
+          items:
+            type: string
     ViewField:
       description: 视图字段信息
       required:
@@ -2484,6 +2552,17 @@ components:
           type: string
         value:
           description: 参数值。value_from=property 时为对象类的数据属性名称；value_from=const 时为常量值（任意 JSON 类型）；value_from=input 时不设置此字段
+        operation:
+          description: 随参数保存的操作符，Cypher 语句不使用。
+          type: string
+        comment:
+          description: 参数说明
+          type: string
+        required:
+          description: 随定义保存的标记，为 false 时省略。不论取值，没有默认值的 input 参数都必须传值。
+          type: boolean
+        default:
+          description: value_from 为 input 且调用方未传值时使用的默认值。
     PageTurnQueryWithCursor:
       description: 使用上一页返回的不透明游标继续分页查询，并沿用首屏的查询参数。
       required:
@@ -2683,6 +2762,26 @@ components:
           description: 本次请求的总耗时，毫秒。基于路径的子图（relation_path）在 entries 的每一项里恒为 0
           type: integer
           format: int64
+        skipped_relation_types:
+          description: 仅探索模式返回。探索跳过的关系类：映射的数据资源（Vega 返回 404）已不存在，对应的边不在 relation_paths 里。没有跳过时省略。基于路径的子图（relation_path）明确指定了关系类，该资源不存在时直接返回 404 OntologyQuery.KnowledgeNetwork.RelationDataSourceNotFound，不会跳过。
+          type: array
+          items:
+            type: object
+            properties:
+              relation_type_id:
+                description: 被跳过的关系类 ID
+                type: string
+              reason:
+                type: object
+                properties:
+                  kind:
+                    description: 原因类别，resource_not_found 表示映射的数据资源不存在
+                    type: string
+                    enum:
+                      - resource_not_found
+                  resource_id:
+                    description: 缺失的数据资源 ID
+                    type: string
     ObjectSubGraphWithTypePathsResponse:
       description: 基于路径获取对象子图的返回体
       type: array
@@ -2814,6 +2913,17 @@ components:
           format: int64
         effective_permissions:
           $ref: '#/components/schemas/EffectivePermissions'
+        total_count:
+          description: 符合条件的对象总数。未取得总数时省略。
+          type: integer
+          format: int64
+        query_source:
+          description: Vega 实际查询来源；未执行资源查询时省略。
+          type: string
+          enum: [local_index, source]
+        row_filter_applied:
+          description: 行过滤策略缩小了本次查询范围时为 true，结果可能不完整；否则省略。
+          type: boolean
     ObjectInfo:
       description: 对象信息
       type: object
@@ -2943,8 +3053,9 @@ components:
           - bidirectional
           type: string
         path_length:
-          description: 探索子图的路径的最大长度，最大为 3，超过返回 400
+          description: 探索子图的路径的最大长度，取值 1 到 3；缺省、为 0、为负数或超过 3 都返回 400
           type: integer
+          minimum: 1
           maximum: 3
         include_incomplete_path:
           description: 是否包含不完整的路径。默认是false，不包含，只返回完整的路径

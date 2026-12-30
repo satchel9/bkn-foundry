@@ -22,6 +22,7 @@ from app import dao, observability, public_auth
 from app.auth import Account
 from app.core.context_loader import _MCP_RECEIPT_TRUST_TOKEN
 from app.core.public_chat import PublicChat, project
+from app.core.turn_messages import attached_files
 from app.db import get_session
 from app.main import app
 from app.model_manager import ResolvedModel
@@ -551,6 +552,8 @@ def test_tool_scope_keeps_calls_on_the_run_network_and_drops_unscoped_code(monke
         # network all the same: the call never leaves it.
         assert await guarded[0].ainvoke({"kn_id": "network-2"}) == "ok"
         assert calls == [{"kn_id": "network-1"}, {"kn_id": "network-1"}]
+        # A run without a network has nothing to hold the tool to: it is not offered.
+        assert PublicChat("run", None).guard_tools([scoped]) == []
 
     asyncio.run(run())
 
@@ -918,9 +921,112 @@ def test_real_graph_updates_use_guarded_tool_and_final_answer(monkeypatch):
             assert started["tool_call_id"] == finished["tool_call_id"] == "real-call"
             result = next(data for event, data in events if event == "result")
             assert result["content"]["answer"] == "Final answer"
+            # Nothing tagged as source text was read: the field is present and empty.
+            assert result["content"]["citations"] == []
             assert result["content"]["usage"]["total_tokens"] == 7
             assert calls == ["network-1"]
             assert "private reasoning" not in response.text
+
+    asyncio.run(run())
+
+
+def test_result_cites_the_source_text_blocks_the_run_read(monkeypatch):
+    """result.content.citations lists the tagged source-text blocks this run's
+    search_instance returned and the answer names; the model writes none of it."""
+    from contextlib import asynccontextmanager
+
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.core import graph
+    from app.core.citations import SOURCE_TEXT_TAG
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    found = {
+        "nodes": [
+            {
+                "object_type_id": "clause",
+                "unique_identities": {"block_id": block_id},
+                "properties": {
+                    "block_id": block_id,
+                    "document_name": "Fire Code.md",
+                    "document_id": "doc-1",
+                    "content_version": "v3",
+                    "text": text,
+                },
+            }
+            for block_id, text in (("FC-3.2", "Exits stay clear."), ("FC-3.3", "Doors open out."))
+        ],
+        "object_types": [{"concept_id": "clause", "tags": [SOURCE_TEXT_TAG]}],
+    }
+
+    async def run():
+        async with environment(monkeypatch, stream=False) as (client, _, _):
+
+            async def search_instance(kn_id: str, query: str):
+                """Search instances."""
+                return "toon rows", {"structured_content": found}
+
+            tool = StructuredTool.from_function(
+                coroutine=search_instance,
+                name="search_instance",
+                response_format="content_and_artifact",
+                metadata={"bkn_context_loader_trust_token": _MCP_RECEIPT_TRUST_TOKEN},
+            )
+
+            async def tools(*args, **kwargs):
+                return [tool]
+
+            saver = MemorySaver()
+
+            @asynccontextmanager
+            async def checkpoint():
+                yield saver
+
+            model = Model(
+                responses=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "search_instance",
+                                "args": {"kn_id": "network-1", "query": "exit width"},
+                                "id": "search-1",
+                            }
+                        ],
+                    ),
+                    AIMessage(content="Exits must stay clear [FC-3.2]."),
+                ]
+            )
+            monkeypatch.setattr(graph, "load_tools", tools)
+            monkeypatch.setattr(graph, "build_chat_model", lambda *args, **kwargs: model)
+            monkeypatch.setattr(graph, "open_checkpointer", checkpoint)
+            response = await client.post(URL, json=BODY, headers=AUTH)
+            events = parse_sse(response.text)
+            assert events[-1][1]["status"] == "succeeded", response.text
+            result = next(data for event, data in events if event == "result")
+            assert result["content"]["citations"] == [
+                {
+                    "index": 1,
+                    "document_name": "Fire Code.md",
+                    "document_id": "doc-1",
+                    "content_version": "v3",
+                    "block_id": "FC-3.2",
+                    "chunk_id": None,
+                    "page_no": None,
+                    "section_path": None,
+                    "char_start": None,
+                    "char_end": None,
+                    "excerpt": "Exits stay clear.",
+                    "object_type_id": "clause",
+                    "tool_call_id": "search-1",
+                }
+            ]
 
     asyncio.run(run())
 
@@ -1696,6 +1802,48 @@ def test_large_tool_projection_keeps_a_readable_prefix():
     assert project('{"value": 7}') == {"value": 7}
 
 
+def _browser_json(text):
+    """JSON.parse: no NaN or Infinity, which Python's json reads without complaint."""
+
+    def reject(constant):
+        raise ValueError(f"{constant} is not JSON")
+
+    return json.loads(text, parse_constant=reject)
+
+
+def test_tool_events_stay_json_a_browser_reads():
+    # Read as JSON, this order number is 20260707088 × 10^286646174833: it became
+    # Infinity, the browser dropped the whole tool_finished frame and the step
+    # never reached the canvas.
+    order_no = "20260707088E286646174833"
+    public = PublicChat("run", "network-1")
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "run_cypher", "args": {"query": "q"}, "id": "call-1"}],
+        ),
+        ToolMessage(
+            content=json.dumps(
+                {
+                    "table": {"rows": [{"c": 68, "o": order_no, "code": "007", "n": "1e5"}]},
+                    "nested": '{"ratio": NaN, "big": 1e999, "small": 0.5}',
+                }
+            ),
+            tool_call_id="call-1",
+            name="run_cypher",
+        ),
+    ]
+    text = "".join(public.updates({"model": {"messages": messages}}))
+    frames = [block.splitlines()[1][6:] for block in text.strip().split("\n\n")]
+    output = _browser_json(frames[-1])["output"]
+    # Texts stay the tool's texts; only JSON objects and arrays are read back.
+    assert output["table"]["rows"] == [{"c": 68, "o": order_no, "code": "007", "n": "1e5"}]
+    assert output["nested"] == {"ratio": "NaN", "big": "1e999", "small": 0.5}
+    # Whatever a provider's progress holds, the frame still parses.
+    frame = public.event("tool_finished", {"progress": {"share": float("inf"), "n": 2}})
+    assert _browser_json(frame.splitlines()[1][6:])["progress"] == {"share": "inf", "n": 2}
+
+
 def _closing_model(responses):
     from langchain_core.language_models.fake_chat_models import (
         FakeMessagesListChatModel,
@@ -1730,6 +1878,8 @@ async def _run_closing_turn(
     tool_name="query",
     runs=None,
     build=None,
+    agent_tools=None,
+    saver=None,
 ):
     from langgraph.checkpoint.memory import MemorySaver
 
@@ -1739,6 +1889,8 @@ async def _run_closing_turn(
         async with factory() as session:
             agent = await session.get(AgentRow, "studio_smart_qa")
             agent.f_limits = limits
+            if agent_tools is not None:
+                agent.f_tools = agent_tools
             await session.commit()
 
         async def query(kn_id: str) -> str:
@@ -1757,7 +1909,7 @@ async def _run_closing_turn(
         async def tools(*args, **kwargs):
             return [tool]
 
-        saver = MemorySaver()
+        saver = saver or MemorySaver()
 
         @asynccontextmanager
         async def checkpoint():
@@ -1906,6 +2058,493 @@ def test_empty_final_message_gets_a_closing_answer(monkeypatch):
     assert events[-1][1]["status"] == "succeeded", events
     result = next(data for event, data in events if event == "result")
     assert result["content"]["answer"] == "Recovered answer"
+
+
+def test_turn_whose_thread_stops_reading_back_still_answers_then_says_why(monkeypatch):
+    # On MariaDB a question's raw tool results outgrew the read that joins a
+    # thread's saved rows: the closing call's read came back cut, and a turn of
+    # 51 tool calls ended as BknAgent.Chat.Failed with nothing to show.
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.core import graph
+    from app.core.checkpoint import ThreadUnreadable
+
+    class Saver(MemorySaver):
+        """Reads back like a thread whose tool results outgrew the read."""
+
+        async def aget_tuple(self, config):
+            saved = await super().aget_tuple(config)
+            messages = saved.checkpoint["channel_values"].get("messages", []) if saved else []
+            if any(isinstance(m, ToolMessage) for m in messages):
+                raise ThreadUnreadable(config["configurable"]["thread_id"])
+            return saved
+
+    base = type(_closing_model([]))
+    seen = []
+
+    class Model(base):
+        def _generate(self, messages, *args, **kwargs):
+            seen.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    def call(call_id):
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "query", "args": {"kn_id": "network-1"}, "id": call_id}],
+        )
+
+    model = Model(responses=[call("a"), call("b"), AIMessage(content="Closing answer")])
+    saver = Saver()
+
+    async def run():
+        async with environment(monkeypatch, stream=False) as (client, factory, _):
+            async with factory() as session:
+                agent = await session.get(AgentRow, "studio_smart_qa")
+                agent.f_limits = {"max_turns": 1}
+                await session.commit()
+
+            async def query(kn_id: str) -> str:
+                """Read the selected network."""
+                return "42 rows"
+
+            tool = StructuredTool.from_function(
+                coroutine=query,
+                name="query",
+                metadata={"bkn_context_loader_trust_token": _MCP_RECEIPT_TRUST_TOKEN},
+            )
+
+            async def tools(*args, **kwargs):
+                return [tool]
+
+            @asynccontextmanager
+            async def checkpoint():
+                yield saver
+
+            monkeypatch.setattr(graph, "load_tools", tools)
+            monkeypatch.setattr(graph, "build_chat_model", lambda *args, **kwargs: model)
+            monkeypatch.setattr(graph, "open_checkpointer", checkpoint)
+            first = parse_sse((await client.post(URL, json=BODY, headers=AUTH)).text)
+            thread_id = first[0][1]["thread_id"]
+            follow_up = {**BODY, "client_request_id": "request-2", "thread_id": thread_id}
+            second = parse_sse((await client.post(URL, json=follow_up, headers=AUTH)).text)
+            return first, second, saver.get_tuple({"configurable": {"thread_id": thread_id}})
+
+    first, second, saved = asyncio.run(run())
+
+    # The closing call words the answer from the run's own copy of the thread.
+    assert first[-1][1]["status"] == "succeeded", first
+    result = next(data for event, data in first if event == "result")
+    assert result["content"]["answer"] == "Closing answer"
+    closing = "\n".join(str(m.content) for m in seen[-1])
+    assert "Question" in closing
+    assert '[Result of the tool call query {"kn_id": "network-1"}]\n42 rows' in closing
+    # Saving reads the thread first, so the answer is not saved to it.
+    saved_messages = saved.checkpoint["channel_values"]["messages"]
+    assert not any(m.content == "Closing answer" for m in saved_messages)
+    # The next turn cannot read the thread either, and says so.
+    assert second[-1][1]["status"] == "failed", second
+    error = second[-1][1]["error"]
+    assert error["code"] == "BknAgent.Thread.Unreadable"
+    assert "Start a new conversation" in error["detail"]
+
+
+def test_turn_saves_its_thread_once_not_at_every_step(monkeypatch):
+    # The thread is one blob of every message. Saved at each step, a turn of
+    # 51 tool calls wrote it about a hundred times over.
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.core import graph
+
+    def call(call_id):
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "query", "args": {"kn_id": "network-1"}, "id": call_id}],
+        )
+
+    model = type(_closing_model([]))(responses=[call("a"), call("b"), AIMessage(content="Answer")])
+    saver = MemorySaver()
+
+    async def run():
+        async with environment(monkeypatch, stream=False) as (client, _, _):
+
+            async def query(kn_id: str) -> str:
+                """Read the selected network."""
+                return "42 rows"
+
+            tool = StructuredTool.from_function(
+                coroutine=query,
+                name="query",
+                metadata={"bkn_context_loader_trust_token": _MCP_RECEIPT_TRUST_TOKEN},
+            )
+
+            async def tools(*args, **kwargs):
+                return [tool]
+
+            @asynccontextmanager
+            async def checkpoint():
+                yield saver
+
+            monkeypatch.setattr(graph, "load_tools", tools)
+            monkeypatch.setattr(graph, "build_chat_model", lambda *args, **kwargs: model)
+            monkeypatch.setattr(graph, "open_checkpointer", checkpoint)
+            return parse_sse((await client.post(URL, json=BODY, headers=AUTH)).text)
+
+    events = asyncio.run(run())
+
+    assert events[-1][1]["status"] == "succeeded", events
+    thread_id = events[0][1]["thread_id"]
+    saved = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+    assert [type(m).__name__ for m in saved.checkpoint["channel_values"]["messages"]] == [
+        "HumanMessage",
+        "AIMessage",
+        "ToolMessage",
+        "AIMessage",
+        "ToolMessage",
+        "AIMessage",
+    ]
+    # One checkpoint and one copy of the message list for the whole turn.
+    assert len(list(saver.list({"configurable": {"thread_id": thread_id}}))) == 1
+    assert len([key for key in saver.blobs if key[0] == thread_id and key[2] == "messages"]) == 1
+
+
+def test_run_copy_of_the_thread_follows_summarization():
+    from langchain_core.messages import HumanMessage, RemoveMessage
+    from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+    public = PublicChat("run-1", "network-1")
+    earlier = [
+        HumanMessage(content="Earlier", id="h1"),
+        AIMessage(content="Earlier answer", id="a1"),
+    ]
+    public.remember(earlier)
+    public.record([*earlier, ("user", "Question")])
+    question = public.thread[-1]
+    updates = [
+        {
+            "TurnSummarization.before_model": {
+                "messages": [
+                    RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                    HumanMessage(content="Summary of earlier", id="s1"),
+                    question,
+                ]
+            }
+        },
+        {
+            "model": {
+                "messages": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"name": "query", "args": {}, "id": "c1"}],
+                        id="a2",
+                    )
+                ]
+            }
+        },
+        {"tools": {"messages": [ToolMessage(content="rows", tool_call_id="c1", name="query", id="t1")]}},
+    ]
+    for update in updates:
+        list(public.updates(update))
+
+    assert [m.content for m in public.thread] == ["Summary of earlier", "Question", "", "rows"]
+
+
+def test_thread_messages_fall_back_to_the_run_copy_only_when_the_thread_is_unreadable():
+    from app.core.checkpoint import ThreadUnreadable
+
+    class Graph:
+        def __init__(self, failure=None):
+            self.failure = failure
+
+        async def aget_state(self, cfg):
+            if self.failure:
+                raise self.failure
+            return type("State", (), {"values": {"messages": ["saved"]}})()
+
+    public = PublicChat("run-1", "network-1")
+    public.record([("user", "Question")])
+
+    assert asyncio.run(public.thread_messages(Graph(), {})) == ["saved"]
+    copy = asyncio.run(public.thread_messages(Graph(ThreadUnreadable("t")), {}))
+    assert [m.content for m in copy] == ["Question"]
+    # Any other failure is not a cut read and still fails the turn.
+    with pytest.raises(RuntimeError):
+        asyncio.run(public.thread_messages(Graph(RuntimeError("down")), {}))
+
+
+def test_closing_answer_joins_the_run_copy_when_the_thread_is_unreadable():
+    # A structured run extracts from the thread after the closing call. With the
+    # thread unreadable it reads the run's copy, which must hold the closing
+    # call's results for interrupted calls and its answer, or the extraction
+    # sends a tool call with no result and the model rejects it.
+    from types import SimpleNamespace
+
+    from app.core.agent_settings import shared_limits
+    from app.core.checkpoint import ThreadUnreadable
+
+    class Graph:
+        async def aget_state(self, cfg):
+            raise ThreadUnreadable("thread-1")
+
+        async def aupdate_state(self, cfg, values):
+            raise ThreadUnreadable("thread-1")
+
+    public = PublicChat("run-1", "network-1")
+    public.record(
+        [
+            ("user", "Question"),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "query", "args": {"kn_id": "network-1"}, "id": "cut"}],
+            ),
+        ]
+    )
+
+    async def run():
+        async for _ in public.finalize(
+            Graph(),
+            {},
+            _closing_model([AIMessage(content="Closing answer")]),
+            "System",
+            shared_limits(SimpleNamespace(limits=None)),
+        ):
+            pass
+        return await public.thread_messages(Graph(), {})
+
+    copy = asyncio.run(run())
+
+    assert [type(m).__name__ for m in copy] == [
+        "HumanMessage",
+        "AIMessage",
+        "ToolMessage",
+        "AIMessage",
+    ]
+    assert copy[2].tool_call_id == "cut"
+    assert copy[-1].content == "Closing answer"
+
+
+@pytest.mark.parametrize("out_of_steps", [True, False])
+def test_the_closing_call_is_told_why_it_is_made(out_of_steps):
+    """The user is told the reason: "out of calls" must not be said when a reply was too long."""
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessageChunk, HumanMessage
+
+    from app.core.agent_settings import shared_limits
+
+    asked = []
+
+    class Graph:
+        async def aget_state(self, cfg):
+            return SimpleNamespace(values={"messages": [HumanMessage("Question")]})
+
+        async def aupdate_state(self, cfg, values):
+            pass
+
+    class Model:
+        async def astream(self, request):
+            asked.append(request[0].content)
+            yield AIMessageChunk("Closing answer")
+
+    public = PublicChat("run-1", "network-1")
+    public.out_of_steps = out_of_steps
+
+    async def run():
+        return [text async for text in public.finalize(Graph(), {}, Model(), "System", shared_limits(SimpleNamespace(limits=None)))]
+
+    assert asyncio.run(run()) == ["Closing answer"]
+    assert ("are used up" in asked[0]) is out_of_steps
+    assert ("No limit on the number of calls was reached" in asked[0]) is not out_of_steps
+
+
+@pytest.fixture
+def reviewing_provider():
+    """A built-in provider whose check calls any answer saying 8 cases wrong:
+    the run found 10. It records every answer it checks."""
+    from pydantic import BaseModel
+
+    from app.core import builtin_tools
+
+    class Context(BaseModel):
+        pass
+
+    def review(run, question, answer):
+        run.state.setdefault("checked", []).append(answer)
+        if "unreadable" in answer:
+            raise RuntimeError("check failed")
+        return "The answer says 8 cases; the canvas shows 10 cases." if "8 cases" in answer else None
+
+    provider = builtin_tools.Provider(
+        name="test_review",
+        tool_names=frozenset(),
+        context_key="canvas",
+        context_model=Context,
+        factory=lambda run: [],
+        result_key="canvas_result",
+        result=lambda run: {"checked": run.state.get("checked", [])},
+        review=review,
+    )
+    builtin_tools.register(provider)
+    try:
+        yield provider
+    finally:
+        builtin_tools.unregister(provider.name)
+        builtin_tools.set_current(None)
+
+
+_REVIEWED = [{"type": "builtin", "provider": "test_review"}]
+
+
+def _review_turn(monkeypatch, answer, rewrite, **kwargs):
+    """One turn answered by the loop model, any rewrite by the tool-free model."""
+    base = type(_closing_model([]))
+    rewrites = []
+
+    class Rewriter(base):
+        def _generate(self, messages, *args, **kwargs):
+            rewrites.append(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    loop = _closing_model([AIMessage(content=answer)])
+    closing = Rewriter(responses=[AIMessage(content=rewrite)])
+
+    def build(*args, **kwargs):
+        return closing if kwargs.get("thinking") == "disabled" else loop
+
+    events, messages = asyncio.run(
+        _run_closing_turn(monkeypatch, loop, None, build=build, agent_tools=_REVIEWED, **kwargs)
+    )
+    return events, messages, rewrites
+
+
+def test_a_figure_the_check_disputes_is_rewritten_once(monkeypatch, reviewing_provider):
+    events, messages, rewrites = _review_turn(
+        monkeypatch, "There are 8 cases.", "There are 10 cases."
+    )
+
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "There are 10 cases."
+    # The rewrite is checked too, and the provider's result sees that last check.
+    assert result["canvas_result"] == {"checked": ["There are 8 cases.", "There are 10 cases."]}
+    # One tool-free call, told what disagrees, rewrites the answer it sees.
+    assert len(rewrites) == 1
+    assert "the canvas shows 10 cases" in rewrites[0][-1].content
+    assert any(m.content == "There are 8 cases." for m in rewrites[0] if isinstance(m, AIMessage))
+    # The rewrite is not streamed: tokens carried the answer as it was written.
+    tokens = "".join(data["content"] for event, data in events if event == "token")
+    assert tokens == "There are 8 cases."
+    # The thread keeps the rewrite in the answer's place for the next turn.
+    answers = [m.content for m in messages if isinstance(m, AIMessage)]
+    assert answers == ["There are 10 cases."]
+
+
+def test_a_disputed_answer_is_rewritten_when_the_thread_is_unreadable(
+    monkeypatch, reviewing_provider
+):
+    # The rewrite reads the answer from the run's copy when the saved thread no
+    # longer reads back; the rewrite stands, though it cannot be saved.
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from app.core.checkpoint import ThreadUnreadable
+
+    class Saver(MemorySaver):
+        async def aget_tuple(self, config):
+            saved = await super().aget_tuple(config)
+            messages = saved.checkpoint["channel_values"].get("messages", []) if saved else []
+            if any(isinstance(m, AIMessage) for m in messages):
+                raise ThreadUnreadable(config["configurable"]["thread_id"])
+            return saved
+
+    events, messages, rewrites = _review_turn(
+        monkeypatch, "There are 8 cases.", "There are 10 cases.", saver=Saver()
+    )
+
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "There are 10 cases."
+    assert len(rewrites) == 1
+    assert any(m.content == "There are 8 cases." for m in rewrites[0] if isinstance(m, AIMessage))
+    # Not saved: the thread still holds the answer as first written.
+    assert [m.content for m in messages if isinstance(m, AIMessage)] == ["There are 8 cases."]
+
+
+def test_a_rewrite_that_still_disagrees_is_not_rewritten_again(monkeypatch, reviewing_provider):
+    events, _, rewrites = _review_turn(
+        monkeypatch, "There are 8 cases.", "Still 8 cases."
+    )
+
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "Still 8 cases."
+    assert len(rewrites) == 1
+    assert result["canvas_result"]["checked"] == ["There are 8 cases.", "Still 8 cases."]
+
+
+@pytest.mark.parametrize("rewrite", ["", "<\uff5c\uff5cDSML\uff5ctool_calls>"])
+def test_a_rewrite_without_words_keeps_the_answer(monkeypatch, reviewing_provider, rewrite):
+    events, messages, rewrites = _review_turn(monkeypatch, "There are 8 cases.", rewrite)
+
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert len(rewrites) == 1
+    assert result["answer"] == "There are 8 cases."
+    # The last check saw the answer the run returns.
+    assert result["canvas_result"]["checked"] == ["There are 8 cases."]
+    assert [m.content for m in messages if isinstance(m, AIMessage)] == ["There are 8 cases."]
+
+
+def test_an_answer_the_check_accepts_is_returned_as_written(monkeypatch, reviewing_provider):
+    events, _, rewrites = _review_turn(monkeypatch, "There are 10 cases.", "unused")
+
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "There are 10 cases."
+    assert result["canvas_result"]["checked"] == ["There are 10 cases."]
+    assert rewrites == []
+
+
+def test_no_rewrite_without_time_left_for_it(monkeypatch, reviewing_provider):
+    from app.core import graph
+
+    # More time to keep for after the rewrite than the run has.
+    monkeypatch.setattr(graph, "_AFTER_REVIEW_S", 10_000.0)
+    events, _, rewrites = _review_turn(monkeypatch, "There are 8 cases.", "There are 10 cases.")
+
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "There are 8 cases."
+    assert rewrites == []
+
+
+def test_a_rewrite_out_of_time_keeps_the_answer(monkeypatch, reviewing_provider):
+    from app.core import public_chat
+
+    started = []
+
+    async def slow(*args, **kwargs):
+        started.append(1)
+        await asyncio.sleep(60)
+
+    # The run's own timeout is far off; only the rewrite's share runs out.
+    monkeypatch.setattr(public_chat.PublicChat, "revise", slow)
+    monkeypatch.setattr(public_chat, "_REVIEW_MIN_S", 0.0)
+    from app.core import graph
+
+    monkeypatch.setattr(graph, "_AFTER_REVIEW_S", graph.config.DEFAULT_TIMEOUT_S - 1.0)
+    events, _, _ = _review_turn(monkeypatch, "There are 8 cases.", "unused")
+
+    assert started == [1]
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == "There are 8 cases."
+
+
+def test_a_check_that_fails_leaves_the_answer(monkeypatch, reviewing_provider):
+    answer = "There are 8 cases, in an unreadable table."
+    events, _, rewrites = _review_turn(monkeypatch, answer, "There are 10 cases.")
+
+    assert events[-1][1]["status"] == "succeeded", events
+    result = next(data for event, data in events if event == "result")["content"]
+    assert result["answer"] == answer
+    assert rewrites == []
 
 
 def test_answer_excludes_narration_spoken_before_tool_calls(monkeypatch):
@@ -2365,6 +3004,11 @@ def test_summarization_never_folds_the_current_question_away():
     summary = summarizer._build_new_messages("summary")[0]
     assert summarizer._determine_cutoff_index([summary] + _turn(*[100] * 10)) == 0
 
+    # The files and the page that came with the question stay with it.
+    files = attached_files([{"name": "a.txt", "text": "What the question is about"}])
+    assert summarizer._determine_cutoff_index([files] + _turn(*[100] * 10)) == 0
+    assert summarizer._determine_cutoff_index(earlier + [files] + _turn(*[100] * 10)) == len(earlier)
+
 
 def test_summary_input_keeps_the_question_despite_large_tool_results():
     summarizer = _summarizer()
@@ -2385,6 +3029,19 @@ def _status_error(status, body):
     return openai.APIStatusError(
         "upstream", response=httpx.Response(status, request=request), body=body
     )
+
+
+def test_an_answer_off_the_schema_fails_under_the_structured_execution_own_code():
+    from app.core.structured import StructuredOutputError
+
+    off_schema = StructuredOutputError("'kind' is a required property")
+    public = PublicChat("run", "network-1")
+    # A plain public turn has no schema of its own to miss.
+    assert public.failure(off_schema) == ("BknAgent.Chat.Failed", None)
+
+    public.invalid_code = "BknAgent.BusinessKnowledge.ProposalInvalid"
+    assert public.failure(off_schema) == ("BknAgent.BusinessKnowledge.ProposalInvalid", None)
+    assert public.failure(RuntimeError("boom")) == ("BknAgent.Chat.Failed", None)
 
 
 def test_failures_are_classified_with_the_upstream_error():
@@ -2494,6 +3151,10 @@ def test_terminal_names_the_real_failure(monkeypatch):
                 "code": "ModelFactory.Down",
                 "message": "数据库不可用",
             }
+            # Read again later it says the same.
+            run_id = parse_sse(response.text)[0][1]["run_id"]
+            kept = await client.get(f"{URL}/{run_id}", headers={**AUTH, "Accept-Language": "zh-CN"})
+            assert kept.json()["error"] == terminal["error"]
 
     asyncio.run(run())
 
@@ -2709,7 +3370,8 @@ def test_summarized_thread_reports_only_the_current_questions_calls(monkeypatch)
             started, finished, failed, result = report(
                 await client.post(URL, json=BODY, headers=AUTH)
             )
-            assert (started, finished, failed) == (["good", "bad"], ["good", "bad"], 1)
+            # The two calls run side by side; either can finish first.
+            assert (started, sorted(finished), failed) == (["good", "bad"], ["bad", "good"], 1)
             assert result["usage"]["total_tokens"] == 110
             assert not summary_calls
 
@@ -3324,3 +3986,115 @@ def test_an_execution_credential_resolves_to_its_delegator_with_its_scope(monkey
         assert error.value.status_code == 401
 
     asyncio.run(run())
+
+
+def test_project_chat_scope_and_continuation(monkeypatch, professional_edition):
+    from pydantic import BaseModel
+    from app import extension
+    from app.core import builtin_tools
+
+    class TurnContext(BaseModel):
+        section: str = ""
+        conversation_id: str = "conversation-1"
+
+    calls = []
+    allowed = {"project-1"}
+
+    async def authorize(account, project_id):
+        assert account.account_id in ("user-1", "other")
+        if project_id not in allowed:
+            raise HTTPException(status_code=403, detail="Forbidden")
+
+    provider = builtin_tools.Provider(
+        name="test_project", tool_names=frozenset(), context_key="", context_model=TurnContext,
+        factory=lambda run: [], result_key="project_result", result=lambda run: {},
+    )
+    builtin_tools.register(provider)
+    extension.Registry().add_project_chat_execution(extension.ProjectChatExecution(
+        agent_id=extension.PROJECT_CHAT_AGENT_ID, provider_name=provider.name,
+        authorize=authorize, turn_context_model=TurnContext,
+    ))
+
+    async def run():
+        async with environment(monkeypatch, stream=False) as (client, factory, _):
+            async with factory() as session:
+                session.add(AgentRow(
+                    f_agent_id=extension.PROJECT_CHAT_AGENT_ID, f_name="Project", f_mode="chat",
+                    f_prompt_id="qa-prompt", f_tools=[{"type": "builtin", "provider": provider.name}],
+                    f_skills=[], f_status="published", f_create_user="admin", f_update_user="admin",
+                    f_create_time=1, f_update_time=1,
+                ))
+                await session.commit()
+
+            async def chat(session, agent, req, account_id, account_type, *, public):
+                assert public.kn_id is None and public.project_id == "project-1"
+                assert public.builtin_run.kn_id is None
+                assert public.builtin_run.project_id == "project-1"
+                calls.append(public.builtin_run.context.section)
+                await dao.touch_thread(session, req.thread_id, agent.agent_id, account_id)
+                public.answer.append("Project answer")
+
+                async def events():
+                    yield "event: done\ndata: {}\n\n"
+                return events()
+
+            monkeypatch.setattr(executions, "stream_chat", chat)
+            body = {**BODY, "agent_id": extension.PROJECT_CHAT_AGENT_ID,
+                    "context": {"project_id": "project-1"}, "turn_context": {"section": "sources"}}
+            first = await client.post(URL, json=body, headers=AUTH)
+            assert first.status_code == 200, first.text
+            meta = parse_sse(first.text)[0][1]
+            run_id = meta["run_id"]
+            assert (await client.get(f"{URL}/{run_id}", headers=AUTH)).json()["status"] == "succeeded"
+            replay = {**body, "context": {"project_id": "project-1", "kn_id": None, "canvas": None, "future": "ignored"}}
+            assert (await client.post(URL, json=replay, headers=AUTH)).status_code == 200
+            second = {**replay, "thread_id": meta["thread_id"], "client_request_id": "request-2",
+                      "turn_context": {"section": "tasks"}}
+            assert (await client.post(URL, json=second, headers=AUTH)).status_code == 200
+            assert (await client.post(URL, json={**second, "client_request_id": "cross-conversation",
+                "turn_context": {"section": "tasks", "conversation_id": "conversation-2"}}, headers=AUTH)).status_code == 409
+            assert calls == ["sources", "tasks"]
+            assert (await client.post(URL, json={**body, "context": {"kn_id": "network-1"}}, headers=AUTH)).status_code == 409
+            assert (await client.post(URL, json={**body, "context": {"project_id": "project-1", "kn_id": "network-1"}}, headers=AUTH)).status_code == 400
+            for options in ({"canvas": {"id": "c"}}, {"kn_version": "draft"}, {"draft_revision": 0}, {"workshop_task": {"task_id": "t"}}):
+                assert (await client.post(URL, json={**body, "context": {"project_id": "project-1", **options}}, headers=AUTH)).status_code == 400
+            thread = meta["thread_id"]
+            dropped = []
+            async def drop_checkpoints(thread_id):
+                dropped.append(thread_id)
+            from app.routers import threads as threads_router
+            monkeypatch.setattr(threads_router, "delete_thread_checkpoints", drop_checkpoints)
+            delete_url = "/api/bkn-agent/v1/projects/project-1/conversations/conversation-1/threads"
+            allowed.add("other")
+            assert (await client.delete("/api/bkn-agent/v1/projects/other/conversations/conversation-1/threads", headers=AUTH)).status_code == 204
+            assert (await client.delete(delete_url, headers={"Authorization": "Bearer other"})).status_code == 204
+            assert dropped == []
+            executions._thread_claims.add(thread)
+            assert (await client.delete(delete_url, headers=AUTH)).status_code == 409
+            executions._thread_claims.discard(thread)
+            assert (await client.delete(f"/api/bkn-agent/v1/threads/{thread}", headers={"x-account-id": "user-1", "x-account-type": "user"})).status_code == 404
+            assert (await client.delete(delete_url, headers=AUTH)).status_code == 204
+            assert (await client.delete(delete_url, headers=AUTH)).status_code == 204
+            assert dropped == [thread]
+            assert (await client.post(URL, json={**second, "client_request_id": "request-3"}, headers=AUTH)).status_code == 404
+            allowed.clear()
+            assert (await client.get(f"{URL}/{run_id}", headers=AUTH)).status_code == 403
+            assert (await client.post(f"{URL}/{run_id}/cancel", headers=AUTH)).status_code == 403
+            assert (await client.post(URL, json=body, headers=AUTH)).status_code == 403
+
+    try:
+        asyncio.run(run())
+    finally:
+        builtin_tools.unregister(provider.name)
+        extension.reset()
+
+
+def test_steps_that_wait_are_told_in_the_order_they_were_called():
+    from langgraph.types import Interrupt
+
+    public = PublicChat("run", None)
+    called = [{"name": "save", "args": {}, "id": id_} for id_ in ("b", "a")]
+    list(public.updates({"model": {"messages": [AIMessage("", id="m", tool_calls=called)]}}))
+    for id_ in ("a", "b"):
+        list(public.updates({"__interrupt__": (Interrupt(value={"item_id": id_}, id=f"i-{id_}"),)}))
+    assert [item.value["item_id"] for item in public.interrupts] == ["b", "a"]

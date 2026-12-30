@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -106,7 +108,7 @@ func (lim *localIndexManager) ValidateFilterCondition(condition interfaces.Filte
 	if err != nil {
 		return err
 	}
-	_, err = lim.lic.ConvertFilterCondition(condition, schema)
+	_, err = lim.lic.ConvertFilterCondition(condition, schema, nil)
 	return err
 }
 
@@ -127,7 +129,11 @@ func (lim *localIndexManager) ValidateFilterability(schema []*interfaces.Propert
 				main.Features = append(main.Features, feature)
 			}
 		}
-		mapping, err := buildFieldMappings([]*interfaces.Property{&main}, false)
+		prepared, err := prepareIndexProperties([]*interfaces.Property{&main})
+		var mapping map[string]any
+		if err == nil {
+			mapping, err = renderFieldMappings(prepared)
+		}
 		if err != nil {
 			var decimal *interfaces.DecimalIndexError
 			if errors.As(err, &decimal) {
@@ -151,16 +157,16 @@ func (lim *localIndexManager) GetIndexMeta(ctx context.Context, index *interface
 	return lim.lic.GetIndexMeta(ctx, index)
 }
 
-func (lim *localIndexManager) CreateIndex(ctx context.Context, indexName string, schema []*interfaces.Property, mappingMeta map[string]string) error {
-	properties, err := buildFieldMappings(schema, true)
+func (lim *localIndexManager) CreateIndex(ctx context.Context, indexName string, schema []*interfaces.Property, mappingMeta map[string]string, strictMapping bool) error {
+	properties, err := renderNewIndexMappings(schema)
 	if err != nil {
 		return err
 	}
-	return lim.lic.CreateIndex(ctx, indexName, properties, mappingMeta)
+	return lim.lic.CreateIndex(ctx, indexName, properties, mappingMeta, strictMapping)
 }
 
 func (lim *localIndexManager) UpdateIndex(ctx context.Context, indexName string, schema []*interfaces.Property) error {
-	properties, err := buildFieldMappings(schema, true)
+	properties, err := renderNewIndexMappings(schema)
 	if err != nil {
 		return err
 	}
@@ -261,14 +267,14 @@ func cloneIndexCapabilities(capabilities interfaces.IndexCapabilities) *interfac
 }
 
 func (lim *localIndexManager) ListDocuments(ctx context.Context, indexName string, res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-	if err := lim.validateQueryFields(res, params); err != nil {
-		return nil, err
-	}
-	queryResource, err := lim.resourceForQuery(res)
+	queryResource, request, err := lim.prepareIndexQuery(res, params)
 	if err != nil {
 		return nil, err
 	}
-	decimalConfig, err := decimalAggregateConfig(res, params)
+	if err := validateQueryFields(queryResource.SchemaDefinition, params); err != nil {
+		return nil, err
+	}
+	decimalConfig, err := decimalAggregateConfig(queryResource.SchemaDefinition, params)
 	if err != nil {
 		return nil, err
 	}
@@ -277,18 +283,15 @@ func (lim *localIndexManager) ListDocuments(ctx context.Context, indexName strin
 			if property.Name != params.Aggregation.Property {
 				continue
 			}
-			// 查询字段已是副本；补齐有效小数定义，供分组输出、HAVING 和排序使用，不修改资源属性。
-			attributes := make(map[string]any, len(property.Attributes)+2)
-			for key, value := range property.Attributes {
-				attributes[key] = value
+			// 分组和 HAVING 使用聚合结果的小数位数，整数 Decimal 的结果 scale 为零。
+			if scale, _ := common.NumberAsInt64(property.Attributes["scale"]); scale < 0 {
+				property.Attributes = maps.Clone(property.Attributes)
+				property.Attributes["scale"] = decimalConfig.Scale
 			}
-			attributes["precision"] = decimalConfig.Precision
-			attributes["scale"] = decimalConfig.Scale
-			property.Attributes = attributes
 			break
 		}
 	}
-	result, err := lim.lic.ExecuteQuery(ctx, indexName, queryResource, params)
+	result, err := lim.lic.ExecuteQuery(ctx, indexName, queryResource, request)
 	if err != nil {
 		return nil, err
 	}
@@ -303,18 +306,31 @@ func (lim *localIndexManager) ListDocuments(ctx context.Context, indexName strin
 
 func (lim *localIndexManager) OpenDocumentRead(ctx context.Context, indexName string, resource *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams, keepAlive time.Duration) (interfaces.QueryPageSession, error) {
-	if err := lim.validateQueryFields(resource, params); err != nil {
+	request := params
+	if resource != nil && params != nil &&
+		(resource.Category == interfaces.ResourceCategoryAPI || resource.Category == interfaces.ResourceCategoryLogicalView) &&
+		!cursorSortIncludesDocumentID(resource, params.Sort) {
+		copy := *params
+		copy.Sort = slices.Clone(params.Sort)
+		for _, field := range CursorPrimaryKeyFields(resource) {
+			if !slices.ContainsFunc(params.Sort, func(sort *interfaces.SortField) bool { return sort.Field == field }) {
+				copy.Sort = append(copy.Sort, &interfaces.SortField{Field: field, Direction: interfaces.ASC_DIRECTION})
+			}
+		}
+		request = &copy
+	}
+	queryResource, request, err := lim.prepareIndexQuery(resource, request)
+	if err != nil {
 		return nil, err
 	}
-	queryResource, err := lim.resourceForQuery(resource)
-	if err != nil {
+	if err := validateQueryFields(queryResource.SchemaDefinition, params); err != nil {
 		return nil, err
 	}
 	reader, ok := lim.lic.(interfaces.IndexReadSessionConnector)
 	if !ok {
 		return nil, fmt.Errorf("local index connector does not support snapshot pagination")
 	}
-	session, err := reader.OpenIndexRead(ctx, indexName, queryResource, params, keepAlive)
+	session, err := reader.OpenIndexRead(ctx, indexName, queryResource, request, keepAlive)
 	if err != nil {
 		return nil, err
 	}
@@ -351,11 +367,11 @@ func (lim *localIndexManager) DeleteDocuments(ctx context.Context, indexName str
 
 func (lim *localIndexManager) DeleteDocumentsByQuery(ctx context.Context, indexName string,
 	res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.DeleteByQueryResult, error) {
-	schema, err := lim.SchemaForQuery(res.SchemaDefinition)
+	queryResource, err := lim.resourceForQuery(res)
 	if err != nil {
 		return nil, err
 	}
-	return lim.lic.DeleteDocumentsByQuery(ctx, indexName, params, schema)
+	return lim.lic.DeleteDocumentsByQuery(ctx, indexName, params, queryResource.SchemaDefinition)
 }
 
 func (lim *localIndexManager) IndexDocuments(ctx context.Context, indexName string,
@@ -369,6 +385,14 @@ func (lim *localIndexManager) IndexDocuments(ctx context.Context, indexName stri
 // Managed documents and mappings are keyed by Property.Name; OriginalName only
 // belongs to source connectors and must not leak into local-index DSL.
 func (lim *localIndexManager) SchemaForQuery(schema []*interfaces.Property) ([]*interfaces.Property, error) {
+	prepared, err := prepareIndexProperties(schema)
+	if err != nil {
+		return nil, err
+	}
+	return lim.schemaForQuery(prepared)
+}
+
+func (lim *localIndexManager) schemaForQuery(schema []*interfaces.Property) ([]*interfaces.Property, error) {
 	mappings, err := queryFieldMappings(schema)
 	if err != nil {
 		return nil, err
@@ -380,15 +404,23 @@ func (lim *localIndexManager) SchemaForQuery(schema []*interfaces.Property) ([]*
 			continue
 		}
 		cloned := *property
-		cloned.OriginalName = property.Name
 		// 查询副本统一使用 LIM 映射的过滤能力，不继承源端开关。
 		mapping, _ := mappings[property.Name].(map[string]any)
-		filterable := lim.lic.IsFilterable(indexFieldMeta(property.Name, mapping))
-		cloned.Filterable = &filterable
-		// 查询使用索引的物理字符串语义，不继承源端大整数能力。
-		if cloned.Type == interfaces.DataType_LargeInteger {
-			cloned.Type = interfaces.DataType_String
+		field := indexFieldMeta(property.Name, mapping)
+		if field.Type == "keyword" {
+			// 精确匹配校验使用主字段实际生效的 ignore_above。
+			limit, hasLimit := field.Attributes["ignore_above"]
+			if _, hasSourceLimit := cloned.Attributes["ignore_above"]; hasLimit || hasSourceLimit {
+				cloned.Attributes = make(map[string]any, len(property.Attributes)+1)
+				maps.Copy(cloned.Attributes, property.Attributes)
+				delete(cloned.Attributes, "ignore_above")
+				if hasLimit {
+					cloned.Attributes["ignore_above"] = limit
+				}
+			}
 		}
+		filterable := lim.lic.IsFilterable(field)
+		cloned.Filterable = &filterable
 		result = append(result, &cloned)
 		seen[cloned.Name] = true
 	}
@@ -403,18 +435,18 @@ func (lim *localIndexManager) SchemaForQuery(schema []*interfaces.Property) ([]*
 			if seen[name] {
 				continue
 			}
-			fieldMeta := &interfaces.IndexFieldMeta{Name: name, Type: sub.Type, Attributes: sub.Attributes}
+			fieldMeta := &interfaces.IndexFieldMeta{
+				Name:       name,
+				Type:       sub.Type,
+				Attributes: sub.Attributes,
+			}
 			filterable := lim.lic.IsFilterable(fieldMeta)
 			result = append(result, &interfaces.Property{Name: name, OriginalName: name, OriginalType: sub.Type,
 				Type: lim.lic.MapType(sub.Type), Attributes: sub.Attributes, Filterable: &filterable})
 			seen[name] = true
 		}
 	}
-	generated, err := lim.GeneratedFields(schema)
-	if err != nil {
-		return nil, err
-	}
-	for _, property := range generated {
+	for _, property := range lim.generatedFields(schema, mappings) {
 		if !seen[property.Name] {
 			result = append(result, property)
 		}
@@ -427,19 +459,98 @@ func (lim *localIndexManager) resourceForQuery(resource *interfaces.Resource) (*
 	if resource == nil {
 		return nil, interfaces.NewConditionBuildError("resource is required for local index queries")
 	}
-	cloned := *resource
-	schema, err := lim.SchemaForQuery(resource.SchemaDefinition)
+	prepared, err := PrepareIndexSchema(resource)
 	if err != nil {
 		return nil, err
 	}
+	schema, err := lim.schemaForQuery(prepared)
+	if err != nil {
+		return nil, err
+	}
+	cloned := *resource
 	cloned.SchemaDefinition = schema
 
 	return &cloned, nil
 }
 
-// normalizeQueryJSONValues 保持外部数据源的 JSON 文本输出合同；Dataset 和聚合结果保持原值。
+// prepareIndexQuery 将结构化查询的字段引用绑定到该次投影得到的物理属性。
+func (lim *localIndexManager) prepareIndexQuery(resource *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) (*interfaces.Resource, *interfaces.ResourceDataQueryParams, error) {
+	var targets map[string]string
+	if resource != nil {
+		targets = indexKeywordTargets(params, resource.SchemaDefinition)
+	}
+	queryResource, err := lim.resourceForQuery(resource)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(targets) == 0 {
+		return queryResource, params, nil
+	}
+	projected := make(map[string]*interfaces.Property, len(queryResource.SchemaDefinition))
+	for _, property := range queryResource.SchemaDefinition {
+		projected[property.Name] = property
+	}
+	bindings := make(map[string]*interfaces.Property, len(targets))
+	for name, target := range targets {
+		bindings[name] = projected[target]
+	}
+	request := *params
+	request.IndexKeywordFields = bindings
+	return queryResource, &request, nil
+}
+
+// indexKeywordTargets 从源 schema 选择请求引用的 keyword 目标，沿用建索引时的子字段命名。
+func indexKeywordTargets(params *interfaces.ResourceDataQueryParams, schema []*interfaces.Property) map[string]string {
+	if params == nil {
+		return nil
+	}
+	references := make(map[string]struct{})
+	// 聚合排序引用结果列，只有文档排序需要绑定源字段。
+	if len(params.GroupBy) == 0 && params.Aggregation == nil && params.Having == nil {
+		for _, sort := range params.Sort {
+			if sort != nil {
+				references[sort.Field] = struct{}{}
+			}
+		}
+	}
+	for _, group := range params.GroupBy {
+		if group != nil {
+			references[group.Property] = struct{}{}
+		}
+	}
+	if params.Aggregation != nil {
+		references[params.Aggregation.Property] = struct{}{}
+	}
+	if len(references) == 0 {
+		return nil
+	}
+	targets := make(map[string]string, len(references))
+	for _, property := range schema {
+		if property == nil || !isQueryableFieldType(property.Type) {
+			continue
+		}
+		if _, referenced := references[property.Name]; !referenced {
+			continue
+		}
+		for _, feature := range property.Features {
+			if feature.FeatureType != interfaces.PropertyFeatureType_Keyword {
+				continue
+			}
+			target := property.Name
+			if property.Type == interfaces.DataType_Text {
+				target = indexSubfieldName(property.Name, feature.FeatureName, interfaces.LocalIndexKeywordSubfieldName)
+			}
+			targets[property.Name] = target
+			break
+		}
+	}
+	return targets
+}
+
+// normalizeQueryJSONValues 保持 JSON 文本输出契约。API、Dataset 和聚合结果保持原值。
 func normalizeQueryJSONValues(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams, result *interfaces.ResourceDataQueryResult) error {
-	if resource == nil || resource.Category == interfaces.ResourceCategoryDataset {
+	if resource == nil || resource.Category == interfaces.ResourceCategoryDataset || resource.Category == interfaces.ResourceCategoryAPI {
 		return nil
 	}
 	if params != nil && (params.Aggregation != nil || len(params.GroupBy) > 0 || params.Having != nil) {
@@ -465,19 +576,25 @@ func normalizeQueryJSONValues(resource *interfaces.Resource, params *interfaces.
 }
 
 // validateQueryFields 校验不经过条件构造器的排序和聚合字段，沿用字段不存在的错误口径。
-func (lim *localIndexManager) validateQueryFields(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) error {
-	if resource == nil || params == nil {
+func validateQueryFields(schema []*interfaces.Property, params *interfaces.ResourceDataQueryParams) error {
+	if params == nil {
 		return nil
 	}
 	alias := params.AggregateOutputAlias()
 	fields := make([]string, 0, len(params.Sort)+len(params.GroupBy)+1)
 	for _, sort := range params.Sort {
 		if sort != nil {
-			if params.Aggregation == nil && len(params.GroupBy) == 0 && (sort.Field == "_score" || sort.Field == "_id") {
+			if params.Aggregation == nil && len(params.GroupBy) == 0 && params.Having == nil && (sort.Field == interfaces.FieldScore || sort.Field == interfaces.FieldID) {
 				continue
 			}
 			// 聚合结果别名不是源字段，不能按源字段类型拒绝排序。
 			if alias != "" && (sort.Field == alias || sort.Field == "__value") {
+				continue
+			}
+			// 分组的结果别名由连接器用于排序，实际分组字段在下方校验。
+			if slices.ContainsFunc(params.GroupBy, func(group *interfaces.GroupByItem) bool {
+				return group != nil && group.ResultAlias != "" && group.ResultAlias == sort.Field
+			}) {
 				continue
 			}
 			fields = append(fields, sort.Field)
@@ -491,11 +608,7 @@ func (lim *localIndexManager) validateQueryFields(resource *interfaces.Resource,
 			fields = append(fields, group.Property)
 		}
 	}
-	queryFields := make(map[string]struct{}, len(resource.SchemaDefinition))
-	schema, err := lim.SchemaForQuery(resource.SchemaDefinition)
-	if err != nil {
-		return err
-	}
+	queryFields := make(map[string]struct{}, len(schema))
 	for _, property := range schema {
 		queryFields[property.Name] = struct{}{}
 	}

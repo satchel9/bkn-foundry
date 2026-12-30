@@ -21,7 +21,6 @@ import (
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/table"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 )
 
@@ -29,31 +28,31 @@ import (
 // configuration without reading Catalog, connector, Model Factory, or other
 // external state. Only decimal precision/scale are read from SourceMetadata;
 // other source metadata and display-only metadata are excluded.
-func BuildIndexConfigContract(resource *interfaces.Resource) (interfaces.IndexConfigContract, error) {
-	if resource == nil {
+func BuildIndexConfigContract(res *interfaces.Resource) (interfaces.IndexConfigContract, error) {
+	if res == nil {
 		return interfaces.IndexConfigContract{}, fmt.Errorf("build index config contract: resource is required")
 	}
 
 	contract := interfaces.IndexConfigContract{
 		PrimaryKeyFields:  make([]string, 0),
 		IncrementalFields: make([]string, 0),
-		Fields:            make([]interfaces.IndexConfigFieldContract, 0, len(resource.SchemaDefinition)),
+		Fields:            make([]interfaces.IndexConfigFieldContract, 0, len(res.SchemaDefinition)),
 	}
 	defaultEmbeddingModel := ""
 	defaultFulltextAnalyzer := ""
-	if resource.IndexConfig != nil {
-		contract.PrimaryKeyFields = append(contract.PrimaryKeyFields, resource.IndexConfig.PrimaryKeyFields...)
-		contract.IncrementalFields = append(contract.IncrementalFields, resource.IndexConfig.IncrementalFields...)
-		defaultEmbeddingModel = strings.TrimSpace(resource.IndexConfig.DefaultEmbeddingModel)
-		defaultFulltextAnalyzer = strings.TrimSpace(resource.IndexConfig.DefaultFulltextAnalyzer)
+	if res.IndexConfig != nil {
+		contract.PrimaryKeyFields = append(contract.PrimaryKeyFields, res.IndexConfig.PrimaryKeyFields...)
+		contract.IncrementalFields = append(contract.IncrementalFields, res.IndexConfig.IncrementalFields...)
+		defaultEmbeddingModel = strings.TrimSpace(res.IndexConfig.DefaultEmbeddingModel)
+		defaultFulltextAnalyzer = strings.TrimSpace(res.IndexConfig.DefaultFulltextAnalyzer)
 	}
 
-	columns, err := table.ColumnMetadata(resource)
+	columns, err := local_index.TableColumnMetadata(res)
 	if err != nil {
 		return interfaces.IndexConfigContract{}, err
 	}
-	seenFields := make(map[string]struct{}, len(resource.SchemaDefinition))
-	for _, property := range resource.SchemaDefinition {
+	seenFields := make(map[string]struct{}, len(res.SchemaDefinition))
+	for _, property := range res.SchemaDefinition {
 		if property == nil || property.Name == "" {
 			return interfaces.IndexConfigContract{}, fmt.Errorf("build index config contract: resource schema contains an invalid property")
 		}
@@ -71,13 +70,26 @@ func BuildIndexConfigContract(resource *interfaces.Resource) (interfaces.IndexCo
 		}
 		if property.Type == interfaces.DataType_Decimal {
 			var err error
-			field.Decimal, err = local_index.DecimalIndexConfig(property, columns[property.OriginalName])
+			field.Decimal, err = local_index.ResolveDecimalIndexConfig(property, columns[property.OriginalName])
 			if err != nil {
 				return interfaces.IndexConfigContract{}, err
 			}
 		}
 		seenFeatureTypes := make(map[string]struct{}, len(property.Features))
+		seenFeatureNames := make(map[string]struct{}, len(property.Features))
 		for _, feature := range property.Features {
+			if res.Category == interfaces.ResourceCategoryIndex {
+				if feature.FeatureName != "" {
+					if _, exists := seenFeatureNames[feature.FeatureName]; exists {
+						return interfaces.IndexConfigContract{}, fmt.Errorf("build index config contract: property %q has more than one feature named %q", property.Name, feature.FeatureName)
+					}
+					seenFeatureNames[feature.FeatureName] = struct{}{}
+				}
+				// 源端子字段属于外部 mapping，不计入托管索引契约。
+				if isNativeTextFeature(feature) {
+					continue
+				}
+			}
 			if feature.FeatureType == "" {
 				return interfaces.IndexConfigContract{}, fmt.Errorf("build index config contract: property %q contains a feature without type", property.Name)
 			}
@@ -202,20 +214,26 @@ func effectiveBuildTaskFeatureConfig(feature interfaces.IndexConfigFeatureContra
 
 // SnapshotBuildTaskIndexConfigFields copies normalized index configuration
 // contract fields into the build task configuration snapshot.
-func SnapshotBuildTaskIndexConfigFields(resource *interfaces.Resource) ([]interfaces.IndexConfigFieldContract, error) {
-	contract, err := BuildIndexConfigContract(resource)
+func SnapshotBuildTaskIndexConfigFields(res *interfaces.Resource) ([]interfaces.IndexConfigFieldContract, error) {
+	contract, err := SnapshotBuildTaskIndexConfig(res)
+	return contract.Fields, err
+}
+
+// SnapshotBuildTaskIndexConfig validates the mapping before a task is created.
+func SnapshotBuildTaskIndexConfig(res *interfaces.Resource) (interfaces.IndexConfigContract, error) {
+	contract, err := BuildIndexConfigContract(res)
 	if err != nil {
-		return nil, err
+		return interfaces.IndexConfigContract{}, err
 	}
 	for _, field := range contract.Fields {
 		if field.Decimal != nil {
 			if err := local_index.ValidateDecimalIndexConfig(field.Name, field.Decimal); err != nil {
-				return nil, err
+				return interfaces.IndexConfigContract{}, err
 			}
 		}
 	}
 
-	return cloneIndexConfigContract(contract).Fields, nil
+	return contract, nil
 }
 
 func cloneIndexConfigContract(contract interfaces.IndexConfigContract) interfaces.IndexConfigContract {
@@ -333,8 +351,8 @@ func IndexConfigFingerprint(config interfaces.IndexConfigContract) (string, erro
 
 // ResourceIndexConfigFingerprint builds and fingerprints a Resource's current
 // effective index configuration.
-func ResourceIndexConfigFingerprint(resource *interfaces.Resource) (string, error) {
-	contract, err := BuildIndexConfigContract(resource)
+func ResourceIndexConfigFingerprint(res *interfaces.Resource) (string, error) {
+	contract, err := BuildIndexConfigContract(res)
 	if err != nil {
 		return "", err
 	}

@@ -15,13 +15,14 @@ from app.core import builtin_tools, context_loader
 from app.core.checkpoint import open_checkpointer
 from app.core.first_call_thinking import FirstCallThinking
 from app.core.llm import build_chat_model, current_thinking_mode
-from app.core.structured import StructuredOutputError, structured_extract_with_path
+from app.core.structured import structured_extract_with_path
 from app.core.prompt import resolve_prompt
 from app.core.agent_settings import instruction_block, shared_limits
 from app.core.context_budget import context_middleware
 from app.core.tool_budget import budget_instruction, budget_middleware
-from app.core.public_chat import PublicChat, classify_failure
+from app.core.public_chat import NoAnswer, PublicChat
 from app.extension import load_skills
+from app.core.turn_messages import is_user_message
 from app.core.tools import apply_tool_call_cap, instrument_tool_calls, load_tools
 from app.commons.i18n import build_error_content
 from app.errors import err, not_found
@@ -38,6 +39,10 @@ from app.models import AgentOut, ChatRequest, ThreadMessage
 logger = logging.getLogger("bkn-agent.chat")
 
 _busy_threads: set[str] = set()
+
+# Kept from an answer's rewrite for the evidence and Context Loader calls that
+# run before done, inside the same overall timeout.
+_AFTER_REVIEW_S = 10.0
 
 
 def _sse(event: str, data: dict) -> str:
@@ -93,14 +98,29 @@ async def stream_chat(
         system_prompt, prompt_source, prompt_version = await resolve_prompt(
             session, agent, account_id, req.prompt_override, req.prompt_vars, **prompt_options
         )
+        # Ends the read: the session would keep its pooled connection for the whole stream.
+        await session.commit()
         if system_extension:
             system_prompt += "\n\n" + system_extension
         if public:
             public.prompt_version = prompt_version
+            if public.project_id is not None:
+                system_prompt += (
+                    f"\nThe selected project is {public.project_id}. "
+                    "Tools may only access this project. "
+                )
+            elif public.kn_id is None:
+                # No network to hold a tool to, so only tools built here may load.
+                if any(ref.get("type") != "builtin" for ref in agent.tools) or agent.skills:
+                    raise err(409, "BknAgent.Execution.Unsupported")
+                system_prompt += "\n"
+            else:
+                system_prompt += (
+                    f"\nThe selected knowledge network is {public.kn_id}. "
+                    "Tools may only access this network. "
+                )
             system_prompt += (
-                f"\nThe selected knowledge network is {public.kn_id}. "
-                "Tools may only access this network. Do not claim a tool "
-                "succeeded when it returned an error."
+                "Do not claim a tool succeeded when it returned an error."
             ) + instruction_block(public.instructions)
         skill_ids = list(dict.fromkeys([*agent.skills, *req.skills]))
         system_prompt += await load_skills(skill_ids, account_id, account_type)
@@ -156,7 +176,7 @@ async def stream_chat(
             skill_ids=skill_ids,
         )
         if public:
-            tools = public.guard_tools(tools)
+            tools = [*public.guard_tools(tools), *public.extra_tools]
             # What the run's built-in tools are about, e.g. the network schema.
             extra = await builtin_tools.instructions()
             if extra:
@@ -173,6 +193,8 @@ async def stream_chat(
             if limits and limits.timeout_s
             else config.DEFAULT_TIMEOUT_S
         )
+        if public:
+            max_turns, timeout_s = public.turns_left(max_turns), public.time_left(timeout_s)
         max_out = limits.max_output_tokens if limits else None
         model = build_chat_model(agent.model, max_output_tokens=max_out)
         # Under `first` the model above thinks not; this one takes each question's first call.
@@ -184,6 +206,8 @@ async def stream_chat(
         max_tool_calls = limits.max_tool_calls if limits else None
         tool_calls_left: dict = {}
         tools = apply_tool_call_cap(tools, max_tool_calls, account_id, account_type, tool_calls_left)
+        if public:
+            public.cap_calls(max_tool_calls, tool_calls_left)
         system_prompt += budget_instruction(max_tool_calls)
     except BaseException:
         _busy_threads.discard(thread_id)  # A failed setup must release the claim, or the thread answers 409 forever
@@ -231,6 +255,13 @@ async def stream_chat(
             interaction_id=cl_session.interaction_id if cl_session else None,
             owner=cl_session.owner if cl_session else None,
         )
+
+        def token(content: str) -> str:
+            """A public token event, its text also kept as part of the reply."""
+            answer_parts.append(content)
+            public.answer.append(content)
+            return public.event("token", {"content": content})
+
         try:
             await evidence.submit_interaction_started(account_id, account_type)
             yield _sse("meta", {"thread_id": thread_id, "agent_id": agent.agent_id})
@@ -243,17 +274,22 @@ async def stream_chat(
                         checkpointer=checkpointer,
                         # Legacy callers keep the unbounded history they had.
                         middleware=[
+                            *(public.middleware if public else ()),
                             *first_thinking,
                             *(
                                 context_middleware(
                                     shared_limits(agent),
                                     build_chat_model(
-                                        agent.model, streaming=False, max_output_tokens=max_out
+                                        public.summary_model or agent.model,
+                                        streaming=False,
+                                        max_output_tokens=max_out,
                                     ),
+                                    public.append_only_after,
                                 )
                                 if public
                                 else ()
                             ),
+                            *(public.inner_middleware if public else ()),
                             *budget_middleware(max_tool_calls, tool_calls_left),
                         ],
                     )
@@ -265,15 +301,10 @@ async def stream_chat(
                         "recursion_limit": max_turns * 3 + 2 if public else max_turns * 2 + 1,
                     }
                     try:
-                        async with asyncio.timeout(timeout_s):
-                            turn_messages = [("user", req.message)]
+                        async with asyncio.timeout(timeout_s) as run_deadline:
+                            graph_input = {"messages": [("user", req.message)]}
                             if public:
-                                state = await graph.aget_state(cfg)
-                                history = state.values.get("messages", [])
-                                # Earlier questions' replies and tool calls come
-                                # back in summarization's update; not this run's.
-                                public.remember(history)
-                                turn_messages = public.interrupted_messages(history) + turn_messages
+                                graph_input = public.begin(await graph.aget_state(cfg), req.message)
                             out_of_steps = False
                             # The public surface keeps part of the time budget to
                             # close the turn with an answer; legacy callers never
@@ -284,13 +315,25 @@ async def stream_chat(
                             try:
                                 async with loop_deadline:
                                     async for item in graph.astream(
-                                        {"messages": turn_messages},
+                                        graph_input,
                                         cfg,
                                         stream_mode=["messages", "updates"] if public else "messages",
+                                        # The thread is one blob of every message; saving it at
+                                        # each step wrote it again per model and tool call. Saved
+                                        # once on the way out, also when the deadline, the step
+                                        # limit, an error or the cancel endpoint stops the loop.
+                                        # A client disconnect cancels again while that save runs,
+                                        # and a process that dies mid-turn never reaches it: such
+                                        # a turn is not saved, except where the run asks for it.
+                                        durability="async" if public and public.saves_each_step else "exit",
                                     ):
                                         if public:
                                             mode, payload = item
                                             if mode == "updates":
+                                                # The reply is complete: its held end goes
+                                                # out before the events of its tool calls.
+                                                if content := public.end_streaming():
+                                                    yield token(content)
                                                 for event in public.updates(payload):
                                                     yield event
                                                 continue
@@ -310,13 +353,12 @@ async def stream_chat(
                                                 if event := public.reasoning(thinking):
                                                     yield event
                                         if isinstance(chunk, AIMessageChunk) or (public and isinstance(chunk, AIMessage)):
-                                            content = public.text(chunk.content) if public else chunk.content
+                                            content = public.shown(chunk.id, public.text(chunk.content)) if public else chunk.content
                                             if content:
-                                                answer_parts.append(content if isinstance(content, str) else str(content))
                                                 if public:
-                                                    public.answer.append(content)
-                                                    yield public.event("token", {"content": content})
+                                                    yield token(content)
                                                 else:
+                                                    answer_parts.append(content if isinstance(content, str) else str(content))
                                                     yield _sse("token", {"content": content})
                                             for tc in getattr(chunk, "tool_call_chunks", []) or []:
                                                 if tc.get("name"):
@@ -338,6 +380,17 @@ async def stream_chat(
                                 if not (public and loop_deadline.expired()):
                                     raise
                                 out_of_steps = True
+                            # A loop cut off mid-reply leaves its held end here.
+                            if public and (content := public.end_streaming()):
+                                yield token(content)
+                            if public and public.interrupts and not out_of_steps:
+                                # The graph saved where it stopped. Whoever started
+                                # the run stores the pause and says what it waits for.
+                                _failure_reason = "this turn is paused and waits for the user"
+                                yield _sse("paused", {"thread_id": thread_id})
+                                return
+                            if public:
+                                public.out_of_steps = out_of_steps
                             if public and (out_of_steps or not public.final):
                                 # The closing call only words what was found, in
                                 # the time the loop left it: thinking first could
@@ -349,9 +402,28 @@ async def stream_chat(
                                 async for content in public.finalize(
                                     graph, cfg, closing_model, system_prompt, shared_limits(agent)
                                 ):
-                                    answer_parts.append(content)
-                                    public.answer.append(content)
-                                    yield public.event("token", {"content": content})
+                                    yield token(content)
+                                # A structured run reads its result from the history.
+                                if not public.final and not req.response_format:
+                                    raise NoAnswer()
+                            if public and not req.response_format:
+                                # A built-in provider may check the answer against
+                                # what the run found; a figure that disagrees has it
+                                # rewritten once, in the time left after what still
+                                # has to run before done.
+                                await public.review(
+                                    graph,
+                                    cfg,
+                                    lambda: build_chat_model(
+                                        agent.model, max_output_tokens=max_out, thinking="disabled"
+                                    ),
+                                    system_prompt,
+                                    shared_limits(agent),
+                                    req.message,
+                                    run_deadline.when()
+                                    - asyncio.get_running_loop().time()
+                                    - _AFTER_REVIEW_S,
+                                )
                             if public:
                                 # Evidence and the lifecycle receipt record the
                                 # answer, not the narration streamed before tools.
@@ -359,7 +431,11 @@ async def stream_chat(
                             if req.response_format:
                                 # Extract the structure separately after the tool loop (native first,
                                 # then the prompt fallback), under the same timeout.
-                                state = await graph.aget_state(cfg)
+                                messages = (
+                                    await public.thread_messages(graph, cfg)
+                                    if public
+                                    else (await graph.aget_state(cfg)).values["messages"]
+                                )
                                 struct_model = build_chat_model(
                                     agent.model,
                                     streaming=False,
@@ -370,7 +446,7 @@ async def stream_chat(
                                     validation_path,
                                 ) = await structured_extract_with_path(
                                     struct_model,
-                                    state.values["messages"],
+                                    messages,
                                     req.response_format,
                                     system_prompt,
                                 )
@@ -432,11 +508,7 @@ async def stream_chat(
                     except Exception as e:  # Errors must be sent explicitly onto the stream, never swallowed
                         if public:
                             logger.exception("public execution %s failed", public.run_id)
-                            code, upstream = (
-                                ("BknAgent.MetricDesign.ProposalInvalid", None)
-                                if system_extension and isinstance(e, StructuredOutputError)
-                                else classify_failure(e)
-                            )
+                            code, upstream = public.failure(e)
                             yield _sse("error", {**_stream_error(code), "upstream": upstream})
                         else:
                             yield _sse("error", _stream_error("BknAgent.Chat.Failed", detail=str(e)))
@@ -595,15 +667,33 @@ async def read_thread_messages(thread_id: str) -> list[ThreadMessage]:
     out: list[ThreadMessage] = []
     for m in tup.checkpoint.get("channel_values", {}).get("messages", []):
         if isinstance(m, HumanMessage):
-            out.append(ThreadMessage(role="user", content=_text(m.content)))
+            # The summary of earlier turns is written by the model, not said by the user.
+            if not is_user_message(m) or m.additional_kwargs.get("lc_source") == "summarization":
+                continue
+            out.append(
+                ThreadMessage(
+                    role="user",
+                    content=_text(m.content),
+                    run_id=m.response_metadata.get("run_id"),
+                    files=m.response_metadata.get("files") or [],
+                )
+            )
         elif isinstance(m, AIMessage):
             out.append(
                 ThreadMessage(
                     role="assistant",
                     content=_text(m.content),
-                    tool_calls=[tc["name"] for tc in (m.tool_calls or [])],
+                    tool_calls=[tc["name"] for tc in m.tool_calls],
+                    tool_call_ids=[tc["id"] or "" for tc in m.tool_calls],
                 )
             )
         elif isinstance(m, ToolMessage):
-            out.append(ThreadMessage(role="tool", content=_text(m.content)))
+            out.append(
+                ThreadMessage(
+                    role="tool",
+                    content=_text(m.content),
+                    tool_call_ids=[m.tool_call_id],
+                    is_error=m.status == "error",
+                )
+            )
     return out

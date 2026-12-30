@@ -42,6 +42,18 @@ func (e *QueryExecutionBudgetError) Error() string {
 }
 func (e *QueryExecutionBudgetError) Unwrap() error { return e.Cause }
 
+// ResourceQueryabilityError describes a resource state that prevents querying.
+type ResourceQueryabilityError struct {
+	MetadataUnavailable bool
+	detail              string
+}
+
+func NewResourceQueryabilityError(detail string, metadataUnavailable bool) *ResourceQueryabilityError {
+	return &ResourceQueryabilityError{MetadataUnavailable: metadataUnavailable, detail: detail}
+}
+
+func (e *ResourceQueryabilityError) Error() string { return e.detail }
+
 // SourceReadForbiddenError reports that a source account cannot read a resource.
 // Connectors return this error so callers can choose the appropriate response.
 type SourceReadForbiddenError struct{ Cause error }
@@ -188,6 +200,24 @@ func NewConditionBuildError(format string, args ...any) *ConditionBuildError {
 
 func (e *ConditionBuildError) Error() string { return e.Reason }
 func (e *ConditionBuildError) Unwrap() error { return e.Cause }
+
+const TemporalFormatErrorReason = "invalid_temporal_format"
+
+// TemporalFormatError reports an unsupported date or time format or precision.
+type TemporalFormatError struct {
+	*ConditionBuildError
+}
+
+func NewTemporalFormatError(maxFractionalDigits int) *TemporalFormatError {
+	return &TemporalFormatError{
+		ConditionBuildError: NewConditionBuildError(
+			"date and time comparisons accept YYYY-MM-DD, YYYY-MM-DDTHH:mm:ss[.fraction][offset], or HH:mm:ss[.fraction] according to the comparison type, with at most %d fractional digits. Structured date filters also accept integer Unix epoch milliseconds", maxFractionalDigits,
+		),
+	}
+}
+
+func (e *TemporalFormatError) Error() string { return e.ConditionBuildError.Error() }
+func (e *TemporalFormatError) Unwrap() error { return e.ConditionBuildError }
 
 // TemporalRangeError 表示相对时间条件生成了当前索引字段无法表示的边界。
 type TemporalRangeError struct {

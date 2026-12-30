@@ -19,6 +19,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	sb "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/sqlbuilder"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/testutil"
 )
 
 // testFieldsMap provides properties for filter-conversion tests.
@@ -194,6 +195,16 @@ func TestPostgresqlConnectorConvertFilterCondition(t *testing.T) {
 			assert.Equal(t, value, cfg.Value)
 		}
 	})
+	t.Run("negative-scale decimal cursors bind exact signed integer arguments", func(t *testing.T) {
+		const cursor int64 = 36028797018964100
+		field := &interfaces.Property{Name: "id", Type: interfaces.DataType_Decimal, OriginalType: "numeric(18,-2)"}
+		cfg := &interfaces.FilterCondCfg{Field: field.Name, Operation: filter_condition.OperationGt, Value: cursor}
+		cond, err := filter_condition.NewFilterCondition(t.Context(), cfg, map[string]*interfaces.Property{field.Name: field})
+		require.NoError(t, err)
+		query, args := toSQL(t, &PostgresqlConnector{}, cond)
+		assert.Equal(t, `("id" > CAST($1 AS BIGINT))`, query)
+		assert.Equal(t, []any{cursor}, args)
+	})
 
 	t.Run("conditions compose directly into the shared Builder", func(t *testing.T) {
 		cond := mustNewCond(t, "age", ">=", 18)
@@ -273,7 +284,7 @@ func TestPostgresqlConnectorConvertFilterConditionPrefix(t *testing.T) {
 			Cfg:    &interfaces.FilterCondCfg{ValueFrom: interfaces.ValueFrom_Const},
 			Lfield: field, Value: "ali",
 		}
-		expr, err := (&PostgresqlConnector{}).ConvertFilterConditionPrefix(cond)
+		expr, err := (&PostgresqlConnector{}).convertFilterConditionPrefix(cond)
 		require.NoError(t, err)
 		sql, args, err := renderFilterSQL(expr)
 		require.NoError(t, err)
@@ -303,17 +314,23 @@ func TestConvertGteKeepsNonDateFieldAsParameter(t *testing.T) {
 }
 
 func TestConvertDateGteBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	t.Run("binds normalized datetime for datetime field", func(t *testing.T) {
 		c := &PostgresqlConnector{}
 		cond := mustNewCond(t, "created_at", ">=", json.Number("1710000000000"))
 		sql, args := toSQL(t, c, cond)
 
 		assert.Equal(t, `("created_at" >= CAST($1 AS TIMESTAMP))`, sql)
-		assert.Equal(t, []interface{}{time.UnixMilli(1710000000000).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2024-03-09T16:00:00")}, args)
 	})
 }
 
 func TestConvertDateEqualityBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	c := &PostgresqlConnector{}
 
 	t.Run("binds normalized datetime for equal", func(t *testing.T) {
@@ -321,7 +338,7 @@ func TestConvertDateEqualityBindsNormalizedDatetime(t *testing.T) {
 		sql, args := toSQL(t, c, cond)
 
 		assert.Equal(t, `("created_at" = CAST($1 AS TIMESTAMP))`, sql)
-		assert.Equal(t, []interface{}{time.UnixMilli(1785295334428).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-07-29T03:22:14.428")}, args)
 	})
 
 	t.Run("binds normalized datetime for not equal", func(t *testing.T) {
@@ -329,11 +346,14 @@ func TestConvertDateEqualityBindsNormalizedDatetime(t *testing.T) {
 		sql, args := toSQL(t, c, cond)
 
 		assert.Equal(t, `("created_at" <> CAST($1 AS TIMESTAMP))`, sql)
-		assert.Equal(t, []interface{}{time.UnixMilli(1785295334428).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-07-29T03:22:14.428")}, args)
 	})
 }
 
 func TestConvertDateSetMembershipBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	c := &PostgresqlConnector{}
 	values := []any{1785295334428, 1785381734428}
 
@@ -342,7 +362,7 @@ func TestConvertDateSetMembershipBindsNormalizedDatetime(t *testing.T) {
 		sql, args := toSQL(t, c, cond)
 
 		assert.Equal(t, `("created_at" IN (CAST($1 AS TIMESTAMP), CAST($2 AS TIMESTAMP)))`, sql)
-		assert.Equal(t, []interface{}{time.UnixMilli(1785295334428).UTC(), time.UnixMilli(1785381734428).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-07-29T03:22:14.428"), mustCalendarTime(t, "2026-07-30T03:22:14.428")}, args)
 	})
 
 	t.Run("binds normalized datetime for not in", func(t *testing.T) {
@@ -350,12 +370,15 @@ func TestConvertDateSetMembershipBindsNormalizedDatetime(t *testing.T) {
 		sql, args := toSQL(t, c, cond)
 
 		assert.Equal(t, `("created_at" NOT IN (CAST($1 AS TIMESTAMP), CAST($2 AS TIMESTAMP)))`, sql)
-		assert.Equal(t, []interface{}{time.UnixMilli(1785295334428).UTC(), time.UnixMilli(1785381734428).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-07-29T03:22:14.428"), mustCalendarTime(t, "2026-07-30T03:22:14.428")}, args)
 	})
 }
 
-func TestSQLComparisonUsesSessionTimezoneForTimestampWithoutTimezone(t *testing.T) {
-	for _, originalType := range []string{"timestamp", "timestamp without time zone"} {
+func TestSQLComparisonUsesServiceTimezoneForAllTimestampTypes(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "Asia/Shanghai") {
+		return
+	}
+	for _, originalType := range []string{"timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone"} {
 		t.Run(originalType, func(t *testing.T) {
 			field := &interfaces.Property{
 				OriginalName: "created_at",
@@ -363,28 +386,81 @@ func TestSQLComparisonUsesSessionTimezoneForTimestampWithoutTimezone(t *testing.
 				Type:         interfaces.DataType_Timestamp,
 			}
 
-			expr, err := sqlComparison(field, nil, float64(1785295334428), ">=")
-			require.NoError(t, err)
-			sql, args, err := renderFilterSQL(expr)
-			require.NoError(t, err)
-			assert.Equal(t, "(\"created_at\" >= CAST(TO_TIMESTAMP(CAST((CAST(CAST($1 AS BIGINT) AS NUMERIC) / CAST(CAST(1000 AS BIGINT) AS NUMERIC)) AS DOUBLE PRECISION)) AS TIMESTAMP))", sql)
-			assert.Equal(t, []any{int64(1785295334428)}, args)
+			for _, tc := range []struct {
+				value any
+				want  string
+			}{
+				{float64(1785295334428), "2026-07-29T11:22:14.428"},
+				{"2026-07-29T03:22:14.428Z", "2026-07-29T11:22:14.428"},
+				{"2026-07-29T07:22:14.428+04:00", "2026-07-29T11:22:14.428"},
+				{"2026-07-29T03:22:14.123456780Z", "2026-07-29T11:22:14.123456780"},
+			} {
+				expr, err := sqlComparison(field, nil, tc.value, ">=")
+				require.NoError(t, err)
+				sql, args, err := renderFilterSQL(expr)
+				require.NoError(t, err)
+				wantSQL := `("created_at" >= CAST($1 AS TIMESTAMP))`
+				if originalType == "timestamptz" || originalType == "timestamp with time zone" {
+					wantSQL = `("created_at" >= $1)`
+				}
+				assert.Equal(t, wantSQL, sql)
+				assert.Equal(t, []any{mustCalendarTime(t, tc.want)}, args, "input: %v", tc.value)
+			}
 		})
 	}
 }
 
-func TestPostgresqlDateExpressionsKeepCursorTimestampsNative(t *testing.T) {
+func TestPostgresqlZonedTimestampBindsAnInstant(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "Asia/Shanghai") {
+		return
+	}
+	connector := &PostgresqlConnector{}
+	field := &interfaces.Property{Name: "observed", OriginalType: "timestamp(6) with time zone", Type: interfaces.DataType_Timestamp}
+	at := mustCalendarTime(t, "2026-08-13T09:00:00.123456")
+	for _, operation := range []struct{ filter, sql string }{
+		{filter_condition.OperationEqual, "="}, {filter_condition.OperationGt, ">"},
+	} {
+		cfg := &interfaces.FilterCondCfg{Field: field.Name, Operation: operation.filter, Value: at}
+		condition, err := filter_condition.NewFilterCondition(t.Context(), cfg, map[string]*interfaces.Property{field.Name: field})
+		require.NoError(t, err)
+		query, args := toSQL(t, connector, condition)
+		assert.Equal(t, `("observed" `+operation.sql+` $1)`, query)
+		assert.Equal(t, []any{at}, args)
+	}
+}
+
+func TestPostgresqlDateComparisonRejectsRelativeLiteral(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "Asia/Shanghai") {
+		return
+	}
+	fields := testFieldsMap()
+	fields["created_at"].OriginalType = "timestamp without time zone"
+	_, err := filter_condition.NewFilterCondition(t.Context(), &interfaces.FilterCondCfg{
+		Field: "created_at", Operation: "<=", Value: " Now ",
+	}, fields)
+	require.ErrorAs(t, err, new(*interfaces.TemporalFormatError))
+
+	fields["created_at"].OriginalType = "timestamptz"
+	_, err = filter_condition.NewFilterCondition(t.Context(), &interfaces.FilterCondCfg{
+		Field: "created_at", Operation: "in", Value: []any{"now"},
+	}, fields)
+	require.ErrorAs(t, err, new(*interfaces.TemporalFormatError))
+}
+
+func TestPostgresqlDateExpressionsBindCursorTimestampsInServiceTimezone(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "Asia/Shanghai") {
+		return
+	}
 	wantMillis := int64(1785295334428)
 	wantTime := time.UnixMilli(wantMillis).UTC()
 
 	tests := []struct {
 		originalType string
 		fieldType    string
-		wantSQL      string
 	}{
-		{originalType: "timestamp", fieldType: interfaces.DataType_Timestamp, wantSQL: `("created_at" > CAST($1 AS TIMESTAMP))`},
-		{originalType: "date", fieldType: interfaces.DataType_Date, wantSQL: `("created_at" > CAST($1 AS DATE))`},
-		{originalType: "timestamptz", fieldType: interfaces.DataType_Timestamp, wantSQL: `("created_at" > $1)`},
+		{originalType: "timestamp", fieldType: interfaces.DataType_Timestamp},
+		{originalType: "date", fieldType: interfaces.DataType_Date},
+		{originalType: "timestamptz", fieldType: interfaces.DataType_Timestamp},
 	}
 	for _, test := range tests {
 		field := &interfaces.Property{
@@ -399,23 +475,40 @@ func TestPostgresqlDateExpressionsKeepCursorTimestampsNative(t *testing.T) {
 		} {
 			t.Run(test.originalType+"/"+name, func(t *testing.T) {
 				expr, err := sqlComparison(field, nil, value, ">")
-				if test.fieldType == interfaces.DataType_Date && name == "RFC3339" {
-					require.ErrorContains(t, err, "invalid date value")
-					assert.Nil(t, expr)
-					return
-				}
 				require.NoError(t, err)
 				sql, args, err := renderFilterSQL(expr)
 				require.NoError(t, err)
-				assert.Equal(t, test.wantSQL, sql)
-				if test.fieldType == interfaces.DataType_Date {
-					assert.Equal(t, []any{wantTime.Format(time.DateOnly)}, args)
-				} else {
-					assert.Equal(t, []interface{}{wantTime}, args)
+				wantSQL := `("created_at" > CAST($1 AS TIMESTAMP))`
+				if test.originalType == "timestamptz" {
+					wantSQL = `("created_at" > $1)`
 				}
+				assert.Equal(t, wantSQL, sql)
+				assert.Equal(t, []any{mustCalendarTime(t, "2026-07-29T11:22:14.428")}, args)
 			})
 		}
 	}
+
+	t.Run("driver values without a zone preserve their cursor clock", func(t *testing.T) {
+		for _, tc := range []struct {
+			native, want string
+		}{
+			{"timestamp without time zone", "2026-07-29T03:22:14.428"},
+			{"timestamptz", "2026-07-29T11:22:14.428"},
+		} {
+			field := &interfaces.Property{Name: "created_at", OriginalName: "created_at", OriginalType: tc.native, Type: interfaces.DataType_Datetime}
+			cond, err := filter_condition.NewFilterCondition(t.Context(), &interfaces.FilterCondCfg{
+				Field: field.Name, Operation: ">", Value: wantTime,
+			}, map[string]*interfaces.Property{field.Name: field})
+			require.NoError(t, err)
+			sql, args := toSQL(t, &PostgresqlConnector{}, cond)
+			wantSQL := `("created_at" > CAST($1 AS TIMESTAMP))`
+			if tc.native == "timestamptz" {
+				wantSQL = `("created_at" > $1)`
+			}
+			assert.Equal(t, wantSQL, sql)
+			assert.Equal(t, []any{mustCalendarTime(t, tc.want)}, args, "native type: %s", tc.native)
+		}
+	})
 }
 
 func TestPostgresqlDateExpressionsKeepTimeOfDayValuesRaw(t *testing.T) {
@@ -468,6 +561,9 @@ func TestPostgresqlDateExpressionsKeepTimeOfDayValuesRaw(t *testing.T) {
 }
 
 func TestConvertDateRangeBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	t.Run("binds normalized datetime for both range bounds", func(t *testing.T) {
 		c := &PostgresqlConnector{}
 		cond := mustNewCond(t, "created_at", "range", []any{1710000000000, 1710003600000})
@@ -475,11 +571,14 @@ func TestConvertDateRangeBindsNormalizedDatetime(t *testing.T) {
 
 		assert.Contains(t, sql, `"created_at" >= CAST($1 AS TIMESTAMP)`)
 		assert.Contains(t, sql, `"created_at" <= CAST($2 AS TIMESTAMP)`)
-		assert.Equal(t, []interface{}{time.UnixMilli(1710000000000).UTC(), time.UnixMilli(1710003600000).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2024-03-09T16:00:00"), mustCalendarTime(t, "2024-03-09T17:00:00")}, args)
 	})
 }
 
 func TestConvertDateOutRangeBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	t.Run("binds normalized datetime for both out range bounds", func(t *testing.T) {
 		c := &PostgresqlConnector{}
 		cond := mustNewCond(t, "created_at", "out_range", []any{1710000000000, 1710003600000})
@@ -487,11 +586,14 @@ func TestConvertDateOutRangeBindsNormalizedDatetime(t *testing.T) {
 
 		assert.Contains(t, sql, `"created_at" < CAST($1 AS TIMESTAMP)`)
 		assert.Contains(t, sql, `"created_at" > CAST($2 AS TIMESTAMP)`)
-		assert.Equal(t, []interface{}{time.UnixMilli(1710000000000).UTC(), time.UnixMilli(1710003600000).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2024-03-09T16:00:00"), mustCalendarTime(t, "2024-03-09T17:00:00")}, args)
 	})
 }
 
 func TestConvertDateBetweenBindsNormalizedDatetime(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "UTC") {
+		return
+	}
 	t.Run("binds normalized datetime for both between bounds", func(t *testing.T) {
 		c := &PostgresqlConnector{}
 		cond := mustNewCond(t, "created_at", "between", []any{1710000000000, 1710003600000})
@@ -499,7 +601,7 @@ func TestConvertDateBetweenBindsNormalizedDatetime(t *testing.T) {
 
 		assert.Contains(t, sql, `"created_at" >= CAST($1 AS TIMESTAMP)`)
 		assert.Contains(t, sql, `"created_at" <= CAST($2 AS TIMESTAMP)`)
-		assert.Equal(t, []interface{}{time.UnixMilli(1710000000000).UTC(), time.UnixMilli(1710003600000).UTC()}, args)
+		assert.Equal(t, []any{mustCalendarTime(t, "2024-03-09T16:00:00"), mustCalendarTime(t, "2024-03-09T17:00:00")}, args)
 	})
 }
 
@@ -603,20 +705,43 @@ func TestPgIntervalUnit(t *testing.T) {
 }
 
 func TestPostgresqlConnectorTemporalInputContract(t *testing.T) {
-	t.Setenv("TZ", "Asia/Shanghai")
-	t.Run("timezone-aware source column retains the instant", func(t *testing.T) {
+	if !testutil.RunInTimeZone(t, "Asia/Shanghai") {
+		return
+	}
+	t.Run("rejects malformed timestamp before binding", func(t *testing.T) {
+		field := &interfaces.Property{Name: "value", Type: interfaces.DataType_Timestamp}
+		_, err := sqlConditionValue(field, "soon")
+		var format *interfaces.TemporalFormatError
+		require.ErrorAs(t, err, &format)
+	})
+	t.Run("binds native time with full nanosecond value", func(t *testing.T) {
+		field := &interfaces.Property{Name: "value", Type: interfaces.DataType_Datetime}
+		cfg := &interfaces.FilterCondCfg{Field: "value", Operation: "==", Value: "2026-08-13T03:00:00.123456000Z"}
+		cond, err := filter_condition.NewFilterCondition(t.Context(), cfg, map[string]*interfaces.Property{"value": field})
+		require.NoError(t, err)
+		_, args := toSQL(t, &PostgresqlConnector{}, cond)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-08-13T11:00:00.123456000")}, args)
+	})
+	t.Run("legacy comma fraction binds a calendar value", func(t *testing.T) {
+		field := &interfaces.Property{Name: "value", Type: interfaces.DataType_Timestamp, OriginalType: "timestamptz"}
+		cfg := &interfaces.FilterCondCfg{Field: "value", Operation: "==", Value: "2026-08-13T03:00:00,123Z"}
+		cond, err := filter_condition.NewFilterCondition(t.Context(), cfg, map[string]*interfaces.Property{"value": field})
+		require.NoError(t, err)
+		sql, args := toSQL(t, &PostgresqlConnector{}, cond)
+		assert.Equal(t, `("value" = $1)`, sql)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-08-13T11:00:00.123")}, args)
+	})
+	t.Run("timezone-aware source column uses the service calendar", func(t *testing.T) {
 		field := &interfaces.Property{Name: "value", OriginalName: "value", Type: interfaces.DataType_Datetime, OriginalType: "timestamp with time zone"}
-		cfg := &interfaces.FilterCondCfg{Field: "value", Operation: "==", Value: "2026-10-19 00:00:00"}
+		cfg := &interfaces.FilterCondCfg{Field: "value", Operation: "==", Value: "2026-10-18T16:00:00Z"}
 		cond, err := filter_condition.NewFilterCondition(context.Background(), cfg, map[string]*interfaces.Property{"value": field})
 		require.NoError(t, err)
 		expr, err := (&PostgresqlConnector{}).ConvertFilterCondition(cond, nil, nil)
 		require.NoError(t, err)
-		_, args, err := renderFilterSQL(expr)
+		sql, args, err := renderFilterSQL(expr)
 		require.NoError(t, err)
-		require.Len(t, args, 1)
-		instant, ok := args[0].(time.Time)
-		require.True(t, ok, "bound: %T", args[0])
-		assert.Equal(t, int64(1792339200000), instant.UnixMilli())
+		assert.Equal(t, `("value" = $1)`, sql)
+		assert.Equal(t, []any{mustCalendarTime(t, "2026-10-19T00:00:00")}, args)
 	})
 
 	for _, kind := range []string{interfaces.DataType_Datetime, interfaces.DataType_Date, interfaces.DataType_Time} {
@@ -633,6 +758,13 @@ func TestPostgresqlConnectorTemporalInputContract(t *testing.T) {
 				t.Run(op, func(t *testing.T) {
 					for _, literal := range literals {
 						value := literal
+						expected := literal
+						if kind == interfaces.DataType_Datetime {
+							expected = "2026-10-19T00:00:00"
+							if literal == "2026-10-19 00:00:00.000000789" || literal == "2026-10-19T00:00:00.000000789+08:00" {
+								expected = "2026-10-19T00:00:00.000000789"
+							}
+						}
 						count := 1
 						switch op {
 						case "in", "not_in", "range", "out_range", "between":
@@ -646,22 +778,21 @@ func TestPostgresqlConnectorTemporalInputContract(t *testing.T) {
 						require.NoError(t, err)
 						sql, args, err := renderFilterSQL(expr)
 						require.NoError(t, err)
-						assert.NotEmpty(t, sql)
+						switch kind {
+						case interfaces.DataType_Datetime:
+							assert.Contains(t, sql, "CAST($1 AS TIMESTAMP)")
+						case interfaces.DataType_Date:
+							assert.Contains(t, sql, "CAST($1 AS DATE)")
+						case interfaces.DataType_Time:
+							assert.Contains(t, sql, "$1")
+							assert.NotContains(t, sql, "CAST")
+						}
 						require.Len(t, args, count)
+						if kind == interfaces.DataType_Datetime {
+							expected = mustCalendarTime(t, expected.(string))
+						}
 						for _, bound := range args {
-							if kind == interfaces.DataType_Datetime {
-								timestamp, ok := bound.(time.Time)
-								require.True(t, ok, "bound: %T", bound)
-								assert.Equal(t, "2026-10-19 00:00:00", timestamp.Format(time.DateTime))
-								wantNanos := 0
-								if literal == "2026-10-19 00:00:00.000000789" || literal == "2026-10-19T00:00:00.000000789+08:00" {
-									wantNanos = 789
-								}
-								assert.Equal(t, wantNanos, timestamp.Nanosecond())
-								assert.Equal(t, int64(1792339200000), timestamp.UnixMilli())
-							} else {
-								assert.Equal(t, literal, bound)
-							}
+							assert.Equal(t, expected, bound, "input: %v", literal)
 						}
 						assert.Equal(t, value, cfg.Value, "stored condition must retain its original literal")
 					}

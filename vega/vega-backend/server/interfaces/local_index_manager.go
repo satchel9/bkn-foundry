@@ -36,7 +36,8 @@ type LocalIndexManager interface {
 
 	ListIndexes(ctx context.Context) ([]*IndexMeta, error)
 	GetIndexMeta(ctx context.Context, index *IndexMeta) error
-	CreateIndex(ctx context.Context, indexName string, schema []*Property, mappingMeta map[string]string) error
+	// CreateIndex and UpdateIndex consume the schema returned by local_index.PrepareIndexSchema.
+	CreateIndex(ctx context.Context, indexName string, schema []*Property, mappingMeta map[string]string, strictMapping bool) error
 	UpdateIndex(ctx context.Context, indexName string, schema []*Property) error
 	DeleteIndex(ctx context.Context, indexName string) error
 	CheckIndexExist(ctx context.Context, indexName string) (bool, error)

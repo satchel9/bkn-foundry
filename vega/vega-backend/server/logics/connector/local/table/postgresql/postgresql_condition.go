@@ -9,7 +9,6 @@ package postgresql
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -27,16 +26,16 @@ func (c *PostgresqlConnector) ConvertFilterCondition(condition interfaces.Filter
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	switch condition.GetOperation() {
 	case filter_condition.OperationAnd:
-		return c.ConvertFilterConditionAnd(condition, properties, columns)
+		return c.convertFilterConditionAnd(condition, properties, columns)
 	case filter_condition.OperationOr:
-		return c.ConvertFilterConditionOr(condition, properties, columns)
+		return c.convertFilterConditionOr(condition, properties, columns)
 	default:
-		return c.ConvertFilterConditionWithOpr(condition)
+		return c.convertFilterConditionWithOpr(condition)
 	}
 }
 
-// ConvertFilterConditionAnd combines converted child conditions with AND.
-func (c *PostgresqlConnector) ConvertFilterConditionAnd(condition interfaces.FilterCondition,
+// convertFilterConditionAnd combines converted child conditions with AND.
+func (c *PostgresqlConnector) convertFilterConditionAnd(condition interfaces.FilterCondition,
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.AndCond)
 	if !ok {
@@ -53,8 +52,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionAnd(condition interfaces.Fil
 	return &convertedConds, nil
 }
 
-// ConvertFilterConditionOr combines converted child conditions with OR.
-func (c *PostgresqlConnector) ConvertFilterConditionOr(condition interfaces.FilterCondition,
+// convertFilterConditionOr combines converted child conditions with OR.
+func (c *PostgresqlConnector) convertFilterConditionOr(condition interfaces.FilterCondition,
 	properties []*interfaces.Property, columns map[string]interfaces.TableColumnMeta) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.OrCond)
 	if !ok {
@@ -71,65 +70,65 @@ func (c *PostgresqlConnector) ConvertFilterConditionOr(condition interfaces.Filt
 	return &convertedConds, nil
 }
 
-// ConvertFilterConditionWithOpr dispatches a non-composite filter operation to its SQL converter.
-func (c *PostgresqlConnector) ConvertFilterConditionWithOpr(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionWithOpr dispatches a non-composite filter operation to its SQL converter.
+func (c *PostgresqlConnector) convertFilterConditionWithOpr(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	switch condition.GetOperation() {
 	case filter_condition.OperationEqual, filter_condition.OperationEqual2:
-		return c.ConvertFilterConditionEqual(condition)
+		return c.convertFilterConditionEqual(condition)
 	case filter_condition.OperationNotEqual, filter_condition.OperationNotEqual2:
-		return c.ConvertFilterConditionNotEqual(condition)
+		return c.convertFilterConditionNotEqual(condition)
 	case filter_condition.OperationGt, filter_condition.OperationGt2:
-		return c.ConvertFilterConditionGt(condition)
+		return c.convertFilterConditionGt(condition)
 	case filter_condition.OperationGte, filter_condition.OperationGte2:
-		return c.ConvertFilterConditionGte(condition)
+		return c.convertFilterConditionGte(condition)
 	case filter_condition.OperationLt, filter_condition.OperationLt2:
-		return c.ConvertFilterConditionLt(condition)
+		return c.convertFilterConditionLt(condition)
 	case filter_condition.OperationLte, filter_condition.OperationLte2:
-		return c.ConvertFilterConditionLte(condition)
+		return c.convertFilterConditionLte(condition)
 	case filter_condition.OperationIn:
-		return c.ConvertFilterConditionIn(condition)
+		return c.convertFilterConditionIn(condition)
 	case filter_condition.OperationNotIn:
-		return c.ConvertFilterConditionNotIn(condition)
+		return c.convertFilterConditionNotIn(condition)
 	case filter_condition.OperationLike:
-		return c.ConvertFilterConditionLike(condition)
+		return c.convertFilterConditionLike(condition)
 	case filter_condition.OperationNotLike:
-		return c.ConvertFilterConditionNotLike(condition)
+		return c.convertFilterConditionNotLike(condition)
 	case filter_condition.OperationRegex:
-		return c.ConvertFilterConditionRegex(condition)
+		return c.convertFilterConditionRegex(condition)
 	case filter_condition.OperationContain:
-		return c.ConvertFilterConditionContain(condition)
+		return c.convertFilterConditionContain(condition)
 	case filter_condition.OperationNotContain:
-		return c.ConvertFilterConditionNotContain(condition)
+		return c.convertFilterConditionNotContain(condition)
 	case filter_condition.OperationRange:
-		return c.ConvertFilterConditionRange(condition)
+		return c.convertFilterConditionRange(condition)
 	case filter_condition.OperationOutRange:
-		return c.ConvertFilterConditionOutRange(condition)
+		return c.convertFilterConditionOutRange(condition)
 	case filter_condition.OperationBetween:
-		return c.ConvertFilterConditionBetween(condition)
+		return c.convertFilterConditionBetween(condition)
 	case filter_condition.OperationNull:
-		return c.ConvertFilterConditionNull(condition)
+		return c.convertFilterConditionNull(condition)
 	case filter_condition.OperationNotNull:
-		return c.ConvertFilterConditionNotNull(condition)
+		return c.convertFilterConditionNotNull(condition)
 	case filter_condition.OperationEmpty:
-		return c.ConvertFilterConditionEmpty(condition)
+		return c.convertFilterConditionEmpty(condition)
 	case filter_condition.OperationNotEmpty:
-		return c.ConvertFilterConditionNotEmpty(condition)
+		return c.convertFilterConditionNotEmpty(condition)
 	case filter_condition.OperationPrefix:
-		return c.ConvertFilterConditionPrefix(condition)
+		return c.convertFilterConditionPrefix(condition)
 	case filter_condition.OperationNotPrefix:
-		return c.ConvertFilterConditionNotPrefix(condition)
+		return c.convertFilterConditionNotPrefix(condition)
 	case filter_condition.OperationExist:
-		return c.ConvertFilterConditionExist(condition)
+		return c.convertFilterConditionExist(condition)
 	case filter_condition.OperationNotExist:
-		return c.ConvertFilterConditionNotExist(condition)
+		return c.convertFilterConditionNotExist(condition)
 	case filter_condition.OperationTrue:
-		return c.ConvertFilterConditionTrue(condition)
+		return c.convertFilterConditionTrue(condition)
 	case filter_condition.OperationFalse:
-		return c.ConvertFilterConditionFalse(condition)
+		return c.convertFilterConditionFalse(condition)
 	case filter_condition.OperationBefore:
-		return c.ConvertFilterConditionBefore(condition)
+		return c.convertFilterConditionBefore(condition)
 	case filter_condition.OperationCurrent:
-		return c.ConvertFilterConditionCurrent(condition)
+		return c.convertFilterConditionCurrent(condition)
 	default:
 		cause := fmt.Errorf("the sql query channel does not support this operation")
 		switch condition.GetOperation() {
@@ -142,8 +141,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionWithOpr(condition interfaces
 	}
 }
 
-// ConvertFilterConditionEqual builds an equality predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionEqual builds an equality predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.EqualCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.EqualCond")
@@ -152,8 +151,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionEqual(condition interfaces.F
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "=")
 }
 
-// ConvertFilterConditionNotEqual builds an inequality predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionNotEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotEqual builds an inequality predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionNotEqual(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotEqualCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotEqualCond")
@@ -162,8 +161,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotEqual(condition interface
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<>")
 }
 
-// ConvertFilterConditionGt builds a greater-than predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionGt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionGt builds a greater-than predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionGt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.GtCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.GtCond")
@@ -172,8 +171,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionGt(condition interfaces.Filt
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, ">")
 }
 
-// ConvertFilterConditionGte builds a greater-than-or-equal predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionGte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionGte builds a greater-than-or-equal predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionGte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.GteCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.GteCond")
@@ -182,8 +181,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionGte(condition interfaces.Fil
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, ">=")
 }
 
-// ConvertFilterConditionLt builds a less-than predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionLt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLt builds a less-than predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionLt(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LtCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LtCond")
@@ -192,8 +191,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionLt(condition interfaces.Filt
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<")
 }
 
-// ConvertFilterConditionLte builds a less-than-or-equal predicate for a constant or another field.
-func (c *PostgresqlConnector) ConvertFilterConditionLte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLte builds a less-than-or-equal predicate for a constant or another field.
+func (c *PostgresqlConnector) convertFilterConditionLte(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LteCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LteCond")
@@ -202,21 +201,21 @@ func (c *PostgresqlConnector) ConvertFilterConditionLte(condition interfaces.Fil
 	return sqlComparison(cond.Lfield, cond.Rfield, cond.Value, "<=")
 }
 
-// ConvertFilterConditionIn builds a predicate matching one of the supplied values.
-func (c *PostgresqlConnector) ConvertFilterConditionIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionIn builds a predicate matching one of the supplied values.
+func (c *PostgresqlConnector) convertFilterConditionIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.InCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.InCond")
 	}
 
 	if equal := cond.EqualIfSingleton(); equal != nil {
-		return c.ConvertFilterConditionEqual(equal)
+		return c.convertFilterConditionEqual(equal)
 	}
 	return sqlSetCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionNotIn builds a predicate excluding the supplied values.
-func (c *PostgresqlConnector) ConvertFilterConditionNotIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotIn builds a predicate excluding the supplied values.
+func (c *PostgresqlConnector) convertFilterConditionNotIn(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotInCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotInCond")
@@ -225,8 +224,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotIn(condition interfaces.F
 	return sqlSetCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, true)
 }
 
-// ConvertFilterConditionLike 将完整 SQL LIKE 模式作为绑定参数，显式指定转义字符。
-func (c *PostgresqlConnector) ConvertFilterConditionLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionLike 将完整 SQL LIKE 模式作为绑定参数，显式指定转义字符。
+func (c *PostgresqlConnector) convertFilterConditionLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.LikeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.LikeCond")
@@ -242,8 +241,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionLike(condition interfaces.Fi
 	}, nil
 }
 
-// ConvertFilterConditionNotLike 沿用 SQL NOT LIKE 的模式及 NULL 三值语义。
-func (c *PostgresqlConnector) ConvertFilterConditionNotLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotLike 沿用 SQL NOT LIKE 的模式及 NULL 三值语义。
+func (c *PostgresqlConnector) convertFilterConditionNotLike(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotLikeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotLikeCond")
@@ -260,8 +259,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotLike(condition interfaces
 	}, nil
 }
 
-// ConvertFilterConditionRegex builds a regular-expression predicate.
-func (c *PostgresqlConnector) ConvertFilterConditionRegex(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionRegex builds a regular-expression predicate.
+func (c *PostgresqlConnector) convertFilterConditionRegex(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.RegexCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.RegexCond")
@@ -270,8 +269,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionRegex(condition interfaces.F
 	return &sb.Regex{Expr: sqlResourceColumn(cond.Lfield), Pattern: &sb.Param{Value: cond.Value}}, nil
 }
 
-// ConvertFilterConditionContain requires every supplied item to occur in a comma-separated field.
-func (c *PostgresqlConnector) ConvertFilterConditionContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionContain requires every supplied item to occur in a comma-separated field.
+func (c *PostgresqlConnector) convertFilterConditionContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.ContainCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.ContainCond")
@@ -280,8 +279,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionContain(condition interfaces
 	return sqlCSVCondition(cond.Lfield, cond.Value, false), nil
 }
 
-// ConvertFilterConditionNotContain matches when a supplied item is absent from a comma-separated field.
-func (c *PostgresqlConnector) ConvertFilterConditionNotContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotContain matches when a supplied item is absent from a comma-separated field.
+func (c *PostgresqlConnector) convertFilterConditionNotContain(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotContainCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotContainCond")
@@ -290,8 +289,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotContain(condition interfa
 	return sqlCSVCondition(cond.Lfield, cond.Value, true), nil
 }
 
-// ConvertFilterConditionRange builds inclusive lower and upper bounds joined with AND.
-func (c *PostgresqlConnector) ConvertFilterConditionRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionRange builds inclusive lower and upper bounds joined with AND.
+func (c *PostgresqlConnector) convertFilterConditionRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.RangeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.RangeCond")
@@ -300,8 +299,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionRange(condition interfaces.F
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionOutRange builds exclusive outer bounds joined with OR.
-func (c *PostgresqlConnector) ConvertFilterConditionOutRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionOutRange builds exclusive outer bounds joined with OR.
+func (c *PostgresqlConnector) convertFilterConditionOutRange(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.OutRangeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.OutRangeCond")
@@ -310,8 +309,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionOutRange(condition interface
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, true)
 }
 
-// ConvertFilterConditionBetween builds an inclusive predicate between two values.
-func (c *PostgresqlConnector) ConvertFilterConditionBetween(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionBetween builds an inclusive predicate between two values.
+func (c *PostgresqlConnector) convertFilterConditionBetween(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.BetweenCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.BetweenCond")
@@ -320,8 +319,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionBetween(condition interfaces
 	return sqlRangeCondition(sqlResourceColumn(cond.Lfield), cond.Lfield, cond.Value, false)
 }
 
-// ConvertFilterConditionNull builds an IS NULL predicate.
-func (c *PostgresqlConnector) ConvertFilterConditionNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNull builds an IS NULL predicate.
+func (c *PostgresqlConnector) convertFilterConditionNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NullCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NullCond")
@@ -330,8 +329,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNull(condition interfaces.Fi
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: false}, nil
 }
 
-// ConvertFilterConditionNotNull builds an IS NOT NULL predicate.
-func (c *PostgresqlConnector) ConvertFilterConditionNotNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotNull builds an IS NOT NULL predicate.
+func (c *PostgresqlConnector) convertFilterConditionNotNull(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotNullCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotNullCond")
@@ -340,8 +339,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotNull(condition interfaces
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: true}, nil
 }
 
-// ConvertFilterConditionEmpty matches an empty string.
-func (c *PostgresqlConnector) ConvertFilterConditionEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionEmpty matches an empty string.
+func (c *PostgresqlConnector) convertFilterConditionEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.EmptyCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.EmptyCond")
@@ -350,8 +349,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionEmpty(condition interfaces.F
 	return &sb.Eq{Left: sqlResourceColumn(cond.Lfield), Right: &sb.Literal{Value: ""}}, nil
 }
 
-// ConvertFilterConditionNotEmpty excludes empty strings.
-func (c *PostgresqlConnector) ConvertFilterConditionNotEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotEmpty excludes empty strings.
+func (c *PostgresqlConnector) convertFilterConditionNotEmpty(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotEmptyCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotEmptyCond")
@@ -360,8 +359,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotEmpty(condition interface
 	return &sb.NotEq{Left: sqlResourceColumn(cond.Lfield), Right: &sb.Literal{Value: ""}}, nil
 }
 
-// ConvertFilterConditionPrefix builds a prefix LIKE predicate with escaped input.
-func (c *PostgresqlConnector) ConvertFilterConditionPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionPrefix builds a prefix LIKE predicate with escaped input.
+func (c *PostgresqlConnector) convertFilterConditionPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.PrefixCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.PrefixCond")
@@ -370,8 +369,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionPrefix(condition interfaces.
 	return sqlPrefixCondition(cond.Lfield, cond.Value, false), nil
 }
 
-// ConvertFilterConditionNotPrefix builds a negated prefix LIKE predicate with escaped input.
-func (c *PostgresqlConnector) ConvertFilterConditionNotPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotPrefix builds a negated prefix LIKE predicate with escaped input.
+func (c *PostgresqlConnector) convertFilterConditionNotPrefix(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotPrefixCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotPrefixCond")
@@ -380,8 +379,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotPrefix(condition interfac
 	return sqlPrefixCondition(cond.Lfield, cond.Value, true), nil
 }
 
-// ConvertFilterConditionExist matches non-NULL field values.
-func (c *PostgresqlConnector) ConvertFilterConditionExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionExist matches non-NULL field values.
+func (c *PostgresqlConnector) convertFilterConditionExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.ExistCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.ExistCond")
@@ -390,8 +389,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionExist(condition interfaces.F
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: true}, nil
 }
 
-// ConvertFilterConditionNotExist matches NULL field values.
-func (c *PostgresqlConnector) ConvertFilterConditionNotExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionNotExist matches NULL field values.
+func (c *PostgresqlConnector) convertFilterConditionNotExist(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.NotExistCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.NotExistCond")
@@ -400,8 +399,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionNotExist(condition interface
 	return &sb.IsNull{Expr: sqlResourceColumn(cond.Lfield), Negated: false}, nil
 }
 
-// ConvertFilterConditionTrue matches a true Boolean or nonzero TINYINT(1) value.
-func (c *PostgresqlConnector) ConvertFilterConditionTrue(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionTrue matches a true Boolean or nonzero TINYINT(1) value.
+func (c *PostgresqlConnector) convertFilterConditionTrue(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.TrueCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.TrueCond")
@@ -410,8 +409,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionTrue(condition interfaces.Fi
 	return sqlBooleanCondition(cond.Lfield, true)
 }
 
-// ConvertFilterConditionFalse matches a false Boolean or zero TINYINT(1) value.
-func (c *PostgresqlConnector) ConvertFilterConditionFalse(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionFalse matches a false Boolean or zero TINYINT(1) value.
+func (c *PostgresqlConnector) convertFilterConditionFalse(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.FalseCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.FalseCond")
@@ -420,8 +419,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionFalse(condition interfaces.F
 	return sqlBooleanCondition(cond.Lfield, false)
 }
 
-// ConvertFilterConditionBefore matches values before the specified interval relative to now.
-func (c *PostgresqlConnector) ConvertFilterConditionBefore(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionBefore matches values before the specified interval relative to now.
+func (c *PostgresqlConnector) convertFilterConditionBefore(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.BeforeCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.BeforeCond")
@@ -445,8 +444,8 @@ func (c *PostgresqlConnector) ConvertFilterConditionBefore(condition interfaces.
 	return &sb.Lt{Left: sqlResourceColumn(cond.Lfield), Right: cutoff}, nil
 }
 
-// ConvertFilterConditionCurrent matches values in the current calendar interval.
-func (c *PostgresqlConnector) ConvertFilterConditionCurrent(condition interfaces.FilterCondition) (sb.SqlNode, error) {
+// convertFilterConditionCurrent matches values in the current calendar interval.
+func (c *PostgresqlConnector) convertFilterConditionCurrent(condition interfaces.FilterCondition) (sb.SqlNode, error) {
 	cond, ok := condition.(*filter_condition.CurrentCond)
 	if !ok {
 		return nil, fmt.Errorf("condition is not *filter_condition.CurrentCond")
@@ -534,17 +533,30 @@ func sqlConditionValue(field *interfaces.Property, value any) (sb.SqlNode, error
 		}
 		return &sb.Param{Value: value}, nil
 	}
-	if field.Type == interfaces.DataType_Date || field.Type == interfaces.DataType_Datetime || field.Type == interfaces.DataType_Time {
-		parsed, err := filter_condition.ParseTemporalValue(field.Type, value, common.ServerTimeZone())
-		if err != nil {
-			return nil, err
+	if interfaces.DataType_HasDatePart(field.Type) {
+		if operand, recognized, err := filter_condition.CalendarSQLValue(value); recognized || err != nil {
+			if literal, ok := operand.(*sb.TemporalLiteral); ok && !literal.DateOnly && isZonedTimeType(field.OriginalType) {
+				// 让 PostgreSQL 从源列推导出带时区参数类型，保留绑定值的偏移。
+				return &sb.Param{Value: literal.Time}, nil
+			}
+			return operand, err
 		}
-		value = parsed
 	}
-	if err := validateDateValue(field, value); err != nil {
+	parsed, err := filter_condition.ParseTemporalValue(field.Type, value)
+	if err != nil {
 		return nil, err
 	}
-	return dateValueExpr(field, normalizeTimestampValue(value)), nil
+	if field.Type != interfaces.DataType_Timestamp {
+		if datetime, ok := parsed.(time.Time); ok {
+			return &sb.TemporalLiteral{Time: datetime}, nil
+		}
+		return &sb.Param{Value: parsed}, nil
+	}
+	if operand, recognized, err := filter_condition.CalendarSQLValue(parsed); recognized || err != nil {
+		return operand, err
+	}
+	param := &sb.Param{Value: parsed}
+	return &sb.Function{Name: "FROM_UNIXTIME", Args: []sb.SqlNode{&sb.Arithmetic{Left: param, Op: sb.Divide, Right: &sb.Literal{Value: 1000}}}}, nil
 }
 
 func sqlSetCondition(expr sb.SqlNode, field *interfaces.Property, values []any, negated bool) (sb.SqlNode, error) {
@@ -633,82 +645,4 @@ func intervalUnit(unit string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported interval unit for postgresql: %s", unit)
 	}
-}
-
-// normalizeTimestampValue normalizes supported timestamp values for bound SQL parameters.
-func normalizeTimestampValue(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		if integer, err := v.Int64(); err == nil {
-			return integer
-		}
-		if number, err := v.Float64(); err == nil {
-			return int64(number)
-		}
-		return value
-	case float64:
-		return int64(v)
-	case float32:
-		return int64(v)
-	case int:
-		return int64(v)
-	case int32:
-		return int64(v)
-	case uint:
-		if uint64(v) > math.MaxInt64 {
-			return v
-		}
-		return int64(v)
-	case uint32:
-		return int64(v)
-	case time.Time:
-		return v
-	case string:
-		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(v)); err == nil {
-			return parsed
-		}
-		return value
-	default:
-		return value
-	}
-}
-
-// dateValueExpr 保留 DATE/TIME、无时区墙上时间和带时区瞬间的绑定语义。
-func dateValueExpr(field *interfaces.Property, value any) sb.SqlNode {
-	param := &sb.Param{Value: value}
-	if field.Type == interfaces.DataType_Date {
-		return &sb.Cast{Expr: param, Type: sb.CastDate}
-	}
-	if field.Type == interfaces.DataType_Time {
-		return param
-	}
-	original := strings.ToLower(strings.TrimSpace(field.OriginalType))
-	if _, native := value.(time.Time); native {
-		if field.Type == interfaces.DataType_Datetime && original != "timestamptz" && !strings.Contains(original, "with time zone") {
-			return &sb.Cast{Expr: param, Type: sb.CastDateTime}
-		}
-		if original == "timestamp" || original == "timestamp without time zone" || original == "date" {
-			return &sb.Cast{Expr: param, Type: sb.CastDateTime}
-		}
-		return param
-	}
-	switch original {
-	case "time", "timetz", "time without time zone", "time with time zone":
-		return param
-	}
-	instant := &sb.Function{Name: "FROM_UNIXTIME", Args: []sb.SqlNode{&sb.Arithmetic{Left: param, Op: sb.Divide, Right: &sb.Literal{Value: 1000}}}}
-	if original == "timestamp" || original == "timestamp without time zone" {
-		return &sb.Cast{Expr: instant, Type: sb.CastDateTime}
-	}
-	return instant
-}
-
-// validateDateValue checks that a value is compatible with the field's date or time type.
-func validateDateValue(field *interfaces.Property, value any) error {
-	if field.Type == interfaces.DataType_Date || field.Type == interfaces.DataType_Time {
-		_, err := filter_condition.ParseTemporalValue(field.Type, value, common.ServerTimeZone())
-		return err
-	}
-
-	return nil
 }

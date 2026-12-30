@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.uber.org/mock/gomock"
@@ -89,6 +90,7 @@ func TestGetObjectTypeReadsAsTheCallerAndConverts(t *testing.T) {
 			objectType := &binterfaces.ObjectType{}
 			objectType.OTID = "ot-1"
 			objectType.OTName = "Order"
+			objectType.IncrementalKey = "seq"
 			return []*binterfaces.ObjectType{objectType}, nil
 		})
 	pin, _ := interfaces.NewKNVersionPin("draft", "")
@@ -97,6 +99,11 @@ func TestGetObjectTypeReadsAsTheCallerAndConverts(t *testing.T) {
 	objectType, found, err := f.access.GetObjectType(ctx, "kn-1", "", "ot-1")
 	if err != nil || !found || objectType.OTID != "ot-1" || objectType.OTName != "Order" {
 		t.Fatalf("GetObjectType = %+v, %v, %v", objectType, found, err)
+	}
+	// The incremental key serves the result cache and stays out of every response.
+	if encoded, err := json.Marshal(objectType); objectType.IncrementalKey != "seq" || err != nil ||
+		strings.Contains(string(encoded), "incremental_key") {
+		t.Fatalf("incremental key = %q, response = %s, %v", objectType.IncrementalKey, encoded, err)
 	}
 	// The draft revision read is pinned for every later read of the query.
 	if version, revision := pin.Requested(); version != "draft" || revision != "7" {
@@ -216,6 +223,20 @@ func TestRunCypherKeepsNumbersAndMapsRefusals(t *testing.T) {
 	}
 }
 
+func TestMCPSettingIsReadWithoutAnyOtherCall(t *testing.T) {
+	f := newFixture(t, nil)
+	f.kns.EXPECT().GetKNMCPIgnoreLocalIndex(gomock.Any(), "kn-1").Return(true, nil)
+	if ignore, err := f.access.MCPIgnoresLocalIndex(callerContext(), "kn-1"); err != nil || !ignore {
+		t.Fatalf("MCPIgnoresLocalIndex = %v, %v", ignore, err)
+	}
+
+	readErr := errors.New("db down")
+	f.kns.EXPECT().GetKNMCPIgnoreLocalIndex(gomock.Any(), "kn-1").Return(false, readErr)
+	if _, err := f.access.MCPIgnoresLocalIndex(callerContext(), "kn-1"); !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want the read error", err)
+	}
+}
+
 func TestEventRuleCypherKeepsBknBackendRefusal(t *testing.T) {
 	f := newFixture(t, nil)
 	f.kns.EXPECT().CheckKNExistByID(gomock.Any(), "kn-1", binterfaces.MAIN_BRANCH).Return("", false, nil)
@@ -331,5 +352,37 @@ func TestProxyResolution(t *testing.T) {
 	if _, err := f.access.ResolveKnowledgeNetworkProxy(callerContext(), interfaces.TrustedProxyBinding{
 		KNID: "kn-1", ChildType: "object_type", ChildID: "ot-1"}); err != nil {
 		t.Fatalf("proxy on main err = %v", err)
+	}
+}
+
+// The directory answers "-" for an account it does not know. That is no name: a reader falls
+// back to the account's ID only while the name is empty.
+func TestGetAccountNamesKeepsUnknownAccountsUnnamed(t *testing.T) {
+	names := bmock.NewMockUserMgmtService(gomock.NewController(t))
+	access := &Access{ums: names}
+	accounts := []*interfaces.AccountInfo{{ID: "user-1", Type: "user"}, {ID: "user-gone", Type: "user"}, {ID: "app-1", Type: "app"}}
+	names.EXPECT().GetAccountNames(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, asked []*binterfaces.AccountInfo) error {
+			for i, account := range asked {
+				if account.ID != accounts[i].ID || account.Type != accounts[i].Type {
+					t.Errorf("asked for %#v, want %#v", account, accounts[i])
+				}
+				account.Name = map[string]string{"user-1": "Lin", "user-gone": "-", "app-1": "Nightly job"}[account.ID]
+			}
+			return nil
+		})
+	if err := access.GetAccountNames(callerContext(), accounts); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"Lin", "", "Nightly job"} {
+		if accounts[i].Name != want {
+			t.Errorf("name of %s = %q, want %q", accounts[i].ID, accounts[i].Name, want)
+		}
+	}
+
+	down := errors.New("directory is down")
+	names.EXPECT().GetAccountNames(gomock.Any(), gomock.Any()).Return(down)
+	if err := access.GetAccountNames(callerContext(), accounts); !errors.Is(err, down) {
+		t.Fatalf("error = %v, want %v", err, down)
 	}
 }

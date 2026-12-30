@@ -20,6 +20,7 @@ import (
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/httperrors"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/notify"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/otellog"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/otel/oteltrace"
 	"go.opentelemetry.io/otel/codes"
@@ -36,6 +37,7 @@ import (
 	model_factory "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/model_factory"
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/sync_checkpoint"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/tasknotify"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/user_mgmt"
 )
 
@@ -59,6 +61,7 @@ type buildTaskService struct {
 	mfs        interfaces.ModelFactoryService
 	rs         interfaces.ResourceService
 	ums        interfaces.UserMgmtService
+	np         notify.Publisher
 
 	dispatchCh chan struct{}
 }
@@ -81,6 +84,7 @@ func NewBuildTaskService(appSetting *common.AppSetting, rs interfaces.ResourceSe
 			mfs:        model_factory.NewModelFactoryService(appSetting),
 			rs:         rs,
 			ums:        user_mgmt.NewUserMgmtService(appSetting),
+			np:         logics.NP,
 
 			dispatchCh: make(chan struct{}, buildTaskDispatchBuffer),
 		}
@@ -123,11 +127,7 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		return "", httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
 	}
 
-	// Creating a task is a write on the table it builds, so it needs task_manage —
-	// GetByID above only proves the caller may see the table (#472). The verb lives
-	// on the catalog, and the resource we just read carries its id, so ask there
-	// directly rather than through the table: fewer reads, and the code says which
-	// object decides.
+	// Resource visibility does not imply catalog task management permission.
 	allowed, _, err := bts.cs.CheckCatalogPermission(ctx, resource.CatalogID,
 		[]string{interfaces.OPERATION_TYPE_TASK_MANAGE}, true)
 	if err != nil {
@@ -139,11 +139,6 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		return "", httperrors.NewHTTPError(ctx, http.StatusForbidden, httperrors.PublicError_Forbidden)
 	}
 
-	if resource.Category != interfaces.ResourceCategoryTable {
-		span.SetStatus(codes.Error, "Resource category is not table")
-		return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InternalError_InvalidCategory).
-			WithErrorDetails("Resource category must be table")
-	}
 	if req.Mode == interfaces.BuildTaskModeStreaming {
 		return "", httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_StreamingUnsupported).
 			WithErrorDetails("streaming build tasks are temporarily unsupported")
@@ -153,7 +148,16 @@ func (bts *buildTaskService) Create(ctx context.Context, req *interfaces.CreateB
 		span.SetStatus(codes.Error, "Invalid execute type")
 		return "", err
 	}
-	if err := validateBuildTaskKeyRequirements(ctx, resource, executeType); err != nil {
+	if err := validateBuildTaskTarget(ctx, resource, executeType); err != nil {
+		span.SetStatus(codes.Error, "Unsupported build target")
+		return "", err
+	}
+	if resourcelogic.UsesResourceDataForIndexBuild(resource) {
+		resource, err = bts.fullBuildSource(ctx, resource)
+		if err != nil {
+			return "", err
+		}
+	} else if err := validateBuildTaskKeyRequirements(ctx, resource, executeType); err != nil {
 		span.SetStatus(codes.Error, "Build key requirements not met")
 		return "", err
 	}
@@ -266,6 +270,40 @@ func validateBuildTaskAnalyzers(ctx context.Context, indexManager interfaces.Loc
 	return nil
 }
 
+func validateBuildTaskTarget(ctx context.Context, resource *interfaces.Resource, executeType string) error {
+	if resourcelogic.SupportsIndexBuild(resource, executeType) {
+		return nil
+	}
+	if !resourcelogic.SupportsIndexBuild(resource, interfaces.BuildTaskExecuteTypeFull) {
+		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InternalError_InvalidCategory).
+			WithErrorDetails("only tables, APIs, query views and composite views support build tasks")
+	}
+	return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidExecuteType).
+		WithErrorDetails(fmt.Sprintf("resource does not support %q index builds", executeType))
+}
+
+// fullBuildSource loads the protected definition only after checking access.
+// The public resource can contain redacted API variables or SQL dependencies.
+func (bts *buildTaskService) fullBuildSource(ctx context.Context, visible *interfaces.Resource) (*interfaces.Resource, error) {
+	if err := validateBuildTaskKeyRequirements(ctx, visible, interfaces.BuildTaskExecuteTypeFull); err != nil {
+		return nil, err
+	}
+	if err := bts.rs.CheckResourcePermission(ctx, visible.ID, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+		return nil, err
+	}
+	current, err := bts.rs.InternalGetByID(ctx, nil, visible.ID)
+	if err != nil {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError_GetFailed)
+	}
+	if current == nil || current.CatalogID != visible.CatalogID || current.Category != visible.Category {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
+	}
+	if err := resourcelogic.ValidateIndexSource(ctx, current); err != nil {
+		return nil, err
+	}
+	return current, nil
+}
+
 func validateBuildTaskKeyRequirements(ctx context.Context, resource *interfaces.Resource, executeType string) error {
 	if resource.IndexConfig == nil || len(resource.IndexConfig.PrimaryKeyFields) == 0 {
 		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_PrimaryKeyFields).
@@ -275,7 +313,7 @@ func validateBuildTaskKeyRequirements(ctx context.Context, resource *interfaces.
 		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_BuildTask_InvalidParameter_IncrementalFields).
 			WithErrorDetails("incremental build requires at least one incremental_fields entry")
 	}
-	err := resourcelogic.ValidateIndexConfigKeyFields(ctx, resource.SchemaDefinition, resource.IndexConfig)
+	err := resourcelogic.ValidateIndexConfigKeyFields(ctx, resource, resource.IndexConfig)
 	var validationErr *httperrors.HTTPError
 	if !errors.As(err, &validationErr) {
 		return err
@@ -292,7 +330,7 @@ func validateBuildTaskKeyRequirements(ctx context.Context, resource *interfaces.
 	}
 }
 
-// ValidateKeys validates complete primary keys and keeps the first occurrence of each tuple.
+// ValidateKeys validates complete values for admitted primary key fields and deduplicates tuples.
 func ValidateKeys(resource *interfaces.Resource, keys []map[string]any) ([]map[string]any, error) {
 	if len(keys) == 0 || len(keys) > interfaces.MaxBuildTaskKeys {
 		return nil, fmt.Errorf("keys must contain between 1 and %d entries", interfaces.MaxBuildTaskKeys)
@@ -324,7 +362,7 @@ func ValidateKeys(resource *interfaces.Resource, keys []map[string]any) ([]map[s
 			if value, ok := value.(string); ok && (len(value) == 0 || len(value) > maxBuildTaskKeyValueBytes) {
 				return nil, fmt.Errorf("keys[%d] primary key field %q must contain 1 to %d bytes", i, field, maxBuildTaskKeyValueBytes)
 			}
-			normalized, err := interfaces.NormalizeIndexKeyValue(value, schemaTypes[field])
+			normalized, err := normalizeKeyRequestValue(field, schemaTypes[field], value)
 			if err != nil {
 				// 转换错误可能包含原始主键值，对外只返回失败字段。
 				return nil, fmt.Errorf("keys[%d] primary key field %q does not match the resource schema", i, field)
@@ -346,6 +384,32 @@ func ValidateKeys(resource *interfaces.Resource, keys []map[string]any) ([]map[s
 		validated = append(validated, canonicalKey)
 	}
 	return validated, nil
+}
+
+// normalizeKeyRequestValue 将按键请求转换成读源产生的键值类型。
+func normalizeKeyRequestValue(field, dataType string, value any) (any, error) {
+	switch dataType {
+	case interfaces.DataType_Date:
+		text, ok := value.(string)
+		if ok {
+			date, err := time.Parse(time.DateOnly, text)
+			if err == nil && date.Year() > 0 {
+				return text, nil
+			}
+		}
+		return nil, errors.New("date key must use YYYY-MM-DD")
+	case interfaces.DataType_Datetime, interfaces.DataType_Timestamp:
+		parsed, recognized, err := common.ParseCalendarValue(value)
+		if err != nil {
+			return nil, err
+		}
+		if !recognized || parsed.DateOnly {
+			return nil, errors.New("invalid date-time key")
+		}
+		return parsed.Time, nil
+	default:
+		return local_index.NormalizeKeyValue(field, dataType, value)
+	}
 }
 
 func keysIndexUnavailable(ctx context.Context) error {
@@ -475,7 +539,7 @@ func (bts *buildTaskService) newBuildTaskFromCreateRequest(ctx context.Context, 
 }
 
 func (bts *buildTaskService) fillBuildTaskIndexSnapshot(ctx context.Context, resource *interfaces.Resource, buildTask *interfaces.BuildTask) error {
-	fields, err := resourcelogic.SnapshotBuildTaskIndexConfigFields(resource)
+	contract, err := resourcelogic.SnapshotBuildTaskIndexConfig(resource)
 	if err != nil {
 		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_InvalidParameter_RequestBody).
 			WithErrorDetails(fmt.Sprintf("invalid resource index configuration: %v", err))
@@ -483,11 +547,10 @@ func (bts *buildTaskService) fillBuildTaskIndexSnapshot(ctx context.Context, res
 	defaultEmbeddingModel := ""
 	defaultFulltextAnalyzer := ""
 	buildTask.IndexConfig = &interfaces.BuildTaskIndexConfig{
-		Features: map[string]interfaces.BuildTaskFieldIndexFeature{},
+		IndexConfigContract: contract,
+		Features:            map[string]interfaces.BuildTaskFieldIndexFeature{},
 	}
 	if resource.IndexConfig != nil {
-		buildTask.IndexConfig.PrimaryKeyFields = resource.IndexConfig.PrimaryKeyFields
-		buildTask.IndexConfig.IncrementalFields = resource.IndexConfig.IncrementalFields
 		defaultEmbeddingModel = resource.IndexConfig.DefaultEmbeddingModel
 		defaultFulltextAnalyzer = resource.IndexConfig.DefaultFulltextAnalyzer
 	}
@@ -553,7 +616,6 @@ func (bts *buildTaskService) fillBuildTaskIndexSnapshot(ctx context.Context, res
 		}
 	}
 
-	buildTask.IndexConfig.Fields = fields
 	return nil
 }
 
@@ -681,7 +743,11 @@ func (bts *buildTaskService) InternalMarkFailed(ctx context.Context, tx *sql.Tx,
 	if len(allowedStatuses) == 0 {
 		allowedStatuses = activeBuildTaskStatuses
 	}
-	return bts.bta.MarkFailed(ctx, tx, id, detail, allowedStatuses, time.Now().UnixMilli())
+	changed, err := bts.bta.MarkFailed(ctx, tx, id, detail, allowedStatuses, time.Now().UnixMilli())
+	if err == nil && changed && tx == nil {
+		bts.InternalNotifyFinished(ctx, id)
+	}
+	return changed, err
 }
 
 func (bts *buildTaskService) InternalMarkCancelled(ctx context.Context, tx *sql.Tx, id, detail string) (bool, error) {
@@ -705,7 +771,48 @@ func (bts *buildTaskService) InternalMarkCompleted(ctx context.Context, tx *sql.
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "BuildTaskService.InternalMarkCompleted")
 	defer span.End()
 
-	return bts.bta.MarkCompleted(ctx, tx, id, time.Now().UnixMilli())
+	changed, err := bts.bta.MarkCompleted(ctx, tx, id, time.Now().UnixMilli())
+	if err == nil && changed && tx == nil {
+		bts.InternalNotifyFinished(ctx, id)
+	}
+	return changed, err
+}
+
+// InternalNotifyFinished tells the task's creator that it completed or
+// failed, as tasknotify's rules say. The mark functions call it themselves
+// when they run without a transaction; a caller that passes one calls it
+// after the commit. It does nothing while notifications are off.
+func (bts *buildTaskService) InternalNotifyFinished(ctx context.Context, id string) {
+	if bts.np == nil {
+		return
+	}
+	task, err := bts.bta.GetByID(ctx, id)
+	if err != nil || task == nil {
+		logger.Warnf("skip notification for build task %s: %v", id, err)
+		return
+	}
+	// A keys build follows writes to the data, such as an action's: it is
+	// the system keeping the index in step, retried by its caller, and
+	// nobody started it in the task management page.
+	if task.ExecuteType == interfaces.BuildTaskExecuteTypeKeys {
+		return
+	}
+	notice := tasknotify.Task{ID: task.ID, Status: task.Status, TriggerType: task.TriggerType,
+		FinishTime: task.FinishTime, Creator: task.Creator}
+	if _, ok := tasknotify.Notification(tasknotify.BuildTask, notice); !ok {
+		return
+	}
+	if resources, err := bts.rs.InternalGetByIDs(ctx, []string{task.ResourceID}); err == nil {
+		if resource := resources[task.ResourceID]; resource != nil {
+			notice.ResourceName = resource.Name
+		}
+	}
+	if catalogs, err := bts.cs.InternalGetByIDs(ctx, []string{task.CatalogID}); err == nil {
+		if catalog := catalogs[task.CatalogID]; catalog != nil {
+			notice.CatalogName = catalog.Name
+		}
+	}
+	tasknotify.Publish(ctx, bts.np, tasknotify.BuildTask, notice)
 }
 
 // populateBuildTaskReferences 补齐任务当前关联的资源、目录和计划名称。
@@ -990,6 +1097,15 @@ func (bts *buildTaskService) validateStartBuildTaskStillCurrent(ctx context.Cont
 	}
 	if resource == nil {
 		return httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
+	}
+	if err := validateBuildTaskTarget(ctx, resource, buildTask.ExecuteType); err != nil {
+		return err
+	}
+	if resourcelogic.UsesResourceDataForIndexBuild(resource) {
+		resource, err = bts.fullBuildSource(ctx, resource)
+		if err != nil {
+			return err
+		}
 	}
 	if buildTask.ExecuteType == interfaces.BuildTaskExecuteTypeKeys && !resourcelogic.HasWritableLocalIndex(resource) {
 		return keysIndexUnavailable(ctx)

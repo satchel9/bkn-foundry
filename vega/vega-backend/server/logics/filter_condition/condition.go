@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 )
 
@@ -257,6 +258,15 @@ func NewFilterCondition(ctx context.Context, cfg *interfaces.FilterCondCfg,
 		return nil, err
 	}
 	if runtimeCfg != cfg {
+		// 等值和游标边界比较同时保留原始配置和解析值，供源连接器区分原生读数与公开字面量。
+		switch comparison := cond.(type) {
+		case *EqualCond:
+			comparison.Value = runtimeCfg.Value
+			return comparison, nil
+		case *GtCond:
+			comparison.Value = runtimeCfg.Value
+			return comparison, nil
+		}
 		return condFactory.New(ctx, runtimeCfg, fieldsMap)
 	}
 	return cond, nil
@@ -272,7 +282,7 @@ func OptimizeSingleValueIn(operation, valueFrom string, value any) (string, any)
 		return operation, value
 	}
 	switch values[0].(type) {
-	case bool, string, json.Number, time.Time,
+	case bool, string, json.Number, time.Time, common.CalendarValue,
 		int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return OperationEqual, values[0]
 	default:

@@ -32,8 +32,8 @@ const (
 	BinaryModeMetadata = "metadata"
 	BinaryModeContent  = "content"
 
-	ResourceQuerySourceLocalIndex = "local_index"
-	ResourceQuerySourceSource     = "source"
+	ResourceQueryFromLocalIndex = "local_index"
+	ResourceQueryFromSource     = "source"
 
 	ResourceValueReasonNotRequested = "not_requested"
 
@@ -62,6 +62,8 @@ type GroupByItem struct {
 	Property         string `json:"property"`                    // Grouping dimension
 	Description      string `json:"description,omitempty"`       // Documentation/debugging only
 	CalendarInterval string `json:"calendar_interval,omitempty"` // The calendar_interval parameter of date_histogram supports: minute, hour, day, week, month, quarter, year
+	// ResultAlias preserves the published group name when an index query uses a different source field.
+	ResultAlias string `json:"-"`
 }
 
 // HavingClause represents a HAVING clause for aggregation filtering.
@@ -100,6 +102,11 @@ type ResourceDataQueryParams struct {
 	// CursorEncoded keyset cursor values are injected by the query session; When not empty, use WHERE (sort_cols) > cursor instead of OFFSET
 	CursorEncoded string `json:"-"`
 
+	FullIndexBuild bool `json:"-"` // Uses the source read rules for an internal full index build.
+
+	// IndexKeywordFields binds logical names to physical Properties for a managed index query.
+	IndexKeywordFields map[string]*Property `json:"-"`
+
 	// Aggregate query related fields
 	Aggregation *Aggregation   `json:"aggregation,omitempty"` // Aggregation metric
 	GroupBy     []*GroupByItem `json:"group_by,omitempty"`    // Grouping dimension
@@ -115,19 +122,25 @@ type ResourceDataQueryResult struct {
 	Paging        *PagingResponse  `json:"paging,omitempty"`
 	QuerySource   string           `json:"query_source,omitempty"`
 	IsApproximate bool             `json:"is_approximate"`
-	IsSorted      bool             `json:"is_sorted"` // 非 API 资源显式排序时为 true。
+	IsSorted      bool             `json:"is_sorted"` // 实际执行至少一个请求排序项时为 true。
 	Warnings      []string         `json:"warnings,omitempty"`
 
 	SearchAfter []any    `json:"-"` // OpenSearch 下一页的查询位置。
 	ResourceIDs []string `json:"-"` // 本次查询解析到的资源 ID。
+	HasMore     bool     `json:"-"` // 已打开的源端读会话是否还有下一页。
 }
 
 // ColumnInfo 描述结果集中的一列。
 type ColumnInfo struct {
 	// NativeType 是源端报告的结果列类型，供行解码和逻辑视图类型推断使用。
 	NativeType string `json:"-"`
-	Name       string `json:"name"`
-	Type       string `json:"type"`
+	// NumPrecision 大于零时，NumScale 表示源端报告的 Decimal 结果列小数位数。
+	NumPrecision int `json:"-"`
+	NumScale     int `json:"-"`
+	// WallClock 由连接器指定，表示驱动的 time.Time 只承载无时区的日历读数。
+	WallClock bool   `json:"-"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
 }
 
 // ResourceValue is the JSON representation of a resource field that needs
@@ -138,6 +151,14 @@ type ResourceValue struct {
 	Mode       string `json:"mode"`
 	ByteLength *int64 `json:"byte_length,omitempty"`
 	Data       any    `json:"data,omitzero"`
+}
+
+// OutputName is the group key in the result and in aggregate sort requests.
+func (group *GroupByItem) OutputName() string {
+	if group.ResultAlias != "" {
+		return group.ResultAlias
+	}
+	return group.Property
 }
 
 // AggregateOutputAlias 解析实际输出的聚合列，包含 HAVING count(*) 生成的隐式计数列。

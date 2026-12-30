@@ -66,7 +66,8 @@ type SQLExecutionRequest struct {
 	NeedTotal              bool
 	ResourceDataResourceID string
 	ResourceDataUpdateTime int64
-	CursorValidator        SQLQueryCursorValidator
+	FullIndexBuild         bool // The initial build request can use ViewBinding to compare revisions.
+	ViewBinding            any
 }
 
 // RawQueryService runs public Raw Query requests and bound SQL from trusted callers.

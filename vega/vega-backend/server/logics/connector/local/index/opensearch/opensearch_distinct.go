@@ -13,6 +13,7 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/index"
 	osclient "github.com/opensearch-project/opensearch-go/v5"
 	"github.com/opensearch-project/opensearch-go/v5/opensearchapi"
 )
@@ -43,7 +45,7 @@ type exactDistinctGroup struct {
 
 // executeExactDistinct 在同一个 PIT 上枚举唯一组合。只保存每组计数，不累积全部唯一值。
 func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexName string, resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+	params *interfaces.ResourceDataQueryParams, fields map[string]interfaces.IndexFieldMeta) (*interfaces.ResourceDataQueryResult, error) {
 	timeout := exactDistinctTimeout
 	if params.Timeout > 0 && params.Timeout < timeout {
 		timeout = params.Timeout
@@ -58,33 +60,36 @@ func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexNam
 		return nil, interfaces.NewQueryExecutionBudgetError("exact_distinct_time", ctx.Err())
 	}
 
-	alias := params.Aggregation.Alias
-	if alias == "" {
-		alias = "__value"
+	alias := params.AggregateOutputAlias()
+	docValues := &docValueFields{
+		resource:      resource,
+		keywordFields: params.IndexKeywordFields,
+		sourceFields:  fields,
 	}
-	field, err := c.exactMatchFieldName(params.Aggregation.Property, resource.SchemaDefinition)
+	field, err := c.resolveExactDistinctField(params.Aggregation.Property, docValues, false)
 	if err != nil {
 		return nil, err
 	}
 	sources := make([]any, 0, len(params.GroupBy)+1)
+	groupFields := make(map[string]bool, len(params.GroupBy))
 	for i, group := range params.GroupBy {
-		if group.Property == alias {
+		name := group.OutputName()
+		if groupFields[name] {
+			return nil, interfaces.NewConditionBuildError("duplicate group_by field %q", name)
+		}
+		if name == alias {
 			return nil, interfaces.NewConditionBuildError("aggregate alias must not shadow a group_by field")
 		}
-		groupField, err := c.exactMatchFieldName(group.Property, resource.SchemaDefinition)
+		groupField, err := c.resolveExactDistinctField(group.Property, docValues, group.CalendarInterval != "")
 		if err != nil {
 			return nil, err
 		}
-		definition := map[string]any{
-			"field":          groupField,
-			"missing_bucket": true,
+		source, err := compositeGroupSource(i, group, groupField, resource.SchemaDefinition)
+		if err != nil {
+			return nil, err
 		}
-		kind := "terms"
-		if group.CalendarInterval != "" {
-			kind = "date_histogram"
-			definition["calendar_interval"] = group.CalendarInterval
-		}
-		sources = append(sources, map[string]any{strconv.Itoa(i): map[string]any{kind: definition}})
+		groupFields[name] = true
+		sources = append(sources, source)
 	}
 
 	// missing_bucket 保留只有空值的组；空值桶自身不增加 DISTINCT 计数。
@@ -106,12 +111,12 @@ func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexNam
 	}
 	filter := any(map[string]any{"match_all": map[string]any{}})
 	if params.ActualFilterCond != nil {
-		filter, err = c.ConvertFilterCondition(params.ActualFilterCond, resource.SchemaDefinition)
+		filter, err = c.ConvertFilterCondition(params.ActualFilterCond, resource.SchemaDefinition, fields)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := validateExactDistinctQuery(resource, params); err != nil {
+	if err := validateAggregateSortFields(params.Sort, groupFields, alias); err != nil {
 		return nil, err
 	}
 	pit, err := c.openAggregationPIT(ctx, indexName, "exact_distinct")
@@ -224,7 +229,7 @@ func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexNam
 						case json.Number:
 							value = json.Number(strings.Clone(string(key)))
 						}
-						group.row[cfg.Property] = value
+						group.row[cfg.OutputName()] = value
 					}
 					groups[string(encoded)] = group
 				}
@@ -303,7 +308,8 @@ func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexNam
 			}
 		}
 		for _, group := range params.GroupBy {
-			if comparison := compareAggregationValues(rows[i][group.Property], rows[j][group.Property]); comparison != 0 {
+			name := group.OutputName()
+			if comparison := compareAggregationValues(rows[i][name], rows[j][name]); comparison != 0 {
 				return comparison < 0
 			}
 		}
@@ -320,6 +326,7 @@ func (c *OpenSearchConnector) executeExactDistinct(ctx context.Context, indexNam
 	return &interfaces.ResourceDataQueryResult{
 		Entries:    rows,
 		TotalCount: total,
+		IsSorted:   len(params.GroupBy) > 0 && len(params.Sort) > 0,
 	}, nil
 }
 
@@ -366,7 +373,7 @@ func (c *OpenSearchConnector) aggregationSearch(ctx context.Context, query map[s
 	if err := jsoncodec.Unmarshal(body, &result); err != nil {
 		return nil, errors.New("decode aggregation response failed")
 	}
-	err = validateSearchResponse(&result, true)
+	err = validateSearchResponse(&result, query, false)
 	if errors.Is(err, errSearchTimedOut) {
 		err = interfaces.NewQueryExecutionBudgetError("aggregation_time", nil)
 	}
@@ -475,65 +482,64 @@ func matchesAggregationHaving(value any, operation string, params map[string]any
 	return false
 }
 
-// validateExactDistinctQuery 查找聚合和分组字段，检查逻辑类型后按资源类别分派。
-func validateExactDistinctQuery(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) error {
-	fields := []string{params.Aggregation.Property}
-	for _, group := range params.GroupBy {
-		fields = append(fields, group.Property)
+// resolveExactDistinctField 校验聚合或分组实际使用的字段能否保留原值。
+func (c *OpenSearchConnector) resolveExactDistinctField(name string, fields *docValueFields, calendarGroup bool) (string, error) {
+	resolved, err := c.resolveDocValueField(name, fields)
+	if err != nil {
+		return "", err
 	}
-	for i, field := range fields {
-		property := exactMatchProperty(field, resource.SchemaDefinition)
-		if property == nil {
-			return interfaces.NewConditionBuildError("field %q not found in schema", field)
-		}
-		scalar := interfaces.DataType_IsNumber(property.Type) || interfaces.DataType_IsString(property.Type) ||
-			interfaces.DataType_IsDate(property.Type) || property.Type == interfaces.DataType_Boolean
-		if !scalar {
-			return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q with its declared type", field)
-		}
-		var err error
-		switch resource.Category {
-		case interfaces.ResourceCategoryTable, interfaces.ResourceCategoryDataset:
-			err = validateManagedExactDistinctField(field, property)
-		case interfaces.ResourceCategoryIndex:
-			// 首项是原值去重字段；分组字段可显式选择日历间隔。
-			calendarGroup := i > 0 && params.GroupBy[i-1].CalendarInterval != ""
-			err = validateIndexExactDistinctField(field, property, resource.SchemaDefinition, calendarGroup)
-		}
-		if err != nil {
-			return err
-		}
+	resource := fields.resource
+	publicProperty := findPropertyByName(name, resource.SchemaDefinition)
+	property := exactMatchProperty(publicProperty.OriginalName, resource.SchemaDefinition)
+	if property == nil {
+		property = publicProperty
 	}
-	return nil
+	scalar := interfaces.DataType_IsNumber(property.Type) || interfaces.DataType_IsString(property.Type) ||
+		interfaces.DataType_IsDate(property.Type) || property.Type == interfaces.DataType_Boolean
+	if !scalar {
+		return "", interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q with its declared type", name)
+	}
+	switch resource.Category {
+	case interfaces.ResourceCategoryTable, interfaces.ResourceCategoryDataset,
+		interfaces.ResourceCategoryAPI, interfaces.ResourceCategoryLogicalView:
+		if property.OriginalType == index.DateNanosType && !calendarGroup {
+			return "", exactDateNanosDistinctError(name)
+		}
+		err = validateManagedExactDistinctField(name, property, fields.keywordFields)
+	case interfaces.ResourceCategoryIndex:
+		err = validateIndexExactDistinctField(name, resolved.native, resource.SchemaDefinition, calendarGroup)
+	}
+	if err != nil {
+		return "", err
+	}
+	return resolved.name, nil
 }
 
 // validateManagedExactDistinctField 按托管 schema 契约拒绝带有 ignore_above 的 keyword 特征。
-func validateManagedExactDistinctField(field string, property *interfaces.Property) error {
-	for _, feature := range property.Features {
-		if feature.FeatureType == interfaces.PropertyFeatureType_Keyword {
-			return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q: ignore_above may omit values from the index; query the source or allow approximation", field)
-		}
+func validateManagedExactDistinctField(field string, property *interfaces.Property, keywordFields map[string]*interfaces.Property) error {
+	var usesKeyword bool
+	if keywordFields != nil {
+		_, usesKeyword = keywordFields[field]
+	} else {
+		usesKeyword = slices.ContainsFunc(property.Features, func(feature interfaces.PropertyFeature) bool {
+			return feature.FeatureType == interfaces.PropertyFeatureType_Keyword
+		})
+	}
+	if usesKeyword {
+		return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q: ignore_above may omit values from the index; query the source or allow approximation", field)
 	}
 	return nil
 }
 
 // validateIndexExactDistinctField 检查外部 index 的字段配置和父级结构。
 func validateIndexExactDistinctField(field string, property *interfaces.Property, schema []*interfaces.Property, calendarGroup bool) error {
-	if property.OriginalType == "date_nanos" && !calendarGroup {
-		return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q: date_nanos aggregation uses millisecond precision; query the source or allow approximation", field)
+	if property == nil {
+		return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q without source field metadata", field)
 	}
-	if property.OriginalType == "alias" {
-		return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q with its declared type", field)
+	if property.OriginalType == index.DateNanosType && !calendarGroup {
+		return exactDateNanosDistinctError(field)
 	}
 	config := property.Attributes
-	if property.Type == interfaces.DataType_Text {
-		for _, feature := range property.Features {
-			if feature.FeatureType == interfaces.PropertyFeatureType_Keyword {
-				config = feature.Config
-				break
-			}
-		}
-	}
 	if config["ignore_above"] != nil {
 		return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q: ignore_above may omit values from the index; query the source or allow approximation", field)
 	}
@@ -543,9 +549,13 @@ func validateIndexExactDistinctField(field string, property *interfaces.Property
 	}
 	for _, parent := range schema {
 		if parent != nil && (parent.OriginalType == "nested" || parent.Attributes["enabled"] == false) &&
-			strings.HasPrefix(propertyPhysicalFieldName(property), propertyPhysicalFieldName(parent)+".") {
+			strings.HasPrefix(property.OriginalName, parent.OriginalName+".") {
 			return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q under its parent configuration", field)
 		}
 	}
 	return nil
+}
+
+func exactDateNanosDistinctError(field string) error {
+	return interfaces.NewConditionBuildError("cannot guarantee exact count_distinct for field %q: date_nanos aggregation uses millisecond precision; query the source or allow approximation", field)
 }

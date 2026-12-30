@@ -41,13 +41,13 @@ func runGraph(t *testing.T, data map[string][]map[string]any, query string,
 		return nil, nil, err
 	}
 	api := newFakeDataAPI(data)
-	_, rows, err := runBindJoin(context.Background(), read.flat, schema, api.read,
+	_, rows, err := runBindJoin(context.Background(), read.flat, schema, api.read, nil,
 		defaultBindJoinLimits, interfaces.CYPHER_DEFAULT_LIMIT)
 	if err != nil {
 		return nil, nil, err
 	}
 	if read.chosen != nil {
-		_, chosen, err := runBindJoin(context.Background(), read.chosen, schema, api.read,
+		_, chosen, err := runBindJoin(context.Background(), read.chosen, schema, api.read, nil,
 			defaultBindJoinLimits, interfaces.CYPHER_DEFAULT_LIMIT)
 		if err != nil {
 			return nil, nil, err
@@ -256,6 +256,17 @@ func TestGraphConstantsAndMaps(t *testing.T) {
 	entries = mustRunGraph(t, "MATCH (o:Order) WHERE o.id = 1 RETURN {id: o.id, region: o.region, nested: {flag: true}} AS m", nil)
 	if got := asJSON(t, entries); got != `[{"m":{"id":1,"nested":{"flag":true},"region":"east"}}]` {
 		t.Fatalf("entries = %s", got)
+	}
+}
+
+// A value a WITH passed on is no key of a node, so it cannot stand beside a
+// list of matched nodes.
+func TestGraphPassedValueBesideCollectIsRefused(t *testing.T) {
+	plan, _ := compileBindJoin(t, "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WITH c, count(o) AS n "+
+		"MATCH (o2:Order)-[:PLACED_BY]->(c) RETURN n, collect(o2) AS orders", nil)
+	_, err := planGraphRead(plan, DialectMySQL, 1000)
+	if err == nil || !strings.Contains(err.Error(), "beside collect, return nodes, relationships, properties or constants") {
+		t.Fatalf("err = %v, want the passed value refused", err)
 	}
 }
 

@@ -34,6 +34,30 @@ type fakeDataAPI struct {
 	reads   []fakeRead
 	refuse  map[string]bool
 	cursors int
+	// apis makes resources behave as HTTP API resources do; see fakeAPI.
+	apis map[string]fakeAPI
+	// pageLimits is the page size an API resource's cursor keeps.
+	pageLimits map[string]int
+	// closed lists the cursors released before their end.
+	closed []string
+}
+
+// fakeAPI is an HTTP API resource behind vega-backend: it returns rows in its
+// own order whatever sort is asked for, and it refuses a page larger than its
+// paging rule allows. With no paging rule (pageLimit 0) it takes no page size
+// at all and returns every row at once.
+type fakeAPI struct {
+	pageLimit int
+}
+
+func (a fakeAPI) checkLimit(limit int) error {
+	switch {
+	case a.pageLimit == 0 && limit != 0:
+		return &interfaces.VegaResourceQueryParameterError{PublicDetails: "this API Resource does not support paging"}
+	case a.pageLimit > 0 && limit > a.pageLimit:
+		return &interfaces.VegaResourceQueryParameterError{PublicDetails: "API paging limit exceeds the Resource maximum"}
+	}
+	return nil
 }
 
 type fakeRead struct {
@@ -42,7 +66,16 @@ type fakeRead struct {
 }
 
 func newFakeDataAPI(tables map[string][]map[string]any) *fakeDataAPI {
-	return &fakeDataAPI{tables: tables, pending: map[string][]map[string]any{}, refuse: map[string]bool{}}
+	return &fakeDataAPI{tables: tables, pending: map[string][]map[string]any{}, refuse: map[string]bool{},
+		pageLimits: map[string]int{}}
+}
+
+// close releases a cursor, as DELETE /resources/cursors/{cursor} does.
+func (f *fakeDataAPI) close(_ context.Context, cursor string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = append(f.closed, cursor)
+	delete(f.pending, cursor)
 }
 
 func (f *fakeDataAPI) read(_ context.Context, resourceID string,
@@ -58,10 +91,26 @@ func (f *fakeDataAPI) read(_ context.Context, resourceID string,
 		if params.FilterCondition != nil || params.OutputFields != nil || params.Sort != nil {
 			return nil, fmt.Errorf("cursor continuation must contain only paging.cursor")
 		}
-		return f.page(f.pending[cursor], 0), nil
+		rows, open := f.pending[cursor]
+		if !open {
+			return nil, fmt.Errorf("cursor %s is not open", cursor)
+		}
+		delete(f.pending, cursor)
+		limit := f.pageLimits[cursor]
+		response := f.page(rows, limit)
+		if response.Paging.NextCursor != nil && limit > 0 {
+			f.pageLimits[*response.Paging.NextCursor] = limit
+		}
+		return response, nil
 	}
 	if params.IgnoreLocalIndex == nil || !*params.IgnoreLocalIndex {
 		return nil, fmt.Errorf("the executor must read the data source, not a local index")
+	}
+	api, isAPI := f.apis[resourceID]
+	if isAPI {
+		if err := api.checkLimit(params.Paging.Limit); err != nil {
+			return nil, err
+		}
 	}
 	var matched []map[string]any
 	for _, row := range f.tables[resourceID] {
@@ -76,6 +125,25 @@ func (f *fakeDataAPI) read(_ context.Context, resourceID string,
 			}
 			matched = append(matched, projected)
 		}
+	}
+	if isAPI {
+		if api.pageLimit == 0 {
+			return &interfaces.DatasetQueryResponse{Entries: matched, Paging: &interfaces.ResourceDataPagingResult{}}, nil
+		}
+		limit := params.Paging.Limit
+		if limit == 0 {
+			limit = api.pageLimit
+		}
+		if params.Paging.Mode == interfaces.VEGA_PAGING_MODE_SINGLE {
+			// One page, and no cursor to the rest.
+			return &interfaces.DatasetQueryResponse{Entries: matched[:min(limit, len(matched))],
+				Paging: &interfaces.ResourceDataPagingResult{}}, nil
+		}
+		response := f.page(matched, limit)
+		if response.Paging.NextCursor != nil {
+			f.pageLimits[*response.Paging.NextCursor] = limit
+		}
+		return response, nil
 	}
 	sort.SliceStable(matched, func(i, j int) bool {
 		for _, s := range params.Sort {
@@ -288,9 +356,9 @@ func bindJoinSchema(t *testing.T) *Schema {
 func bindJoinData() map[string][]map[string]any {
 	return map[string][]map[string]any{
 		"res_order": {
-			{"f_id": 1, "f_prev": nil, "f_cust": "c1", "f_region": "east", "f_amount": 50, "f_placed": "2024-01-01T00:00:00Z"},
-			{"f_id": 2, "f_prev": 1, "f_cust": "c1", "f_region": "west", "f_amount": 70, "f_placed": "2024-01-31T23:59:59Z"},
-			{"f_id": 3, "f_prev": 2, "f_cust": "c2", "f_region": "east", "f_amount": 20, "f_placed": "2024-02-01T00:00:00Z"},
+			{"f_id": 1, "f_prev": nil, "f_cust": "c1", "f_region": "east", "f_amount": 50, "f_placed": "2024-01-01T00:00:00"},
+			{"f_id": 2, "f_prev": 1, "f_cust": "c1", "f_region": "west", "f_amount": 70, "f_placed": "2024-01-31T23:59:59"},
+			{"f_id": 3, "f_prev": 2, "f_cust": "c2", "f_region": "east", "f_amount": 20, "f_placed": "2024-02-01T00:00:00"},
 			{"f_id": 4, "f_prev": nil, "f_cust": "c2", "f_region": nil, "f_amount": nil, "f_placed": nil},
 		},
 		"res_customer": {
@@ -332,7 +400,7 @@ func runFake(t *testing.T, api *fakeDataAPI, limits bindJoinLimits, query string
 	parameters map[string]any) ([][]any, error) {
 	t.Helper()
 	plan, schema := compileBindJoin(t, query, parameters)
-	_, entries, err := runBindJoin(context.Background(), plan, schema, api.read, limits, interfaces.CYPHER_DEFAULT_LIMIT)
+	_, entries, err := runBindJoin(context.Background(), plan, schema, api.read, api.close, limits, interfaces.CYPHER_DEFAULT_LIMIT)
 	if err != nil {
 		return nil, err
 	}
@@ -396,6 +464,12 @@ func TestBindJoinResults(t *testing.T) {
 			name:  "optional match condition narrows what attaches, not the result",
 			query: "MATCH (o:Order) OPTIONAL MATCH (o)<-[:BELONGS_TO]-(i:Item {id: 12}) RETURN o.id AS ord, i.id AS item ORDER BY ord",
 			want:  [][]any{{1, 12}, {2, nil}, {3, nil}, {4, nil}},
+		},
+		{
+			name: "optional match condition on the earlier node narrows what attaches, not the result",
+			query: "MATCH (o:Order) OPTIONAL MATCH (o)<-[:BELONGS_TO]-(i:Item) WHERE o.region = 'west' " +
+				"RETURN o.id AS ord, i.id AS item ORDER BY ord",
+			want: [][]any{{1, nil}, {2, 13}, {3, nil}, {4, nil}},
 		},
 		{
 			name:  "undirected relationship matches both readings once",
@@ -591,7 +665,7 @@ func TestPushFilter(t *testing.T) {
 		{name: "never under not is always", predicate: PlanNegation{Operand: PlanNever{}}, constant: &alwaysTrue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pushed, ok := pushFilter(tc.predicate)
+			pushed, ok := pushFilter(tc.predicate, nil)
 			if tc.refused {
 				if ok {
 					t.Fatalf("pushed %v, want it left to the executor", pushed)
@@ -639,6 +713,15 @@ type accountDataAPI struct {
 	readContexts []context.Context
 	// resources is where each resource lives, as vega-backend reports it.
 	resources map[string]*interfaces.VegaResource
+}
+
+// CloseResourceDataCursor releases a cursor, as a read that stops before its
+// last page does.
+func (v *accountDataAPI) CloseResourceDataCursor(ctx context.Context, cursor string, _ bool) error {
+	if v.api != nil {
+		v.api.close(ctx, cursor)
+	}
+	return nil
 }
 
 func (v *accountDataAPI) QueryResourceData(ctx context.Context, resourceID string,
@@ -876,7 +959,7 @@ func TestBindJoinComputesWithNumericStringsLikeMySQL(t *testing.T) {
 	api := newFakeDataAPI(data)
 
 	plan, schema := compileBindJoin(t, "MATCH (o:Order) RETURN sum(o.amount) AS s, max(o.amount) AS hi", nil)
-	columns, entries, err := runBindJoin(context.Background(), plan, schema, api.read, defaultBindJoinLimits, 1000)
+	columns, entries, err := runBindJoin(context.Background(), plan, schema, api.read, nil, defaultBindJoinLimits, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +1023,7 @@ func TestBindJoinContainsMatchesLiterally(t *testing.T) {
 			t.Fatalf("%s: rows = %v, want %v", query, rows, want)
 		}
 	}
-	pushed, _ := pushFilter(PlanStringMatch{Column: "f", Operator: Contains, Value: `50%\x`})
+	pushed, _ := pushFilter(PlanStringMatch{Column: "f", Operator: Contains, Value: `50%\x`}, nil)
 	if got := pushed.condition["value"]; got != `%50\%\\x%` {
 		t.Fatalf("like value = %q", got)
 	}
@@ -967,7 +1050,7 @@ func TestLikePushdownKeepsCypherTextSeparateFromStoredPatterns(t *testing.T) {
 		{"negated stored pattern", PlanNegation{Operand: PlanStringMatch{Column: "name", Operator: LikePattern, Value: "苹果"}}, "not_like", "苹果"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pushed, ok := pushFilter(tc.predicate)
+			pushed, ok := pushFilter(tc.predicate, nil)
 			if !ok || pushed.condition["operation"] != tc.operation || pushed.condition["value"] != tc.value {
 				t.Fatalf("pushFilter = %+v, %v; want %s %q", pushed, ok, tc.operation, tc.value)
 			}
@@ -980,7 +1063,7 @@ func TestLikePushdownKeepsCypherTextSeparateFromStoredPatterns(t *testing.T) {
 				if negated {
 					predicate = PlanNegation{Operand: predicate}
 				}
-				pushed, ok := pushFilter(predicate)
+				pushed, ok := pushFilter(predicate, nil)
 				if ok != (operator != EndsWith) {
 					t.Fatalf("%s changed its existing pushdown capability", operator)
 				}
@@ -1033,7 +1116,7 @@ func TestPushFilterNestsLargeJunctions(t *testing.T) {
 	for i := range operands {
 		operands[i] = PlanCondition{Column: "f", Operator: "=", Value: Literal{Kind: LiteralInteger, Integer: int64(i)}}
 	}
-	pushed, ok := pushFilter(PlanLogical{Operator: "OR", Operands: operands})
+	pushed, ok := pushFilter(PlanLogical{Operator: "OR", Operands: operands}, nil)
 	if !ok {
 		t.Fatal("not pushed")
 	}
@@ -1058,9 +1141,8 @@ func TestPushFilterNestsLargeJunctions(t *testing.T) {
 	}
 }
 
-// #2203 review: a date property is compared by wall-clock time in the
-// executor, never pushed, since vega-backend only takes epoch milliseconds or
-// RFC 3339 for one and converts them in its session's zone.
+// Ordinary date filters remain in memory so bind join compares calendar values
+// at their full precision regardless of the resource's selected read path.
 func TestBindJoinComparesDatesByWallClock(t *testing.T) {
 	rows, api := mustRunFake(t, "MATCH (o:Order) WHERE o.placed_at >= '2024-01-01' AND o.placed_at < '2024-02-01' "+
 		"AND o.region IN ['east', 'west'] RETURN o.id ORDER BY o.id", nil)
@@ -1124,7 +1206,7 @@ func TestBindJoinSortsKeylessTablesByEveryColumn(t *testing.T) {
 	plan, schema := compileBindJoin(t, "MATCH (c:Customer) RETURN DISTINCT c.name", nil)
 	schema.objectTypesByID["ot_customer"].PrimaryKeys = nil
 	api := newFakeDataAPI(bindJoinData())
-	if _, _, err := runBindJoin(context.Background(), plan, schema, api.read, defaultBindJoinLimits, 1000); err != nil {
+	if _, _, err := runBindJoin(context.Background(), plan, schema, api.read, nil, defaultBindJoinLimits, 1000); err != nil {
 		t.Fatal(err)
 	}
 	var sorted []string

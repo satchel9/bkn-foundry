@@ -533,7 +533,8 @@ type APIKey struct {
 	Masked      string `gorm:"size:64"`             // one-time display hint, e.g. "bak_2882****SWua"; safe to list
 	SecretHash  string `gorm:"size:128"`            // sha256 hex of the secret half
 	// ExpiresAt nil = never expires (explicit opt-in by the issuer). LastUsedAt is
-	// updated on each successful verify so stale/leaked keys can be spotted/reaped.
+	// updated by successful verifies, at most once a minute, so stale/leaked keys
+	// can be spotted/reaped.
 	ExpiresAt  *time.Time `gorm:"index"`
 	LastUsedAt *time.Time
 	Enabled    bool
@@ -604,7 +605,7 @@ func AllModels() []any {
 		&Group{}, &GroupMember{}, &ResourceType{}, &Operation{},
 		&AuditLog{}, &AccessLog{}, &AuthzDecision{}, &APIKey{}, &License{}, &ResourceParent{},
 		&ManagedProxyAccount{}, &ProxyGrantSource{}, &ProxyGrantPolicy{},
-		&BuildGrant{}, &BuildGrantVersion{}, &ExecutionGrant{},
+		&BuildGrant{}, &BuildGrantVersion{}, &ExecutionGrant{}, &StandingGrant{},
 		&ProxyGrantAuditLog{}, &AuthorizationGrant{},
 		&OAuthAccessOrigin{}, &OAuthClientSyncState{},
 		&PermissionRequest{}, &PermissionRequestOperation{}, &PermissionRequestDecision{}, &PermissionRequestReviewer{},

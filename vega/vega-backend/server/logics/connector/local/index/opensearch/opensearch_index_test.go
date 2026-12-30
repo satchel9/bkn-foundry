@@ -19,18 +19,30 @@ import (
 )
 
 func TestOpenSearchConnectorCreateIndex(t *testing.T) {
-	for _, indexName := range []string{"vega-dataset-test", "vega-build-test"} {
-		t.Run(indexName, func(t *testing.T) {
+	for _, tc := range []struct {
+		indexName     string
+		strictMapping bool
+	}{
+		{indexName: "vega-dataset-test"},
+		{indexName: "vega-build-test", strictMapping: true},
+	} {
+		t.Run(tc.indexName, func(t *testing.T) {
 			calls := 0
 			client, err := newTestOpenSearchClient(t, opensearch.Config{Transport: datasetTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				assert.Equal(t, "/"+indexName, r.URL.Path)
+				assert.Equal(t, "/"+tc.indexName, r.URL.Path)
 				status, body := http.StatusNotFound, ""
 				if r.Method == http.MethodPut {
 					var config map[string]any
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&config))
 					assert.Equal(t, map[string]any{"knn": true}, config["settings"].(map[string]any)["index"])
-					assert.Equal(t, map[string]any{"resource_id": "resource"}, config["mappings"].(map[string]any)["_meta"])
+					mapping := config["mappings"].(map[string]any)
+					assert.Equal(t, map[string]any{"resource_id": "resource"}, mapping["_meta"])
+					if tc.strictMapping {
+						assert.Equal(t, "strict", mapping["dynamic"])
+					} else {
+						assert.NotContains(t, mapping, "dynamic")
+					}
 					status, body = http.StatusOK, `{"acknowledged":true}`
 				} else {
 					assert.Equal(t, http.MethodHead, r.Method)
@@ -38,7 +50,8 @@ func TestOpenSearchConnectorCreateIndex(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})})
 			require.NoError(t, err)
-			err = (&OpenSearchConnector{client: client}).CreateIndex(context.Background(), indexName, map[string]any{"title": map[string]any{"type": "keyword"}}, map[string]string{"resource_id": "resource"})
+			err = (&OpenSearchConnector{client: client}).CreateIndex(context.Background(), tc.indexName,
+				map[string]any{"title": map[string]any{"type": "keyword"}}, map[string]string{"resource_id": "resource"}, tc.strictMapping)
 			require.NoError(t, err)
 			assert.Equal(t, 2, calls)
 		})
@@ -83,4 +96,81 @@ func TestUpdateIndexOnlyUpdatesMapping(t *testing.T) {
 		"HEAD /dataset-1",
 		"PUT /dataset-1/_mapping",
 	}, requests)
+}
+
+func TestUpdateIndexUsesSuppliedDateFormats(t *testing.T) {
+	properties := map[string]any{
+		"legacy_day": map[string]any{"type": "date"},
+		"created_at": map[string]any{"type": "date", "format": "strict_date_time"},
+	}
+	var requests []string
+	client, err := newTestOpenSearchClient(t, opensearch.Config{Transport: datasetTransport(func(r *http.Request) (*http.Response, error) {
+		request := r.Method + " " + r.URL.Path
+		requests = append(requests, request)
+		body := ""
+		switch request {
+		case "HEAD /dataset-1":
+		case "PUT /dataset-1/_mapping":
+			var mapping struct {
+				Properties map[string]any `json:"properties"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&mapping))
+			assert.Equal(t, properties, mapping.Properties)
+			body = `{"acknowledged":true}`
+		default:
+			t.Fatalf("unexpected request: %s", request)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})})
+	require.NoError(t, err)
+	require.NoError(t, (&OpenSearchConnector{client: client}).UpdateIndex(t.Context(), "dataset-1", properties))
+	assert.Equal(t, []string{"HEAD /dataset-1", "PUT /dataset-1/_mapping"}, requests)
+}
+
+func TestUpdateIndexPreservesExistingVectorMethod(t *testing.T) {
+	const oldMethod = `{"name":"hnsw","engine":"lucene","parameters":{"ef_construction":256}}`
+	const newMethod = `{"name":"hnsw","engine":"lucene","space_type":"cosinesimil","parameters":{"ef_construction":256,"m":48}}`
+	properties := map[string]any{
+		"existing_vector": map[string]any{"type": "knn_vector", "dimension": 3, "method": json.RawMessage(newMethod)},
+		"new_vector":      map[string]any{"type": "knn_vector", "dimension": 4, "method": json.RawMessage(newMethod)},
+	}
+	var requests []string
+	client, err := newTestOpenSearchClient(t, opensearch.Config{Transport: datasetTransport(func(r *http.Request) (*http.Response, error) {
+		request := r.Method + " " + r.URL.Path
+		requests = append(requests, request)
+		var body string
+		switch request {
+		case "HEAD /dataset-1":
+		case "GET /dataset-1/_mapping":
+			body = `{"dataset-1":{"mappings":{"properties":{"existing_vector":{"type":"knn_vector","dimension":3,"method":` + oldMethod + `}}}}}`
+		case "PUT /dataset-1/_mapping":
+			var mapping struct {
+				Properties map[string]struct {
+					Dimension int             `json:"dimension"`
+					Method    json.RawMessage `json:"method"`
+				} `json:"properties"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&mapping))
+			assert.JSONEq(t, oldMethod, string(mapping.Properties["existing_vector"].Method))
+			assert.JSONEq(t, newMethod, string(mapping.Properties["new_vector"].Method))
+			assert.Equal(t, 3, mapping.Properties["existing_vector"].Dimension)
+			assert.Equal(t, 4, mapping.Properties["new_vector"].Dimension)
+			body = `{"acknowledged":true}`
+		default:
+			t.Fatalf("unexpected request: %s", request)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})})
+	require.NoError(t, err)
+	require.NoError(t, (&OpenSearchConnector{client: client}).UpdateIndex(t.Context(), "dataset-1", properties))
+	assert.Equal(t, []string{"HEAD /dataset-1", "GET /dataset-1/_mapping", "PUT /dataset-1/_mapping"}, requests)
+	assert.Equal(t, json.RawMessage(newMethod), properties["existing_vector"].(map[string]any)["method"])
 }

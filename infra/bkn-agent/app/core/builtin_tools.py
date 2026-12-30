@@ -19,7 +19,7 @@ ContextVar for that request, never off a module global.
 import contextvars
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from pydantic import BaseModel
 
@@ -36,7 +36,7 @@ class Run:
     """One execution as a provider sees it."""
 
     provider: "Provider"
-    kn_id: str
+    kn_id: str | None
     context: BaseModel
     account_id: str
     account_type: str
@@ -45,6 +45,7 @@ class Run:
     # The execution's run_id, for what the tools record to name the run that
     # wrote it; empty outside an execution.
     run_id: str = ""
+    project_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,14 @@ class Provider:
     # provider's tool results so the page can show it before the run ends.
     # None when nothing new was planned.
     progress: Optional[Callable[[Run], Any]] = None
+    # Checks the answer against what the run found, given the question and the
+    # answer: a note on what disagrees, or None. A note asks the model for one
+    # tool-free rewrite, which is checked again; the last call sees the answer
+    # the run returns, so result() can report what still disagrees.
+    review: Callable[[Run, str, str], str | None] | None = None
+    # How far each tool may act on its own (app.core.autonomy.ToolPolicy), for an
+    # entry point that applies it. A tool without one asks the user first.
+    policies: Mapping[str, Any] = field(default_factory=dict)
 
 
 _providers: dict[str, Provider] = {}

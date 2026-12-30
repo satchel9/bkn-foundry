@@ -26,11 +26,11 @@ type queryViewService struct {
 	params   *interfaces.ResourceDataQueryParams
 }
 
-func (*queryViewService) ValidateRequest(context.Context, *interfaces.ResourceRequest) error {
+func (*queryViewService) ValidateRequest(context.Context, *interfaces.CreateResourceRequest) error {
 	return nil
 }
 
-func (*queryViewService) Prepare(context.Context, *interfaces.ResourceRequest) (*interfaces.PreparedLogicalView, error) {
+func (*queryViewService) Prepare(context.Context, *interfaces.CreateResourceRequest) (*interfaces.PreparedLogicalView, error) {
 	return nil, errors.New("preparation is not expected")
 }
 
@@ -40,7 +40,7 @@ func (viewService *queryViewService) QueryWithPaging(_ context.Context, resource
 	return &interfaces.ResourceDataQueryResult{Entries: []map[string]any{{"id": "row-1"}}, Paging: &interfaces.PagingResponse{}}, nil
 }
 
-func (*queryViewService) PreviewLogicalView(context.Context, *interfaces.ResourceRequest) (*interfaces.ResourcePreview, error) {
+func (*queryViewService) PreviewLogicalView(context.Context, *interfaces.CreateResourceRequest) (*interfaces.ResourcePreview, error) {
 	return nil, errors.New("preview is not expected")
 }
 
@@ -52,8 +52,24 @@ func (*queryViewService) LogicalViewChangedForBuild(*interfaces.Resource, *inter
 	return false
 }
 
-func (*queryViewService) PrepareQuerySources(ctx context.Context, _ interfaces.QueryFormat, _ any, _ []*interfaces.Resource) (*interfaces.PreparedQuerySources, error) {
+func (*queryViewService) ValidateIndexSource(context.Context, *interfaces.Resource) error {
+	return errors.New("index source validation is not expected")
+}
+
+func (*queryViewService) PrepareQuerySources(ctx context.Context, _ interfaces.QueryFormat, _ any, _ []*interfaces.Resource, _ interfaces.PagingMode) (*interfaces.PreparedQuerySources, error) {
 	return nil, httperrors.NewHTTPError(ctx, http.StatusNotImplemented, httperrors.PublicError_NotImplemented)
+}
+
+func (*queryViewService) ValidateSQLCursor(context.Context, []*interfaces.Resource, any) error {
+	return errors.New("SQL cursor validation is not expected")
+}
+
+func (*queryViewService) ValidateRawDSLCursor(context.Context, *interfaces.Resource, any) error {
+	return errors.New("DSL cursor validation is not expected")
+}
+
+func (*queryViewService) ProjectRawDSLResult(context.Context, any, *interfaces.ResourceDataQueryResult) (*interfaces.ResourceDataQueryResult, error) {
+	return nil, errors.New("DSL result projection is not expected")
 }
 
 func TestResourceDataServiceQueryWithPagingUsesLogicalViewService(t *testing.T) {
@@ -67,7 +83,7 @@ func TestResourceDataServiceQueryWithPagingUsesLogicalViewService(t *testing.T) 
 	resources.EXPECT().CheckResourcePermission(gomock.Any(), "view-1", interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
 	service := &resourceDataService{rs: resources}
 	view := &interfaces.Resource{
-		ID: "view-1", Category: interfaces.ResourceCategoryLogicalView,
+		EntityMetadata: interfaces.EntityMetadata{ID: "view-1"}, Category: interfaces.ResourceCategoryLogicalView,
 		Enabled: true, Status: interfaces.ResourceStatusActive,
 		SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_String}},
 	}
@@ -90,7 +106,7 @@ func TestResourceDataServiceQueryWithPagingWithoutLogicalViewService(t *testing.
 	resources := vmock.NewMockResourceService(ctrl)
 	resources.EXPECT().CheckResourcePermission(gomock.Any(), "view-1", interfaces.OPERATION_TYPE_QUERY_DATA).Return(nil)
 	service := &resourceDataService{rs: resources}
-	view := &interfaces.Resource{ID: "view-1", Category: interfaces.ResourceCategoryLogicalView,
+	view := &interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "view-1"}, Category: interfaces.ResourceCategoryLogicalView,
 		Enabled: true, Status: interfaces.ResourceStatusActive,
 		SchemaDefinition: []*interfaces.Property{{Name: "id", Type: interfaces.DataType_String}}}
 

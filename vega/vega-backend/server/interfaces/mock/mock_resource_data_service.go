@@ -57,19 +57,34 @@ func (mr *MockResourceDataServiceMockRecorder) QueryByID(ctx, resourceID, params
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryByID", reflect.TypeOf((*MockResourceDataService)(nil).QueryByID), ctx, resourceID, params)
 }
 
-// QuerySourcePage mocks base method.
-func (m *MockResourceDataService) QuerySourcePage(ctx context.Context, resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+// QueryLocalIndexWithPaging mocks base method.
+func (m *MockResourceDataService) QueryLocalIndexWithPaging(ctx context.Context, resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "QuerySourcePage", ctx, resource, params)
+	ret := m.ctrl.Call(m, "QueryLocalIndexWithPaging", ctx, resource, params)
+	ret0, _ := ret[0].(*interfaces.ResourceDataQueryResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// QueryLocalIndexWithPaging indicates an expected call of QueryLocalIndexWithPaging.
+func (mr *MockResourceDataServiceMockRecorder) QueryLocalIndexWithPaging(ctx, resource, params any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryLocalIndexWithPaging", reflect.TypeOf((*MockResourceDataService)(nil).QueryLocalIndexWithPaging), ctx, resource, params)
+}
+
+// QuerySourcePage mocks base method.
+func (m *MockResourceDataService) QuerySourcePage(ctx context.Context, resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams, session *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "QuerySourcePage", ctx, resource, params, session)
 	ret0, _ := ret[0].(*interfaces.ResourceDataQueryResult)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // QuerySourcePage indicates an expected call of QuerySourcePage.
-func (mr *MockResourceDataServiceMockRecorder) QuerySourcePage(ctx, resource, params any) *gomock.Call {
+func (mr *MockResourceDataServiceMockRecorder) QuerySourcePage(ctx, resource, params, session any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySourcePage", reflect.TypeOf((*MockResourceDataService)(nil).QuerySourcePage), ctx, resource, params)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QuerySourcePage", reflect.TypeOf((*MockResourceDataService)(nil).QuerySourcePage), ctx, resource, params, session)
 }
 
 // QueryWithPaging mocks base method.
@@ -85,4 +100,18 @@ func (m *MockResourceDataService) QueryWithPaging(ctx context.Context, resource 
 func (mr *MockResourceDataServiceMockRecorder) QueryWithPaging(ctx, resource, params any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "QueryWithPaging", reflect.TypeOf((*MockResourceDataService)(nil).QueryWithPaging), ctx, resource, params)
+}
+
+// ResolveNativeIndexVectorConditions mocks base method.
+func (m *MockResourceDataService) ResolveNativeIndexVectorConditions(ctx context.Context, source *interfaces.Resource, cfg *interfaces.FilterCondCfg) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResolveNativeIndexVectorConditions", ctx, source, cfg)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ResolveNativeIndexVectorConditions indicates an expected call of ResolveNativeIndexVectorConditions.
+func (mr *MockResourceDataServiceMockRecorder) ResolveNativeIndexVectorConditions(ctx, source, cfg any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResolveNativeIndexVectorConditions", reflect.TypeOf((*MockResourceDataService)(nil).ResolveNativeIndexVectorConditions), ctx, source, cfg)
 }

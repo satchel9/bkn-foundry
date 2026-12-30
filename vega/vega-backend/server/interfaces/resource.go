@@ -6,6 +6,8 @@
 
 package interfaces
 
+import "regexp"
+
 const (
 	ResourceCategoryTable       string = "table"
 	ResourceCategoryFile        string = "file"
@@ -44,6 +46,16 @@ const (
 	MaxLength_PropertyDescription        = 1000
 	MaxLength_PropertyFeatureDescription = 1000
 
+	// FieldID is the document identifier returned by index queries.
+	FieldID = "_id"
+	// FieldScore is the relevance score returned by index queries.
+	FieldScore = "_score"
+	// FieldVector is the vector field reserved for built-in datasets.
+	FieldVector = "_vector"
+
+	// CustomPublicFieldNamePattern defines the allowed syntax for a user-defined alias.
+	CustomPublicFieldNamePattern = `^[A-Za-z][A-Za-z0-9_]{0,254}$`
+
 	// LocalIndexKeywordSubfieldName is the default keyword multi-field name in managed indexes.
 	LocalIndexKeywordSubfieldName = "keyword"
 	// LocalIndexFulltextSubfieldName is the default full-text multi-field name in managed indexes.
@@ -77,16 +89,18 @@ var RESOURCE_SORT = map[string]struct{}{
 	ResourceSortUpdateTime: {},
 }
 
+var (
+	customPublicFieldNameRegexp      = regexp.MustCompile(CustomPublicFieldNamePattern)
+	unsupportedPublicFieldNameRegexp = regexp.MustCompile(`[^A-Za-z0-9_]+`)
+)
+
 // Resource represents a Data Resource entity.
 type Resource struct {
-	ID          string   `json:"id"`
-	CatalogID   string   `json:"catalog_id"`
-	Name        string   `json:"name"`
-	Tags        []string `json:"tags"`
-	Description string   `json:"description"`
+	EntityMetadata
 
-	Category string `json:"category"` // Resource category: table/file/fileset/...
-	Builtin  bool   `json:"built_in"`
+	CatalogID string `json:"catalog_id"`
+	Category  string `json:"category"` // Resource category: table/file/fileset/...
+	Builtin   bool   `json:"built_in"`
 
 	Enabled            bool   `json:"enabled"`
 	Status             string `json:"status"`               // Status: active/stale/deprecated
@@ -141,14 +155,11 @@ type ResourceSource struct {
 // ResourceSummary contains the fields returned by resource list queries.
 // Extended JSON fields are intentionally excluded.
 type ResourceSummary struct {
-	ID          string   `json:"id"`
-	CatalogID   string   `json:"catalog_id"`
-	Name        string   `json:"name"`
-	Tags        []string `json:"tags"`
-	Description string   `json:"description"`
+	EntityMetadata
 
-	Category string `json:"category"`
-	Builtin  bool   `json:"built_in"`
+	CatalogID string `json:"catalog_id"`
+	Category  string `json:"category"`
+	Builtin   bool   `json:"built_in"`
 
 	Enabled            bool   `json:"enabled"`
 	Status             string `json:"status"`
@@ -228,22 +239,19 @@ type ResourcesQueryParams struct {
 	IncludeBuiltin bool
 }
 
-// ResourceRequest 定义公开创建和更新的资源元数据，不包含服务端管理的生命周期状态。
-type ResourceRequest struct {
-	ID          string   `json:"id,omitempty"`
-	CatalogID   string   `json:"catalog_id"`
-	Name        string   `json:"name"`
-	Tags        []string `json:"tags"`
-	Description string   `json:"description"`
+// CreateResourceRequest defines the resource configuration for creation and preview.
+type CreateResourceRequest struct {
+	EntityMetadata
 
-	Category string `json:"category"`
-	Builtin  *bool  `json:"built_in,omitempty"`
+	CatalogID string `json:"catalog_id"`
+	Category  string `json:"category"`
+	Builtin   *bool  `json:"built_in,omitempty"`
 
 	Enabled bool `json:"enabled"`
 
 	Schema           string         `json:"schema,omitempty"`            // The schema to which it belongs is written by the discovery process
-	SourceIdentifier string         `json:"source_identifier"`           // Source identifier (original table name/path)
-	SourceMetadata   map[string]any `json:"source_metadata,omitempty"`   // Source configuration (JSON
+	SourceIdentifier string         `json:"source_identifier,omitempty"` // Source identifier (original table name/path)
+	SourceMetadata   map[string]any `json:"source_metadata,omitempty"`   // Source configuration (JSON)
 	SchemaDefinition []*Property    `json:"schema_definition,omitempty"` // Schema Definition
 
 	IndexConfig *ResourceIndexConfig `json:"index_config,omitempty"` // Local index configuration
@@ -251,11 +259,25 @@ type ResourceRequest struct {
 	LogicalType           string `json:"logical_type,omitempty"`            // Required for logical views; selects the definition shape
 	LogicalViewDefinition any    `json:"logical_view_definition,omitempty"` // Definition shape depends on logical_type
 
-	APIEffectType string                 `json:"api_effect_type,omitempty"`
-	APIDefinition *APIDefinition         `json:"api_definition,omitempty"`
-	Validation    *APIResourceValidation `json:"validation,omitempty"`
+	APIEffectType string         `json:"api_effect_type,omitempty"`
+	APIDefinition *APIDefinition `json:"api_definition,omitempty"`
+	APIValidation *APIValidation `json:"api_validation,omitempty"`
+}
 
-	ExpectedUpdateTime int64 `json:"expected_update_time,omitempty"`
+// UpdateResourceRequest contains the fields accepted when updating a resource.
+type UpdateResourceRequest struct {
+	EntityMetadata
+
+	SchemaDefinition []*Property `json:"schema_definition,omitempty"`
+
+	IndexConfig *ResourceIndexConfig `json:"index_config,omitempty"`
+
+	LogicalViewDefinition any `json:"logical_view_definition,omitempty"`
+
+	APIDefinition *APIDefinition `json:"api_definition,omitempty"`
+	APIValidation *APIValidation `json:"api_validation,omitempty"`
+
+	ExpectedUpdateTime int64 `json:"expected_update_time"`
 }
 
 // ResourcePreview 返回草稿的字段和有界样例。API 样例不足时返回可供作者处理的状态。
@@ -279,8 +301,23 @@ type APIResourcePreviewInfo struct {
 	ResultRowsCandidates []string `json:"result_rows_candidates,omitempty"`
 }
 
-// APIResourceValidation 是本次 API Resource 保存前验证的调用参数，不随资源定义保存。
-type APIResourceValidation struct {
+// APIValidation 是 API Resource 保存前验证和预览的调用参数，不随资源定义保存。
+type APIValidation struct {
 	FilterCondition any           `json:"filter_condition,omitempty"`
 	Paging          PagingRequest `json:"paging,omitempty"`
+}
+
+// IsValidCustomPublicFieldName reports whether name is a valid user-defined alias.
+func IsValidCustomPublicFieldName(name string) bool {
+	return customPublicFieldNameRegexp.MatchString(name)
+}
+
+// IsReservedPublicFieldName reports whether name belongs to query metadata.
+func IsReservedPublicFieldName(name string) bool {
+	return name == FieldID || name == FieldScore
+}
+
+// ReplaceUnsupportedPublicFieldNameCharacters replaces each unsupported run with an underscore.
+func ReplaceUnsupportedPublicFieldNameCharacters(name string) string {
+	return unsupportedPublicFieldNameRegexp.ReplaceAllString(name, "_")
 }

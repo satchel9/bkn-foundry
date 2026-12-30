@@ -86,6 +86,9 @@ service:
     min_reranker_score: 0
     # 0 keeps the object type pre-filter off. Same file for how to calibrate it.
     min_object_type_score_ratio: 0
+    # Expansion by spellings: wait for the glossary, and the spelling queries of one request together.
+    spelling_lookup_timeout_ms: 1000
+    spelling_query_budget_ms: 3000
 # Authorization settings.
 auth:
   # Per-request batch size; this is not a cap on total retrieval candidates.
@@ -108,6 +111,13 @@ permissionRequest:
   # Set true when the deployed Studio has no permission-request flow.
   disabled: false
   pathTemplate: "/studio/knowledge-network/workspace/{kn_id}/object-types/{ot_id}/detail?requestPermission={scope_code}"
+
+# bkn-notify in-cluster address (BKN_NOTIFY_URL), e.g. http://bkn-notify:8080.
+# When set, a tool call refused for a missing object-type permission also
+# sends the caller an in-app notification with the request link, at most once
+# a day per permission. Empty turns these notifications off.
+bknNotify:
+  url: ""
 
 depServices:
   rds:

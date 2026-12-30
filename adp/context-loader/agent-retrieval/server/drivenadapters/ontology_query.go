@@ -34,11 +34,21 @@ type ontologyQueryClient struct {
 	logger     interfaces.Logger
 	baseURL    string
 	httpClient interfaces.HTTPClient
+	// channel, when set, tells bkn-backend which channel the instance, subgraph and logic-property
+	// queries come through, so the network's settings for that channel apply.
+	channel string
 }
+
+// channelMCP marks the queries agents run: bkn-backend applies the network's MCP query
+// settings to them, such as reading the data sources instead of the local index.
+const channelMCP = "mcp"
 
 var (
 	ontologyQueryOnce sync.Once
 	ontologyQuery     interfaces.DrivenOntologyQuery
+
+	mcpOntologyQueryOnce sync.Once
+	mcpOntologyQuery     interfaces.DrivenOntologyQuery
 )
 
 const (
@@ -75,6 +85,21 @@ func NewOntologyQueryAccess() interfaces.DrivenOntologyQuery {
 		}
 	})
 	return ontologyQuery
+}
+
+// NewMCPOntologyQueryAccess creates the client for the instance queries agents run: it marks
+// them channel=mcp, so the network's MCP query settings apply to them.
+func NewMCPOntologyQueryAccess() interfaces.DrivenOntologyQuery {
+	mcpOntologyQueryOnce.Do(func() {
+		configLoader := config.NewConfigLoader()
+		mcpOntologyQuery = &ontologyQueryClient{
+			logger:     configLoader.GetLogger(),
+			baseURL:    configLoader.OntologyQuery.BuildURL("/api/ontology-query"),
+			httpClient: newKnVersionClient(rest.NewHTTPClient()),
+			channel:    channelMCP,
+		}
+	})
+	return mcpOntologyQuery
 }
 
 // NewObjectSchemaAccess returns the same ontology-query client through the
@@ -116,8 +141,8 @@ func (o *ontologyQueryClient) GetObjectTypeSchemaBranch(ctx context.Context, knI
 	if err != nil {
 		o.logger.WithContext(ctx).Warnf("[OntologyQuery#GetObjectTypeSchema] kn=%s ot=%s failed: %v", knID, otID, err)
 		classified := classifyQueryError(ctx, err)
-		if objectTypeSchemaGone(err) {
-			return nil, &interfaces.ObjectTypeSchemaGoneError{Err: classified}
+		if code := schemaNotFoundCode(err); code != "" {
+			return nil, &interfaces.ObjectTypeSchemaGoneError{Err: classified, DataSourceGone: code == objectTypeDataSourceGoneCode}
 		}
 		return nil, classified
 	}
@@ -198,6 +223,9 @@ func (o *ontologyQueryClient) QueryObjectInstances(ctx context.Context, req *int
 	query.Set("include_logic_params", strconv.FormatBool(req.IncludeLogicParams))
 	if req.IgnoreLocalIndex {
 		query.Set("ignore_local_index", "true")
+	}
+	if o.channel != "" {
+		query.Set("channel", o.channel)
 	}
 	for _, prop := range req.ExcludeSystemProperties {
 		query.Add("exclude_system_properties", prop)
@@ -285,22 +313,34 @@ func classifyQueryError(ctx context.Context, err error) error {
 // object type it cannot find in the network.
 const objectTypeSchemaGoneCode = "OntologyQuery.ObjectType.ObjectTypeNotFound"
 
-// objectTypeSchemaGone reports a schema read ontology-query answered 404 with
-// objectTypeSchemaGoneCode. Any other 404 -- another code, or no ontology-query
-// envelope at all, as from a missing route -- is not one.
-func objectTypeSchemaGone(err error) bool {
+// objectTypeDataSourceGoneCode is its answer when the object type is there but the
+// Vega resource it is bound to is not (#3436).
+const objectTypeDataSourceGoneCode = "OntologyQuery.ObjectType.DataSourceNotFound"
+
+// schemaNotFoundCode returns the code of a schema read ontology-query answered 404
+// with objectTypeSchemaGoneCode or objectTypeDataSourceGoneCode, and "" for anything
+// else. Any other 404 -- another code, or no ontology-query envelope at all, as from a
+// missing route -- is not one, and neither is a refusal (401/403) or another 4xx.
+func schemaNotFoundCode(err error) string {
 	var he *httperrors.HTTPError
 	if !errors.As(err, &he) || he.HTTPCode != http.StatusNotFound {
-		return false
+		return ""
 	}
 	var dependency *infraErr.DependencyError
 	if !errors.As(err, &dependency) || len(dependency.Body) == 0 {
-		return false
+		return ""
 	}
 	var envelope struct {
 		ErrorCode string `json:"error_code"`
 	}
-	return jsoncodec.Unmarshal(dependency.Body, &envelope) == nil && envelope.ErrorCode == objectTypeSchemaGoneCode
+	if jsoncodec.Unmarshal(dependency.Body, &envelope) != nil {
+		return ""
+	}
+	switch envelope.ErrorCode {
+	case objectTypeSchemaGoneCode, objectTypeDataSourceGoneCode:
+		return envelope.ErrorCode
+	}
+	return ""
 }
 
 // downstreamErrorDetails is what a caller needs from a downstream 4xx, as
@@ -356,6 +396,9 @@ func withFunctionRuntimeCredential(ctx context.Context, header map[string]string
 // QueryLogicProperties queries logical property values.
 func (o *ontologyQueryClient) QueryLogicProperties(ctx context.Context, req *interfaces.QueryLogicPropertiesReq) (resp *interfaces.QueryLogicPropertiesResp, err error) {
 	uri := fmt.Sprintf(queryLogicPropertiesURI, url.PathEscape(req.KnID), url.PathEscape(req.OtID))
+	if o.channel != "" {
+		uri += "?channel=" + url.QueryEscape(o.channel)
+	}
 	url := fmt.Sprintf("%s%s", o.baseURL, uri)
 
 	// Build the request body.
@@ -414,6 +457,9 @@ func (o *ontologyQueryClient) ExploreSubgraph(ctx context.Context, req *interfac
 	if req.IgnoreLocalIndex {
 		query.Set("ignore_local_index", "true")
 	}
+	if o.channel != "" {
+		query.Set("channel", o.channel)
+	}
 	for _, prop := range req.ExcludeSystemProperties {
 		query.Add("exclude_system_properties", prop)
 	}
@@ -451,6 +497,9 @@ func (o *ontologyQueryClient) QueryInstanceSubgraph(ctx context.Context, req *in
 	queryParams := []string{}
 	if req.IncludeLogicParams {
 		queryParams = append(queryParams, fmt.Sprintf("include_logic_params=%v", req.IncludeLogicParams))
+	}
+	if o.channel != "" {
+		queryParams = append(queryParams, "channel="+url.QueryEscape(o.channel))
 	}
 	// Fix query_type to relation_path.
 	queryParams = append(queryParams, "query_type=relation_path")

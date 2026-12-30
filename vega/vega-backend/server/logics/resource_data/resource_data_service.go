@@ -33,9 +33,8 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/local_index"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/model_factory"
-	querylogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query/query_error"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/rate"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query_control"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/query_error"
 	resourcelogic "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/resource"
 )
 
@@ -47,57 +46,58 @@ var (
 type resourceDataService struct {
 	appSetting *common.AppSetting
 	cf         interfaces.ConnectorFactory
-	ds         interfaces.DatasetService
 	lim        interfaces.LocalIndexManager
 	cs         interfaces.CatalogService
 	rs         interfaces.ResourceService
 	mfs        interfaces.ModelFactoryService
-	cl         rate.ConcurrencyLimiter
+	cl         query_control.ConcurrencyLimiter
 }
 
 type resourceDataPageRunner struct {
 	service     *resourceDataService
-	resource    *interfaces.Resource
+	res         *interfaces.Resource
 	querySource string
 }
 
 // ExecutePage 使用实际页参数记录查询来源并映射执行错误，兼容游标恢复的执行选项。
 func (runner *resourceDataPageRunner) ExecutePage(ctx context.Context,
-	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-	return runner.executePage(ctx, params, nil)
-}
-
-func (runner *resourceDataPageRunner) ExecuteCursorPage(ctx context.Context,
 	params *interfaces.ResourceDataQueryParams, session *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
-	return runner.executePage(ctx, params, session)
-}
-
-func (runner *resourceDataPageRunner) executePage(ctx context.Context,
-	params *interfaces.ResourceDataQueryParams, session *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
-	runner.querySource = resourceQuerySource(runner.resource, params)
+	// 续页保持首屏的执行通道。索引撤销后不能换到源端继续读取。
+	if session != nil && session.PaginationCategory != interfaces.ResourceCategoryIndex &&
+		resourceQuerySource(runner.res, params) == interfaces.ResourceQueryFromLocalIndex {
+		params.IgnoreLocalIndex = new(true)
+	}
+	runner.querySource = resourceQuerySource(runner.res, params)
+	if session != nil && session.PaginationCategory != resourceDataPaginationCategory(runner.res, params) {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Query_CursorResourceChanged)
+	}
 	var page *interfaces.ResourceDataQueryResult
 	var err error
-	if runner.resource.Category == interfaces.ResourceCategoryAPI {
+	httpAPI := runner.res.Category == interfaces.ResourceCategoryAPI && runner.querySource == interfaces.ResourceQueryFromSource
+	if httpAPI {
 		if runner.service.cl != nil {
-			release, err := rate.AcquireQueryPermit(ctx, runner.service.cl, rate.AcquireParams{CatalogID: runner.resource.CatalogID})
+			release, err := query_control.AcquireQueryPermit(ctx, runner.service.cl, query_control.AcquireParams{CatalogID: runner.res.CatalogID})
 			if err != nil {
 				return nil, err
 			}
 			defer release()
 		}
 		// API 扩展负责加载 Catalog。
-		page, err = runner.service.executeSourceQueryWithCursor(ctx, nil, runner.resource, params, nil)
+		page, err = runner.service.executeSourceQueryWithCursor(ctx, nil, runner.res, params, nil)
 	} else {
-		page, err = runner.service.queryWithCursor(ctx, runner.resource, params, session)
+		page, err = runner.service.queryWithCursor(ctx, runner.res, params, session)
 	}
 	if err != nil {
 		invalidCode := verrors.VegaBackend_Query_InvalidParameter
-		if runner.querySource == interfaces.ResourceQuerySourceLocalIndex || runner.resource.Category == interfaces.ResourceCategoryDataset {
+		if runner.querySource == interfaces.ResourceQueryFromLocalIndex {
 			invalidCode = verrors.VegaBackend_Resource_InvalidParameter
 		}
 		if httpErr := MapQueryError(ctx, err, invalidCode); httpErr != nil {
 			return nil, httpErr
 		}
+	}
+	if page != nil && httpAPI {
+		page.IsSorted = false
 	}
 	return page, err
 }
@@ -115,42 +115,55 @@ func connectorCreationError(ctx context.Context, err error) error {
 
 // NewResourceDataService creates a new ResourceDataService.
 func NewResourceDataService(appSetting *common.AppSetting) interfaces.ResourceDataService {
-	querylogic.ConfigureCursorSessions(appSetting.QuerySetting.CursorMaxSessions, appSetting.QuerySetting.CursorMaxSessionsPerAccount)
+	query_control.ConfigureCursorSessions(appSetting.QuerySetting.CursorMaxSessions, appSetting.QuerySetting.CursorMaxSessionsPerAccount)
 	rdServiceOnce.Do(func() {
 		datasetService := dataset.NewDatasetService(appSetting)
 		localIndexManager := local_index.NewLocalIndexManager(appSetting)
 		rdService = &resourceDataService{
 			appSetting: appSetting,
 			cf:         factory.NewConnectorFactory(appSetting),
-			ds:         datasetService,
 			lim:        localIndexManager,
 			cs:         catalog.NewCatalogService(appSetting),
 			rs:         resourcelogic.NewResourceService(appSetting, datasetService),
 			mfs:        model_factory.NewModelFactoryService(appSetting),
-			cl:         rate.QueryConcurrencyLimiter(appSetting.RateLimitingSetting.Concurrency),
+			cl:         query_control.QueryConcurrencyLimiter(appSetting.RateLimitingSetting.Concurrency),
 		}
 	})
 	return rdService
 }
 
-// QuerySourcePage runs one physical resource page for an already authorized view.
-// The view service owns its permission check, cursor session, and HTTP mapping of execution errors.
-func (rds *resourceDataService) QuerySourcePage(ctx context.Context, resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-	result, err := rds.queryWithCursor(ctx, resource, params, nil)
+// QuerySourcePage 执行一页物理资源查询，使用视图服务传入的可选游标会话。
+func (rds *resourceDataService) QuerySourcePage(ctx context.Context, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams, session *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
+	if err := validateCalendarGroupByFields(ctx, params.GroupBy, res.SchemaDefinition); err != nil {
+		return nil, err
+	}
+	readsFromSource := resourceQuerySource(res, params) == interfaces.ResourceQueryFromSource
+	if readsFromSource {
+		prepared, err := prepareSourceSort(res, params)
+		if err != nil {
+			return nil, err
+		}
+		params = prepared
+	}
+	result, err := rds.queryWithCursor(ctx, res, params, session)
 	// 在视图重命名结果行键前，按物理列类型处理源端 JSON。
-	if err == nil && result != nil && resource.Category == interfaces.ResourceCategoryTable &&
-		resourceQuerySource(resource, params) == interfaces.ResourceQuerySourceSource {
+	if err == nil && result != nil && readsFromSource && res.Category == interfaces.ResourceCategoryTable {
 		NormalizeSQLJSONValues(result)
 	}
 	return result, err
 }
 
-func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *interfaces.Resource,
+func (rds *resourceDataService) queryWithCursor(ctx context.Context, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams, cursor *interfaces.CursorSession) (result *interfaces.ResourceDataQueryResult, err error) {
-	// 保留源端完整聚合形态，分页完成后只裁剪调用方选择的结果列。
 	defer func() {
 		if err == nil && result != nil {
+			category := resourceDataPaginationCategory(res, params)
+			// 索引单次查询已报告实际排序状态，游标及源端读取使用生效后的排序项。
+			if cursor != nil || category == interfaces.ResourceCategoryTable || category == interfaces.ResourceCategoryFileset {
+				result.IsSorted = len(params.Sort) > 0
+			}
+			// 保留源端完整聚合形态，分页完成后只裁剪调用方选择的结果列。
 			result.Entries = projectAggregateOutputFields(result.Entries, params)
 		}
 	}()
@@ -158,22 +171,33 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "List resource documents")
 	defer span.End()
 
-	logger.Debugf("Query, resourceID: %s, params: %v", resource.ID, params)
+	logger.Debugf("Query, resourceID: %s, params: %v", res.ID, params)
+
+	ignoreLocalIndex := resourcelogic.ShouldIgnoreLocalIndex(res, params)
+	readsFromLocalIndex := usesManagedIndex(res, ignoreLocalIndex)
+	if readsFromLocalIndex && res.LocalIndexName == "" {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_MetadataUnavailable).
+			WithErrorDetails("resource local index is missing")
+	}
 
 	// The enclosing public query has already passed its Resource query PEP.
 	// Loading the owning Catalog here is only needed to obtain execution
 	// configuration, not to expose the Catalog itself. A public Catalog read
 	// would incorrectly require catalog:view_detail and prevent a direct
 	// Resource grant from being usable.
-	catalog, err := rds.cs.InternalGetByID(ctx, resource.CatalogID, true)
+	catalog, err := rds.cs.InternalGetByID(ctx, res.CatalogID, !readsFromLocalIndex)
 	if err != nil {
-		otellog.LogError(ctx, "Get catalog failed", err)
-		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
-			WithErrorDetails(fmt.Sprintf("failed to get catalog: %v", err))
+		var catalogErr *httperrors.HTTPError
+		localCatalogMissing := readsFromLocalIndex && errors.As(err, &catalogErr) && catalogErr.ErrorCode == verrors.VegaBackend_Catalog_NotFound
+		if !localCatalogMissing {
+			otellog.LogError(ctx, "Get catalog failed", err)
+			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
+				WithErrorDetails("failed to get catalog")
+		}
 	}
 	if catalog == nil {
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_CatalogNotFound).
-			WithErrorDetails(fmt.Sprintf("catalog %s not found", resource.CatalogID))
+			WithErrorDetails(fmt.Sprintf("catalog %s not found", res.CatalogID))
 		otellog.LogError(ctx, "Catalog not found", httpErr)
 		return nil, httpErr
 	}
@@ -185,7 +209,7 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 	}
 
 	maxConcurrentQueries := int64(0)
-	if resource.Category != interfaces.ResourceCategoryLogicalView {
+	if res.Category != interfaces.ResourceCategoryLogicalView {
 		if concurrent, existsInCatalog := catalog.ConnectorCfg["concurrent"]; existsInCatalog {
 			if value, ok := common.NumberAsInt64(concurrent); ok {
 				maxConcurrentQueries = value
@@ -194,8 +218,8 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 	}
 
 	if rds.cl != nil {
-		release, acquireErr := rate.AcquireQueryPermit(ctx, rds.cl, rate.AcquireParams{
-			CatalogID:            resource.CatalogID,
+		release, acquireErr := query_control.AcquireQueryPermit(ctx, rds.cl, query_control.AcquireParams{
+			CatalogID:            res.CatalogID,
 			MaxConcurrentQueries: maxConcurrentQueries,
 		})
 		if acquireErr != nil {
@@ -204,161 +228,62 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 		defer release()
 	}
 
-	querySchema := resource.SchemaDefinition
-	ignoreLocalIndex := resourcelogic.ShouldIgnoreLocalIndex(resource, params)
-	usesLocalIndex := resourcelogic.HasAvailableLocalIndex(resource) &&
-		(resource.Category == interfaces.ResourceCategoryDataset ||
-			resource.Category == interfaces.ResourceCategoryTable && !ignoreLocalIndex)
 	if cursor != nil && cursor.ReadSession != nil {
 		var indexName string
 		switch {
-		case usesLocalIndex || resource.Category == interfaces.ResourceCategoryDataset:
-			indexName = resource.LocalIndexName
-		case resource.Category == interfaces.ResourceCategoryIndex:
-			indexName = resource.SourceIdentifier
+		case readsFromLocalIndex:
+			indexName = res.LocalIndexName
+		case res.Category == interfaces.ResourceCategoryIndex:
+			indexName = res.SourceIdentifier
 		}
 		if catalog.ID != cursor.CatalogID || catalog.UpdateTime != cursor.CatalogUpdateTime ||
 			catalog.ConnectorType != cursor.ConnectorType || indexName != cursor.ReadIndexName {
 			return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Query_CursorResourceChanged)
 		}
 	}
-	if usesLocalIndex {
-		querySchema, err = rds.lim.SchemaForQuery(resource.SchemaDefinition)
+	// 已打开的索引快照保存了首屏解析后的查询。
+	if cursor == nil || cursor.ReadSession == nil || (!readsFromLocalIndex && res.Category != interfaces.ResourceCategoryIndex) {
+		params, err = rds.prepareQueryParams(ctx, res, params, ignoreLocalIndex)
 		if err != nil {
-			return nil, fmt.Errorf("prepare local index query schema: %w", err)
-		}
-	}
-	fieldMap := map[string]*interfaces.Property{}
-	for _, prop := range querySchema {
-		fieldMap[prop.Name] = prop
-	}
-	if err := filter_condition.ValidateHavingTemporalValues(params, fieldMap); err != nil {
-		var zoneErr *interfaces.ServerTimeZoneError
-		if errors.As(err, &zoneErr) {
-			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
-		}
-
-		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
-	}
-
-	// Reject disabled fields before vector resolution can call the model service.
-	filterFields := fieldMap
-	if usesLocalIndex {
-		filterFields = withUnqueryableSourceFields(fieldMap, resource.SchemaDefinition)
-	}
-	for _, cfg := range []*interfaces.FilterCondCfg{params.FixedFilterCondCfg, params.FilterCondCfg} {
-		if err := filter_condition.ValidateFilterable(cfg, filterFields); err != nil {
-			if cfg == params.FixedFilterCondCfg {
-				return nil, interfaces.NewStoredConditionBuildError(err)
-			}
-			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
-		}
-	}
-
-	// When a table resource does not have a local index, full-text search has nowhere to go. Here, it is rejected and the reason is explained.
-	if err := validateFulltextConditions(resource, params.FilterCondCfg, ignoreLocalIndex); err != nil {
-		otellog.LogError(ctx, "Full-text condition rejected", err)
-		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
-			WithErrorDetails(err.Error())
-	}
-
-	if err := validateVectorIndexConditions(resource, params.FilterCondCfg, ignoreLocalIndex); err != nil {
-		otellog.LogError(ctx, "Vector index condition rejected", err)
-		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
-			WithErrorDetails(err.Error())
-	}
-
-	if err := rds.validateOutputFieldsParams(resource, params); err != nil {
-		return nil, err
-	}
-
-	// 在模型调用前完成条件构造；执行条件保留原始配置指针，向量解析只更新其中的值。
-	fixedActual := params.FixedActualFilterCond
-	if params.FixedFilterCondCfg != nil && fixedActual == nil {
-		fixedActual, err = filter_condition.NewFilterCondition(ctx, params.FixedFilterCondCfg, fieldMap)
-		if err != nil {
-			var zoneErr *interfaces.ServerTimeZoneError
-			if errors.As(err, &zoneErr) {
-				return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
-			}
-			otellog.LogError(ctx, "Build stored view condition failed", err)
-			return nil, interfaces.NewStoredConditionBuildError(err)
-		}
-	}
-	actualFilterCond := params.ActualFilterCond
-	if actualFilterCond == nil {
-		actualFilterCond, err = filter_condition.NewFilterCondition(ctx, params.FilterCondCfg, fieldMap)
-		if err != nil {
-			var zoneErr *interfaces.ServerTimeZoneError
-			if errors.As(err, &zoneErr) {
-				return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
-			}
-			otellog.LogError(ctx, "Create filter condition failed", err)
-			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
-		}
-	}
-
-	// 固定子树与完整原始条件共享配置，第一次解析后的向量不会再次请求模型。
-	if params.FixedFilterCondCfg != nil {
-		if err := rds.resolveVectorConditions(ctx, resource, params.FixedFilterCondCfg, ignoreLocalIndex); err != nil {
-			otellog.LogError(ctx, "Resolve stored view vector condition failed", err)
-			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails("stored view filter_condition cannot be resolved")
-		}
-	}
-	if err := rds.resolveVectorConditions(ctx, resource, params.FilterCondCfg, ignoreLocalIndex); err != nil {
-		otellog.LogError(ctx, "Resolve vector condition failed", err)
-		if reason, invalid := interfaces.RequestSideQueryError(err); invalid {
-			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(reason)
-		}
-		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails("vector query could not be resolved")
-	}
-	params.FixedActualFilterCond = fixedActual
-	params.ActualFilterCond = actualFilterCond
-
-	switch resource.Category {
-	case interfaces.ResourceCategoryDataset:
-		if cursor != nil {
-			return rds.readLocalDocumentPage(ctx, cursor, catalog, resource, params)
-		}
-		// Call dataset access to list the documents
-		result, err := rds.ds.ListDocuments(ctx, resource, params)
-		if err != nil {
-			otellog.LogError(ctx, "List dataset documents failed", err)
 			return nil, err
 		}
-		return result, nil
+	}
 
-	case interfaces.ResourceCategoryTable:
-		// A compatible published index can serve queries while a full build is needed for writes.
-		if resourcelogic.HasAvailableLocalIndex(resource) && !ignoreLocalIndex {
-			// Call the local index manager to list the build product documentation
-			var result *interfaces.ResourceDataQueryResult
-			var err error
-			if cursor != nil {
-				result, err = rds.readLocalDocumentPage(ctx, cursor, catalog, resource, params)
-			} else {
-				result, err = rds.lim.ListDocuments(ctx, resource.LocalIndexName, resource, params)
-			}
-			if err != nil {
-				otellog.LogError(ctx, "Query table data from local index failed", err)
-				return nil, err
-			}
-
-			span.SetStatus(codes.Ok, "")
-			result.Entries = normalizeIndexedUnavailableQueryValues(result.Entries, resource, params)
-			return result, nil
+	if readsFromLocalIndex {
+		var result *interfaces.ResourceDataQueryResult
+		var err error
+		if cursor != nil {
+			result, err = rds.readLocalDocumentPage(ctx, cursor, catalog, res, params)
+		} else {
+			result, err = rds.lim.ListDocuments(ctx, res.LocalIndexName, res, params)
+		}
+		if err != nil {
+			otellog.LogError(ctx, "Query resource data from local index failed", err)
+			return nil, err
 		}
 
-		// Prepare the sort parameter
-		params = rds.prepareSortParams(resource, params)
+		span.SetStatus(codes.Ok, "")
+		result.Entries = normalizeIndexedUnavailableQueryValues(result.Entries, res, params)
+		return result, nil
+	}
 
-		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, resource, params, cursor)
+	switch res.Category {
+	case interfaces.ResourceCategoryTable:
+		if !isIndexAggregateQuery(params) && slices.Contains(params.OutputFields, interfaces.FieldScore) {
+			sourceParams := *params
+			sourceParams.OutputFields = slices.DeleteFunc(slices.Clone(params.OutputFields), func(name string) bool {
+				return name == interfaces.FieldScore
+			})
+			params = &sourceParams
+		}
+
+		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, res, params, cursor)
 		if err != nil {
 			otellog.LogError(ctx, "Query table data failed", err)
 			return nil, err
 		}
 
-		normalized, normalizeErr := normalizeBinaryQueryValues(result.Entries, resource, params)
+		normalized, normalizeErr := normalizeBinaryQueryValues(result.Entries, res, params)
 		if normalizeErr != nil {
 			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).
 				WithErrorDetails("binary query result normalization failed")
@@ -368,7 +293,7 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 		return result, nil
 
 	case interfaces.ResourceCategoryIndex:
-		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, resource, params, cursor)
+		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, res, params, cursor)
 		if err != nil {
 			otellog.LogError(ctx, "Query index data failed", err)
 			return nil, err
@@ -378,11 +303,8 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 		return result, nil
 
 	case interfaces.ResourceCategoryLogicalView:
-		// Prepare the sort parameter
-		params = rds.prepareSortParams(resource, params)
-
 		// Query data in a logical view
-		result, err := resourcelogic.QueryLogicalViewWithPaging(ctx, resource, params)
+		result, err := resourcelogic.QueryLogicalViewWithPaging(ctx, res, params)
 		if err != nil {
 			otellog.LogError(ctx, "Query logical view data failed", err)
 			return nil, err
@@ -392,10 +314,7 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 		return result, nil
 
 	case interfaces.ResourceCategoryFileset:
-		// Prepare the sort parameter
-		params = rds.prepareSortParams(resource, params)
-
-		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, resource, params, nil)
+		result, err := rds.executeSourceQueryWithCursor(ctx, catalog, res, params, nil)
 		if err != nil {
 			otellog.LogError(ctx, "Query fileset data failed", err)
 			return nil, err
@@ -406,18 +325,19 @@ func (rds *resourceDataService) queryWithCursor(ctx context.Context, resource *i
 
 	default:
 		httpErr := httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InternalError_InvalidCategory).
-			WithErrorDetails(resource.Category)
+			WithErrorDetails(res.Category)
 		otellog.LogError(ctx, "Unsupported resource category", httpErr)
 		return nil, httpErr
 	}
 }
 
-func normalizeBinaryQueryValues(entries []map[string]any, resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) ([]map[string]any, error) {
-	if resource == nil {
+func normalizeBinaryQueryValues(entries []map[string]any, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) ([]map[string]any, error) {
+	if res == nil {
 		return entries, nil
 	}
 	binaryFields := make([]*interfaces.Property, 0)
-	for _, prop := range resource.SchemaDefinition {
+	for _, prop := range res.SchemaDefinition {
 		if prop.Type == interfaces.DataType_Binary && shouldIncludeOutputField(params, prop.Name) {
 			binaryFields = append(binaryFields, prop)
 		}
@@ -462,13 +382,125 @@ func normalizeBinaryQueryValues(entries []map[string]any, resource *interfaces.R
 	return entries, nil
 }
 
-func normalizeIndexedUnavailableQueryValues(entries []map[string]any, resource *interfaces.Resource,
+// prepareQueryParams 构造查询条件并解析向量输入。
+func (rds *resourceDataService) prepareQueryParams(ctx context.Context, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams, ignoreLocalIndex bool) (*interfaces.ResourceDataQueryParams, error) {
+	querySchema := res.SchemaDefinition
+	// 可读状态未就绪时，Dataset 查询沿用资源的 Schema。
+	useIndexSchema := usesManagedIndex(res, ignoreLocalIndex) && resourcelogic.HasAvailableLocalIndex(res)
+	if useIndexSchema {
+		var err error
+		querySchema, err = rds.lim.SchemaForQuery(res.SchemaDefinition)
+		if err != nil {
+			return nil, fmt.Errorf("prepare local index query schema: %w", err)
+		}
+	}
+	fieldMap := map[string]*interfaces.Property{}
+	for _, prop := range querySchema {
+		fieldMap[prop.Name] = prop
+	}
+	normalized, err := filter_condition.NormalizeHavingTemporalValues(params, fieldMap)
+	if err != nil {
+		var zoneErr *interfaces.ServerTimeZoneError
+		if errors.As(err, &zoneErr) {
+			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
+		}
+		if httpErr := query_error.TemporalFormatHTTPError(ctx, err, verrors.VegaBackend_Resource_InvalidParameter); httpErr != nil {
+			return nil, httpErr.WithErrorDetails(err.Error())
+		}
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
+	}
+	params = normalized
+
+	// Reject disabled fields before vector resolution can call the model service.
+	filterFields := fieldMap
+	if useIndexSchema {
+		filterFields = withUnqueryableSourceFields(fieldMap, res.SchemaDefinition)
+	}
+	for _, cfg := range []*interfaces.FilterCondCfg{params.FixedFilterCondCfg, params.FilterCondCfg} {
+		if err := filter_condition.ValidateFilterable(cfg, filterFields); err != nil {
+			if cfg == params.FixedFilterCondCfg {
+				return nil, interfaces.NewStoredConditionBuildError(err)
+			}
+			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
+		}
+	}
+
+	// When a table resource does not have a local index, full-text search has nowhere to go. Here, it is rejected and the reason is explained.
+	if err := validateFulltextConditions(res, params.FilterCondCfg, ignoreLocalIndex); err != nil {
+		otellog.LogError(ctx, "Full-text condition rejected", err)
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails(err.Error())
+	}
+
+	if err := validateVectorIndexConditions(res, params.FilterCondCfg, ignoreLocalIndex); err != nil {
+		otellog.LogError(ctx, "Vector index condition rejected", err)
+		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).
+			WithErrorDetails(err.Error())
+	}
+
+	if err := rds.validateOutputFieldsParams(res, params); err != nil {
+		return nil, err
+	}
+
+	// 在模型调用前完成条件构造；执行条件保留原始配置指针，向量解析只更新其中的值。
+	fixedActual := params.FixedActualFilterCond
+	if params.FixedFilterCondCfg != nil && fixedActual == nil {
+		fixedActual, err = filter_condition.NewFilterCondition(ctx, params.FixedFilterCondCfg, fieldMap)
+		if err != nil {
+			var zoneErr *interfaces.ServerTimeZoneError
+			if errors.As(err, &zoneErr) {
+				return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
+			}
+			otellog.LogError(ctx, "Build stored view condition failed", err)
+			return nil, interfaces.NewStoredConditionBuildError(err)
+		}
+	}
+	actualFilterCond := params.ActualFilterCond
+	if actualFilterCond == nil {
+		actualFilterCond, err = filter_condition.NewFilterCondition(ctx, params.FilterCondCfg, fieldMap)
+		if err != nil {
+			var zoneErr *interfaces.ServerTimeZoneError
+			if errors.As(err, &zoneErr) {
+				return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails(zoneErr.Error())
+			}
+			otellog.LogError(ctx, "Create filter condition failed", err)
+			if httpErr := query_error.TemporalFormatHTTPError(ctx, err, verrors.VegaBackend_Resource_InvalidParameter); httpErr != nil {
+				return nil, httpErr.WithErrorDetails(err.Error())
+			}
+			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(err.Error())
+		}
+	}
+
+	// 固定子树与完整原始条件共享配置，第一次解析后的向量不会再次请求模型。
+	if params.FixedFilterCondCfg != nil {
+		if err := rds.resolveVectorConditions(ctx, res, params.FixedFilterCondCfg, ignoreLocalIndex); err != nil {
+			otellog.LogError(ctx, "Resolve stored view vector condition failed", err)
+			if _, invalid := interfaces.RequestSideQueryError(err); invalid {
+				return nil, interfaces.NewStoredConditionBuildError(err)
+			}
+			return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails("stored view filter_condition cannot be resolved")
+		}
+	}
+	if err := rds.resolveVectorConditions(ctx, res, params.FilterCondCfg, ignoreLocalIndex); err != nil {
+		otellog.LogError(ctx, "Resolve vector condition failed", err)
+		if reason, invalid := interfaces.RequestSideQueryError(err); invalid {
+			return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Resource_InvalidParameter).WithErrorDetails(reason)
+		}
+		return nil, httperrors.NewHTTPError(ctx, http.StatusInternalServerError, verrors.VegaBackend_Resource_InternalError).WithErrorDetails("vector query could not be resolved")
+	}
+	params.FixedActualFilterCond = fixedActual
+	params.ActualFilterCond = actualFilterCond
+	return params, nil
+}
+
+func normalizeIndexedUnavailableQueryValues(entries []map[string]any, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) []map[string]any {
-	if resource == nil {
+	if res == nil || res.Category == interfaces.ResourceCategoryDataset {
 		return entries
 	}
 	unavailableFields := make([]*interfaces.Property, 0)
-	for _, prop := range resource.SchemaDefinition {
+	for _, prop := range res.SchemaDefinition {
 		if (prop.Type == interfaces.DataType_Binary || prop.Type == interfaces.DataType_Other) &&
 			shouldIncludeOutputField(params, prop.Name) {
 			unavailableFields = append(unavailableFields, prop)
@@ -507,27 +539,32 @@ func shouldIncludeOutputField(params *interfaces.ResourceDataQueryParams, field 
 func (rds *resourceDataService) QueryByID(ctx context.Context, resourceID string,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, string, error) {
 	if err := rds.rs.CheckResourcePermission(ctx, resourceID, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+		invalidateResourceDataContinuation(ctx, resourceID, params, err)
 		return nil, "", err
 	}
-	resource, err := rds.rs.InternalGetByID(ctx, nil, resourceID)
+	res, err := rds.rs.InternalGetByID(ctx, nil, resourceID)
 	if err != nil {
+		invalidateResourceDataContinuation(ctx, resourceID, params, err)
 		return nil, "", err
 	}
-	if resource == nil {
-		return nil, "", httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
+	if res == nil {
+		err := httperrors.NewHTTPError(ctx, http.StatusNotFound, verrors.VegaBackend_Resource_NotFound)
+		invalidateResourceDataContinuation(ctx, resourceID, params, err)
+		return nil, "", err
 	}
-	category := resource.Category
-	warning, err := resourcelogic.EnsureResourceQueryable(ctx, resource)
+	category := res.Category
+	warning, err := resourcelogic.EnsureResourceQueryable(ctx, res)
 	if err != nil {
+		invalidateResourceDataContinuation(ctx, resourceID, params, err)
 		return nil, category, err
 	}
 	if warning != "" {
 		otellog.LogWarn(ctx, "Query hit deprecated resource: "+warning)
 	}
-	if err := ValidateResourceDataRequest(ctx, params, resource); err != nil {
+	if err := ValidateResourceDataRequest(ctx, params, res); err != nil {
 		return nil, category, err
 	}
-	result, err := rds.executeQueryWithPaging(ctx, resource, params)
+	result, err := rds.executeQueryWithPaging(ctx, res, params)
 	if err == nil && result != nil && warning != "" && !slices.Contains(result.Warnings, warning) {
 		result.Warnings = append([]string{warning}, result.Warnings...)
 	}
@@ -535,30 +572,35 @@ func (rds *resourceDataService) QueryByID(ctx context.Context, resourceID string
 }
 
 // QueryWithPaging authorizes and queries a resource already loaded by its caller.
-func (rds *resourceDataService) QueryWithPaging(ctx context.Context, resource *interfaces.Resource,
+func (rds *resourceDataService) QueryWithPaging(ctx context.Context, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-	if err := rds.rs.CheckResourcePermission(ctx, resource.ID, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+	if err := rds.rs.CheckResourcePermission(ctx, res.ID, interfaces.OPERATION_TYPE_QUERY_DATA); err != nil {
+		invalidateResourceDataContinuation(ctx, res.ID, params, err)
 		return nil, mapResourceDataQueryError(ctx, err)
 	}
-	return rds.executeQueryWithPaging(ctx, resource, params)
+	if err := validateCalendarGroupByFields(ctx, params.GroupBy, res.SchemaDefinition); err != nil {
+		return nil, err
+	}
+	return rds.executeQueryWithPaging(ctx, res, params)
 }
 
-func (rds *resourceDataService) executeQueryWithPaging(ctx context.Context, resource *interfaces.Resource,
+func invalidateResourceDataContinuation(ctx context.Context, resourceID string, params *interfaces.ResourceDataQueryParams, cause error) {
+	if params != nil {
+		query_control.InvalidateBoundResourceDataCursor(ctx, resourceID, params.Paging.Cursor, cause)
+	}
+}
+
+func (rds *resourceDataService) executeQueryWithPaging(ctx context.Context, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
-	hasSort := len(params.Sort) > 0
-	result, err := rds.queryWithPaging(ctx, resource, params)
+	result, err := rds.queryWithPaging(ctx, res, params)
 	if err == nil {
 		// 索引和 Dataset 可能返回已解码的字符串，逻辑视图由扩展处理实际查询通道。
-		if result != nil && result.QuerySource == interfaces.ResourceQuerySourceSource &&
-			resource.Category == interfaces.ResourceCategoryTable {
+		if result != nil && result.QuerySource == interfaces.ResourceQueryFromSource &&
+			res.Category == interfaces.ResourceCategoryTable {
 			NormalizeSQLJSONValues(result)
 		}
-		// 续页由游标执行器根据首请求的排序配置设置。
-		if result != nil && params.Paging.Cursor == "" {
-			result.IsSorted = resource.Category != interfaces.ResourceCategoryAPI && hasSort
-			if !params.NeedTotal {
-				result.TotalCount = nil
-			}
+		if result != nil && params.Paging.Cursor == "" && !params.NeedTotal {
+			result.TotalCount = nil
 		}
 		return result, nil
 	}
@@ -608,7 +650,7 @@ func ValidateResourceCursorKeepAlive(ctx context.Context, keepAlive int) error {
 	return nil
 }
 
-func apiResourceCursorRequest(ctx context.Context, resource *interfaces.Resource,
+func apiResourceCursorRequest(ctx context.Context, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryParams, error) {
 	if params.Paging.Cursor != "" || params.Paging.Mode != interfaces.PagingModeCursor {
 		return params, nil
@@ -618,11 +660,15 @@ func apiResourceCursorRequest(ctx context.Context, resource *interfaces.Resource
 	}
 	request := *params
 	var rule *interfaces.APIPagingRule
-	if resource.APIDefinition != nil {
-		rule = resource.APIDefinition.PagingRule
+	if res.APIDefinition != nil {
+		rule = res.APIDefinition.PagingRule
 	}
 	if rule == nil {
 		request.Paging.Mode = interfaces.PagingModeSingle
+		// Keep the source route when an unpaged API handles a cursor request as a single read.
+		if resourceQuerySource(res, &request) == interfaces.ResourceQueryFromLocalIndex {
+			request.IgnoreLocalIndex = new(true)
+		}
 		return &request, nil
 	}
 	if request.Paging.Limit == 0 {
@@ -632,37 +678,44 @@ func apiResourceCursorRequest(ctx context.Context, resource *interfaces.Resource
 		}
 		request.Paging.Limit = int(rule.DefaultLimit)
 	}
+	// 游标的页长只是读取粒度，调用方按 next_cursor 读完全部数据；超过资源单页上限时按上限翻页，
+	// 不拒绝整个读取。单页读取的页长就是结果条数，超限仍由 API 扩展拒绝，避免悄悄少返回。
+	if rule.MaxLimit > 0 && int64(request.Paging.Limit) > rule.MaxLimit {
+		request.Paging.Limit = int(rule.MaxLimit)
+	}
 	return &request, nil
 }
 
 // queryWithPaging coordinates public paging and maps page errors using the actual execution options.
-func (rds *resourceDataService) queryWithPaging(ctx context.Context, resource *interfaces.Resource,
+func (rds *resourceDataService) queryWithPaging(ctx context.Context, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 	if params.Aggregation != nil && params.Aggregation.AllowApproximate != nil && params.Aggregation.Aggr != "count_distinct" {
 		return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Query_InvalidParameter).
 			WithErrorDetails("allow_approximate is only supported for count_distinct")
 	}
-	if _, err := resourcelogic.EnsureResourceQueryable(ctx, resource); err != nil {
+	if _, err := resourcelogic.EnsureResourceQueryable(ctx, res); err != nil {
+		invalidateResourceDataContinuation(ctx, res.ID, params, err)
 		return nil, err
 	}
-	if resource.Category == interfaces.ResourceCategoryAPI {
+	paginationCategory := resourceDataPaginationCategory(res, params)
+	if paginationCategory == interfaces.ResourceCategoryAPI {
 		if err := ValidateAPIResourcePagingMode(ctx, params.Paging.Mode); err != nil {
 			return nil, err
 		}
-		if err := rds.validateOutputFieldsParams(resource, params); err != nil {
+		if err := rds.validateOutputFieldsParams(res, params); err != nil {
 			return nil, err
 		}
 		var err error
-		params, err = apiResourceCursorRequest(ctx, resource, params)
+		params, err = apiResourceCursorRequest(ctx, res, params)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if resource.Category == interfaces.ResourceCategoryLogicalView {
-		if err := rds.validateOutputFieldsParams(resource, params); err != nil {
+	if res.Category == interfaces.ResourceCategoryLogicalView {
+		if err := rds.validateOutputFieldsParams(res, params); err != nil {
 			return nil, err
 		}
-		result, err := resourcelogic.QueryLogicalViewWithPaging(ctx, resource, params)
+		result, err := resourcelogic.QueryLogicalViewWithPaging(ctx, res, params)
 		if err != nil {
 			return nil, err
 		}
@@ -670,28 +723,50 @@ func (rds *resourceDataService) queryWithPaging(ctx context.Context, resource *i
 		if result != nil {
 			result.Entries = projectAggregateOutputFields(result.Entries, params)
 			if result.QuerySource == "" {
-				result.QuerySource = resourceQuerySource(resource, params)
+				result.QuerySource = interfaces.ResourceQueryFromSource
 			}
 		}
 		return result, nil
 	}
-	paginationCategory := resourceDataPaginationCategory(resource, params)
+	return rds.queryResourcePages(ctx, res, params, paginationCategory)
+}
+
+// QueryLocalIndexWithPaging executes the index path selected by the authorized logical-view service.
+func (rds *resourceDataService) QueryLocalIndexWithPaging(ctx context.Context, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+	if params.Paging.Cursor == "" && resourceQuerySource(res, params) != interfaces.ResourceQueryFromLocalIndex {
+		return nil, httperrors.NewHTTPError(ctx, http.StatusConflict, verrors.VegaBackend_Resource_NotQueryable).
+			WithErrorDetails("resource has no readable local index")
+	}
+	return rds.queryResourcePages(ctx, res, params, interfaces.ResourceCategoryIndex)
+}
+
+func (rds *resourceDataService) queryResourcePages(ctx context.Context, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams, paginationCategory string) (*interfaces.ResourceDataQueryResult, error) {
 	runner := &resourceDataPageRunner{
 		service:     rds,
-		resource:    resource,
-		querySource: resourceQuerySource(resource, params),
+		res:         res,
+		querySource: resourceQuerySource(res, params),
 	}
 
 	if params.Paging.Cursor != "" {
-		if !resourceDataCursorSupported(resource.Category) {
+		if !resourceDataCursorSupported(paginationCategory) {
 			return nil, httperrors.NewHTTPError(ctx, http.StatusNotImplemented, verrors.VegaBackend_Query_InvalidParameter).
 				WithErrorDetails("cursor paging is not implemented for this resource category")
 		}
-		result, err := querylogic.ExecuteResourceDataCursorContinuationWithRunner(ctx, resource, nil, params.Paging.Cursor, runner)
+		result, err := query_control.ExecuteResourceDataCursorContinuation(ctx, res, nil, params.Paging.Cursor, runner)
 		if result != nil {
 			result.QuerySource = runner.querySource
 		}
 		return result, err
+	}
+	if runner.querySource == interfaces.ResourceQueryFromSource {
+		// 在创建源端游标会话前校验排序，续页复用首屏保存的参数。
+		prepared, err := prepareSourceSort(res, params)
+		if err != nil {
+			return nil, err
+		}
+		params = prepared
 	}
 	if paginationCategory == interfaces.ResourceCategoryIndex && !isIndexAggregateQuery(params) {
 		limit := params.Paging.EffectiveLimit()
@@ -701,7 +776,7 @@ func (rds *resourceDataService) queryWithPaging(ctx context.Context, resource *i
 		}
 	}
 	if params.Paging.Mode == interfaces.PagingModeCursor {
-		if resourceDataCursorSupported(resource.Category) {
+		if resourceDataCursorSupported(paginationCategory) {
 			if paginationCategory == interfaces.ResourceCategoryIndex && len(params.Sort) == 0 {
 				return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Query_InvalidParameter).
 					WithErrorDetails("sort is required for index cursor paging")
@@ -710,7 +785,7 @@ func (rds *resourceDataService) queryWithPaging(ctx context.Context, resource *i
 				return nil, httperrors.NewHTTPError(ctx, http.StatusBadRequest, verrors.VegaBackend_Query_InvalidParameter).
 					WithErrorDetails("cursor paging does not support index aggregation queries")
 			}
-			result, err := querylogic.ExecuteInitialResourceDataCursorWithCategoryRunner(ctx, resource, nil, paginationCategory, params, runner)
+			result, err := query_control.ExecuteInitialResourceDataCursor(ctx, res, nil, paginationCategory, params, runner)
 			if result != nil {
 				result.QuerySource = runner.querySource
 			}
@@ -720,12 +795,12 @@ func (rds *resourceDataService) queryWithPaging(ctx context.Context, resource *i
 			WithErrorDetails("cursor paging is not implemented for this resource category")
 	}
 
-	page, err := runner.ExecutePage(ctx, params)
+	page, err := runner.ExecutePage(ctx, params, nil)
 	if err != nil {
 		return nil, err
 	}
 	page.Paging = &interfaces.PagingResponse{}
-	page.QuerySource = resourceQuerySource(resource, params)
+	page.QuerySource = resourceQuerySource(res, params)
 	return page, nil
 }
 
@@ -733,70 +808,81 @@ func isIndexAggregateQuery(params *interfaces.ResourceDataQueryParams) bool {
 	return params.Aggregation != nil || len(params.GroupBy) > 0 || params.Having != nil
 }
 
-func resourceDataPaginationCategory(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) string {
-	if resource == nil {
+func resourceDataPaginationCategory(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) string {
+	if res == nil {
 		return ""
 	}
-	ignoreLocalIndex := resourcelogic.ShouldIgnoreLocalIndex(resource, params)
-	if resource.Category == interfaces.ResourceCategoryDataset ||
-		resource.Category == interfaces.ResourceCategoryIndex ||
-		(resource.Category == interfaces.ResourceCategoryTable &&
-			resourcelogic.HasAvailableLocalIndex(resource) && !ignoreLocalIndex) {
+	if resourceQuerySource(res, params) == interfaces.ResourceQueryFromLocalIndex {
 		return interfaces.ResourceCategoryIndex
 	}
-	return resource.Category
+	return res.Category
 }
 
-func resourceQuerySource(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) string {
-	ignoreLocalIndex := resourcelogic.ShouldIgnoreLocalIndex(resource, params)
-	if resource != nil && resource.Category == interfaces.ResourceCategoryTable &&
-		resourcelogic.HasAvailableLocalIndex(resource) && !ignoreLocalIndex {
-		return interfaces.ResourceQuerySourceLocalIndex
+func usesManagedIndex(res *interfaces.Resource, ignoreLocalIndex bool) bool {
+	if res == nil {
+		return false
 	}
-	return interfaces.ResourceQuerySourceSource
+	if res.Category == interfaces.ResourceCategoryDataset {
+		return true
+	}
+	return !ignoreLocalIndex && resourcelogic.HasAvailableLocalIndex(res) &&
+		(res.Category == interfaces.ResourceCategoryTable || res.Category == interfaces.ResourceCategoryAPI || resourcelogic.IsSQLView(res))
+}
+
+func resourceQuerySource(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) string {
+	if usesManagedIndex(res, resourcelogic.ShouldIgnoreLocalIndex(res, params)) {
+		return interfaces.ResourceQueryFromLocalIndex
+	}
+	return interfaces.ResourceQueryFromSource
 }
 
 func resourceDataCursorSupported(category string) bool {
 	return category == interfaces.ResourceCategoryTable ||
 		category == interfaces.ResourceCategoryIndex ||
-		category == interfaces.ResourceCategoryDataset ||
 		category == interfaces.ResourceCategoryFileset ||
 		category == interfaces.ResourceCategoryAPI
 }
 
 func (rds *resourceDataService) readLocalDocumentPage(ctx context.Context,
-	cursor *interfaces.CursorSession, catalog *interfaces.Catalog, resource *interfaces.Resource,
+	cursor *interfaces.CursorSession, catalog *interfaces.Catalog, res *interfaces.Resource,
 	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
 	if cursor.ReadSession == nil {
-		stream, err := rds.lim.OpenDocumentRead(ctx, resource.LocalIndexName,
-			resource, params, time.Duration(cursor.KeepAliveSec)*time.Second)
+		stream, err := rds.lim.OpenDocumentRead(ctx, res.LocalIndexName,
+			res, params, time.Duration(cursor.KeepAliveSec)*time.Second)
 		if err != nil {
 			return nil, err
 		}
-		cursor.ReadSession = stream
-		cursor.ReadIndexName = resource.LocalIndexName
-		cursor.CatalogUpdateTime = catalog.UpdateTime
-		cursor.ConnectorType = catalog.ConnectorType
+		query_control.BindResourceDataIndexRead(cursor, stream, nil, catalog, res.LocalIndexName, res.LocalIndexStatus)
 	}
-	return querylogic.ReadResourceCursorPage(ctx, cursor)
+	return query_control.ReadResourceCursorPage(ctx, cursor)
 }
 
-func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context, catalog *interfaces.Catalog, resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams, cursor *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
+func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context,
+	catalog *interfaces.Catalog, res *interfaces.Resource, params *interfaces.ResourceDataQueryParams,
+	cursor *interfaces.CursorSession) (*interfaces.ResourceDataQueryResult, error) {
 
 	ctx, span := oteltrace.StartNamedInternalSpan(ctx, "Query data")
 	defer span.End()
 
-	if resource.Category == interfaces.ResourceCategoryAPI {
-		return resourcelogic.QueryAPIResource(ctx, resource, params)
+	if res.Category == interfaces.ResourceCategoryAPI {
+		return resourcelogic.QueryAPIResource(ctx, res, params)
 	}
 	if cursor != nil && cursor.ReadSession != nil {
-		if resource.Category == interfaces.ResourceCategoryTable {
+		switch res.Category {
+		case interfaces.ResourceCategoryIndex:
+			availability := rds.cf.GetConnectorAvailability(catalog.ConnectorType)
+			if !availability.Available {
+				return nil, connectorCreationError(ctx, factory.ErrConnectorEntitlementDenied)
+			}
+			if !availability.Enabled {
+				return nil, connectorCreationError(ctx, factory.ErrConnectorDisabled)
+			}
+		case interfaces.ResourceCategoryTable:
 			ctx = context.WithoutCancel(ctx)
 		}
-		return querylogic.ReadResourceCursorPage(ctx, cursor)
+		return query_control.ReadResourceCursorPage(ctx, cursor)
 	}
-	logger.Debugf("executeSourceQuery, resourceID: %s, catalogID: %s, params: %v", resource.ID, resource.CatalogID, params)
+	logger.Debugf("executeSourceQuery, resourceID: %s, catalogID: %s, params: %v", res.ID, res.CatalogID, params)
 
 	connector, err := rds.cf.CreateConnectorInstance(ctx, catalog.ConnectorType, catalog.ConnectorCfg)
 	if err != nil {
@@ -816,7 +902,7 @@ func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context
 			WithErrorDetails(fmt.Sprintf("failed to connect to data source: %v", err))
 	}
 
-	switch resource.Category {
+	switch res.Category {
 	case interfaces.ResourceCategoryTable:
 		tableConnector, ok := connector.(interfaces.TableConnector)
 		if !ok {
@@ -829,16 +915,16 @@ func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context
 		if cursor != nil {
 			if reader, ok := tableConnector.(interfaces.TableReadSessionConnector); ok {
 				readCtx := context.WithoutCancel(ctx)
-				if err := querylogic.OpenResourceTableCursor(readCtx, cursor, tableConnector, reader, resource, params); err != nil {
+				if err := query_control.OpenResourceTableCursor(readCtx, cursor, tableConnector, reader, res, params); err != nil {
 					return nil, err
 				}
 				retained = true
 				cursor.CatalogUpdateTime = catalog.UpdateTime
 				cursor.ConnectorType = catalog.ConnectorType
-				return querylogic.ReadResourceCursorPage(readCtx, cursor)
+				return query_control.ReadResourceCursorPage(readCtx, cursor)
 			}
 		}
-		result, err := tableConnector.ExecuteQuery(ctx, resource, params)
+		result, err := tableConnector.ExecuteQuery(ctx, res, params)
 		if err != nil {
 			otellog.LogError(ctx, "Execute query failed", err)
 			return nil, err
@@ -856,20 +942,16 @@ func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context
 			return nil, httpErr
 		}
 		if reader, ok := indexConnector.(interfaces.IndexReadSessionConnector); cursor != nil && ok {
-			stream, err := reader.OpenIndexRead(ctx, resource.SourceIdentifier, resource, params, time.Duration(cursor.KeepAliveSec)*time.Second)
+			stream, err := reader.OpenIndexRead(ctx, res.SourceIdentifier, res, params, time.Duration(cursor.KeepAliveSec)*time.Second)
 			if err != nil {
 				return nil, err
 			}
 			retained = true
-			cursor.ReadSession = stream
-			cursor.ReadConnector = connector
-			cursor.ReadIndexName = resource.SourceIdentifier
-			cursor.CatalogUpdateTime = catalog.UpdateTime
-			cursor.ConnectorType = catalog.ConnectorType
-			return querylogic.ReadResourceCursorPage(ctx, cursor)
+			query_control.BindResourceDataIndexRead(cursor, stream, connector, catalog, res.SourceIdentifier, "")
+			return query_control.ReadResourceCursorPage(ctx, cursor)
 		}
 
-		result, err := indexConnector.ExecuteQuery(ctx, resource.SourceIdentifier, resource, params)
+		result, err := indexConnector.ExecuteQuery(ctx, res.SourceIdentifier, res, params)
 		if err != nil {
 			otellog.LogError(ctx, "Execute query failed", err)
 			return nil, err
@@ -888,7 +970,7 @@ func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context
 		}
 
 		// Use ExecuteQuery to obtain the list of files
-		result, err := fc.ExecuteQuery(ctx, resource, params)
+		result, err := fc.ExecuteQuery(ctx, res, params)
 		if err != nil {
 			otellog.LogError(ctx, "Fileset query failed", err)
 			return nil, err
@@ -914,9 +996,6 @@ func (rds *resourceDataService) executeSourceQueryWithCursor(ctx context.Context
 func withUnqueryableSourceFields(fields map[string]*interfaces.Property, source []*interfaces.Property) map[string]*interfaces.Property {
 	var checked map[string]*interfaces.Property
 	for _, property := range source {
-		if property == nil || property.Name == "" {
-			continue
-		}
 		if _, ok := fields[property.Name]; ok {
 			continue
 		}
@@ -935,65 +1014,70 @@ func withUnqueryableSourceFields(fields map[string]*interfaces.Property, source 
 	return checked
 }
 
-// prepareSortParams prepares sort parameters to only include fields defined in resource SchemaDefinition
-func (rds *resourceDataService) prepareSortParams(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) *interfaces.ResourceDataQueryParams {
-	if resource == nil || params == nil {
-		return params
+// prepareSourceSort validates field names and retains the source's system sort behavior.
+func prepareSourceSort(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryParams, error) {
+	if len(params.Sort) == 0 {
+		return params, nil
 	}
-
-	// Create a field map for quick lookup
-	fieldMap := make(map[string]bool)
-	for _, prop := range resource.SchemaDefinition {
-		fieldMap[prop.Name] = true
-	}
-
-	// 显式聚合及 HAVING count(*) 的隐式输出都可以作为排序字段。
-	if alias := params.AggregateOutputAlias(); alias != "" {
-		fieldMap[alias] = true
-		fieldMap["__value"] = true
-	}
-	// Add GROUP BY fields to field map for aggregation queries
-	if params.GroupBy != nil {
-		for _, groupByItem := range params.GroupBy {
-			fieldMap[groupByItem.Property] = true
+	fields := make(map[string]struct{}, len(res.SchemaDefinition))
+	for _, prop := range res.SchemaDefinition {
+		if prop != nil {
+			fields[prop.Name] = struct{}{}
 		}
 	}
-
-	filteredParams := params
-
-	// Filter Sort fields to only include fields defined in SchemaDefinition
-	if params.Sort != nil {
-		filteredSort := []*interfaces.SortField{}
-		for _, sortField := range params.Sort {
-			if fieldMap[sortField.Field] {
-				filteredSort = append(filteredSort, sortField)
-			}
-		}
-		filteredParams.Sort = filteredSort
+	indexSource := res.Category == interfaces.ResourceCategoryIndex
+	httpAPI := res.Category == interfaces.ResourceCategoryAPI
+	detail := !isAggregateQuery(params)
+	var alias string
+	if !httpAPI && res.Category != interfaces.ResourceCategoryFileset {
+		alias = params.AggregateOutputAlias()
 	}
-
-	return filteredParams
+	omitScore := false
+	for _, sort := range params.Sort {
+		if sort == nil {
+			return nil, interfaces.NewConditionBuildError("sort items must be objects")
+		}
+		if _, exists := fields[sort.Field]; exists || (alias != "" && (sort.Field == alias || sort.Field == "__value")) {
+			continue
+		}
+		if detail && sort.Field == interfaces.FieldScore {
+			// HTTP API needs the original sort list to report that it ignored sorting.
+			omitScore = !indexSource && !httpAPI
+			continue
+		}
+		if detail && indexSource && sort.Field == interfaces.FieldID {
+			continue
+		}
+		return nil, interfaces.NewConditionBuildError("field %q not found in schema", sort.Field)
+	}
+	if !omitScore {
+		return params, nil
+	}
+	prepared := *params
+	prepared.Sort = slices.DeleteFunc(slices.Clone(params.Sort), func(sort *interfaces.SortField) bool {
+		return sort.Field == interfaces.FieldScore
+	})
+	return &prepared, nil
 }
 
 // validateOutputFieldsParams rejects an invalid explicit projection without changing it.
 // Logical views resolve detail-query channel metadata in their own binder.
-func (rds *resourceDataService) validateOutputFieldsParams(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) error {
-	if resource == nil || params == nil || len(params.OutputFields) == 0 {
+func (rds *resourceDataService) validateOutputFieldsParams(res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) error {
+	if res == nil || params == nil || len(params.OutputFields) == 0 {
 		return nil
 	}
-	sourceFields := make(map[string]*interfaces.Property, len(resource.SchemaDefinition))
-	for _, prop := range resource.SchemaDefinition {
-		if prop != nil && prop.Name != "" {
-			sourceFields[prop.Name] = prop
-		}
+	sourceFields := make(map[string]bool, len(res.SchemaDefinition))
+	for _, prop := range res.SchemaDefinition {
+		sourceFields[prop.Name] = true
 	}
 	aggregate := isIndexAggregateQuery(params)
 	outputFields := sourceFields
 	if aggregate {
-		outputFields = make(map[string]*interfaces.Property, len(params.GroupBy)+1)
+		outputFields = make(map[string]bool, len(params.GroupBy)+1)
 		for _, group := range params.GroupBy {
-			if group != nil && sourceFields[group.Property] != nil {
-				outputFields[group.Property] = sourceFields[group.Property]
+			if group != nil && sourceFields[group.Property] {
+				outputFields[group.OutputName()] = true
 			}
 		}
 		if params.Aggregation != nil {
@@ -1001,20 +1085,24 @@ func (rds *resourceDataService) validateOutputFieldsParams(resource *interfaces.
 			if alias == "" {
 				alias = "__value"
 			}
-			outputFields[alias] = &interfaces.Property{Name: alias}
+			outputFields[alias] = true
 		} else if params.Having != nil && params.Having.Field == "count(*)" {
-			outputFields["__value"] = &interfaces.Property{Name: "__value"}
+			outputFields["__value"] = true
 		}
 	}
-	indexChannel := resourceDataPaginationCategory(resource, params) == interfaces.ResourceCategoryIndex
+	scoreAllowed := !aggregate && res.Category != interfaces.ResourceCategoryFileset
+	hasOutputField := false
 	for _, name := range params.OutputFields {
-		field := outputFields[name]
-		if field == nil {
-			if name == "_score" && !aggregate && (indexChannel || resource.Category == interfaces.ResourceCategoryLogicalView) {
-				continue
-			}
+		if name == interfaces.FieldScore && scoreAllowed {
+			continue
+		}
+		if !outputFields[name] {
 			return interfaces.NewOutputFieldError(interfaces.OutputFieldUnknown, name)
 		}
+		hasOutputField = true
+	}
+	if !hasOutputField {
+		return interfaces.NewOutputFieldError(interfaces.OutputFieldNoneQueryable, "")
 	}
 	return nil
 }
@@ -1073,6 +1161,9 @@ func MapQueryError(ctx context.Context, err error, invalidParameterCode string) 
 		return httperrors.NewHTTPError(ctx, http.StatusBadRequest, code).WithErrorDetails(output.Error())
 	}
 	if httpErr := query_error.KeywordLimitHTTPError(ctx, err); httpErr != nil {
+		return httpErr
+	}
+	if httpErr := query_error.TemporalFormatHTTPError(ctx, err, invalidParameterCode); httpErr != nil {
 		return httpErr
 	}
 	if reason, ok := interfaces.RequestSideQueryError(err); ok {

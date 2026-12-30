@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/openbkn-ai/bkn-foundry/comm-go/notify"
 	"github.com/openbkn-ai/bkn-foundry/comm-go/rest"
 	"gorm.io/gorm"
 
@@ -89,6 +90,9 @@ type Deps struct {
 	// exact-filterable data properties through ontology-query. A nil resolver
 	// keeps the EE management route closed rather than accepting unsafe writes.
 	RowFilterPublishedObjectTypes RowFilterPublishedObjectTypeResolver
+	// Notifier publishes in-app notifications for permission requests; nil
+	// leaves them off.
+	Notifier notify.Publisher
 }
 
 // New builds the gin engine with all routes mounted.
@@ -144,6 +148,9 @@ func New(deps Deps) *gin.Engine {
 			registerBuildGrants(r, buildgrant.New(deps.DB, deps.Enforcer))
 			registerExecutionGrants(r, executiongrant.New(deps.DB, deps.Enforcer))
 			permissionRequests = permissionrequest.New(deps.DB, deps.Enforcer, deps.PermissionRequestResources)
+			if deps.Notifier != nil {
+				permissionRequests.SetNotifier(deps.Notifier)
+			}
 		}
 	}
 
@@ -164,6 +171,7 @@ func New(deps Deps) *gin.Engine {
 	// Internal user-directory reads (name resolution, batch lookups) — ClusterIP.
 	if deps.Directory != nil {
 		registerDirectory(r, deps.Directory)
+		registerUserContacts(r, deps.Directory)
 	}
 	// Self-service change-password (browser/CLI-facing, own credential proof).
 	if deps.Users != nil {
@@ -358,6 +366,7 @@ func New(deps Deps) *gin.Engine {
 		// gated call site (open-core-gating §2.5).
 		caps := r.Group("/api/safe/v1", rest.PrivateNoCacheMiddleware(), RequireUser(meVerifier), requireActiveSession(deps.DB))
 		registerCapabilities(caps, deps.License)
+		registerPeople(caps, deps.Directory)
 
 		// Mutating /me (profile PUT, AppKey issue/revoke, object-grant delegation)
 		// uses the RAW verifier so a revoked/logged-out token cannot write within

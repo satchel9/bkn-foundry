@@ -17,6 +17,7 @@
 
 # ── Identity service replacement ─────────────────────────────
 bkn-safe/**                                @sh00tg0a1
+bkn-notify/**                              @sh00tg0a1
 
 # ── ADP (Application Delivery Platform) ─────────────────────
 adp/bkn/**                                 @kenlee1988 @Flynn-Zh @Yana-tao
@@ -28,9 +29,9 @@ adp/docs/**                                @kenlee1988 @Flynn-Zh @LuckyCaptain-g
 decision-agent/**                          @guodawn
 
 # ── Infrastructure ───────────────────────────────────────────
-infra/mf-model-api/**                      @jiankang-kw
-infra/mf-model-manager/**                  @jiankang-kw
-infra/oss-gateway-backend/**               @jiankang-kw
+infra/mf-model-api/**                      @sh00tg0a1
+infra/mf-model-manager/**                  @sh00tg0a1
+infra/oss-gateway-backend/**               @sh00tg0a1
 
 # ── BKN Trace (Observability) ────────────────────────────────
 bkn-trace/**                               @guodawn

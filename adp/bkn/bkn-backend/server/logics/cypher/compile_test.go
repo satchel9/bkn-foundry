@@ -324,7 +324,13 @@ func TestCompileRejections(t *testing.T) {
 		{
 			name:  "relationship written backwards",
 			query: "MATCH (c:Customer)-[:PLACED_BY]->(o:Order) RETURN o.id",
-			want:  "does not connect",
+			want: "relation type \"PLACED_BY\" goes from \"Order\" to \"Customer\", so this arrow is the wrong way round; " +
+				"write (o:Order)-[:PLACED_BY]->(c:Customer)",
+		},
+		{
+			name:  "relationship with a left arrow written backwards",
+			query: "MATCH (o:Order)<-[r:PLACED_BY]-(:Customer) RETURN o.id",
+			want:  "write (o:Order)-[r:PLACED_BY]->(:Customer)",
 		},
 		{
 			name:  "relation without key mapping",
@@ -349,6 +355,71 @@ func TestCompileRejections(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("compile(%q) = %v, want a rejection mentioning %q", tc.query, err, tc.want)
+			}
+		})
+	}
+}
+
+// A relation type deleted or renamed since a query was written, as one an
+// agent repeats from earlier in a conversation, is rejected with the relation
+// types that do join the pattern's ends, so the query can be rewritten without
+// listing the network's relation types first (openbkn-ee#1700).
+func TestCompileUnknownRelationTypeNamesConnectingOnes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		query   string
+		want    []string
+		notWant []string
+	}{
+		{
+			name:  "ends joined by relation types",
+			query: "MATCH (o:Order)-[:SHIPPED]->(c:Customer) RETURN o.id",
+			want: []string{
+				`unknown relationship type "SHIPPED"`,
+				`relation types that connect these object types the way this pattern reads it: ` +
+					`"rt_nearby" named "NEARBY" (Order -> Customer), ` +
+					`"rt_placed_by" named "PLACED_BY" (Order -> Customer), ` +
+					`"rt_unmapped" named "UNMAPPED" (Order -> Customer)`,
+			},
+			notWant: []string{"rt_belongs_to", "rt_follows"},
+		},
+		{
+			name:    "the arrow read the other way",
+			query:   "MATCH (o:Order)<-[:SHIPPED]-(i:Item) RETURN o.id",
+			want:    []string{`"rt_belongs_to" named "BELONGS_TO" (Item -> Order)`},
+			notWant: []string{"rt_placed_by", "rt_follows"},
+		},
+		{
+			name:  "ends no relation type joins",
+			query: "MATCH (c:Customer)-[:SHIPPED]->(i:Item) RETURN c.id",
+			want: []string{
+				`unknown relationship type "SHIPPED"`,
+				"no relation type in it connects these object types the way this pattern reads it",
+			},
+		},
+		{
+			name:  "one alternative unknown",
+			query: "MATCH (o:Order)-[:SHIPPED|PLACED_BY]->(c:Customer) RETURN o.id",
+			want: []string{
+				`unknown relationship type "SHIPPED"`,
+				`"rt_placed_by" named "PLACED_BY" (Order -> Customer)`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := compile(t, tc.query, GenerateOptions{})
+			if err == nil {
+				t.Fatalf("compile(%q) succeeded, want an unknown relationship type rejection", tc.query)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("compile(%q) = %v, want it to mention %q", tc.query, err, want)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(err.Error(), notWant) {
+					t.Errorf("compile(%q) = %v, want it not to mention %q", tc.query, err, notWant)
+				}
 			}
 		})
 	}
@@ -515,7 +586,21 @@ func TestCompileMultiHopRejections(t *testing.T) {
 		{
 			name:  "a middle node the relations do not connect",
 			query: "MATCH (i:Item)-[:BELONGS_TO]->(o:Order)-[:BELONGS_TO]->(c:Customer) RETURN i.id",
-			want:  "does not connect",
+			want: "relation type \"BELONGS_TO\" goes from \"Item\" to \"Order\", which does not connect \"Order\" and \"Customer\"; " +
+				"what does: \"rt_nearby\" named \"NEARBY\" (Order -> Customer), \"rt_placed_by\" named \"PLACED_BY\" (Order -> Customer)",
+		},
+		{
+			name:  "every arrow written backwards at once",
+			query: "MATCH (c:Customer)-[:PLACED_BY]->(o:Order)-[:BELONGS_TO]->(i:Item) RETURN i.id",
+			want: "line 1:18: relation type \"PLACED_BY\" goes from \"Order\" to \"Customer\", so this arrow is the wrong way round; " +
+				"write (o:Order)-[:PLACED_BY]->(c:Customer); " +
+				"relation type \"BELONGS_TO\" goes from \"Item\" to \"Order\", so this arrow is the wrong way round; " +
+				"write (i:Item)-[:BELONGS_TO]->(o:Order)",
+		},
+		{
+			name:  "ends no relation type connects",
+			query: "MATCH (i:Item)-[:BELONGS_TO]->(c:Customer) RETURN i.id",
+			want:  "which does not connect \"Item\" and \"Customer\", and neither does any other relation type",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

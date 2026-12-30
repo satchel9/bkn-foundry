@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
 	"github.com/stretchr/testify/assert"
@@ -32,11 +33,15 @@ type earlyCloseRows struct {
 	next       int
 	closeErr   error
 	blockAfter int
+	onNext     func(int)
 }
 
 func (*earlyCloseRows) Columns() []string { return []string{"id"} }
 
 func (r *earlyCloseRows) Next(values []driver.Value) error {
+	if r.onNext != nil {
+		r.onNext(r.next)
+	}
 	if r.blockAfter > 0 && r.next == r.blockAfter {
 		select {
 		case <-r.ctx.Done():
@@ -80,20 +85,42 @@ type earlyCloseConnector struct {
 
 func (*earlyCloseConnector) SupportsReadTransaction() bool      { return false }
 func (*earlyCloseConnector) MapType(string) string              { return interfaces.DataType_Integer }
+func (*earlyCloseConnector) IsWallClockType(string) bool        { return false }
 func (*earlyCloseConnector) ClassifyQueryError(err error) error { return err }
 
 func (c *earlyCloseConnector) QueryContext(ctx context.Context, _ *sql.Tx, query string, args ...any) (*sql.Rows, error) {
 	return c.db.QueryContext(ctx, query, args...)
 }
 
-func (*earlyCloseConnector) ScanSQLBuilderRow(rows *sql.Rows, columns []interfaces.ColumnInfo) (map[string]any, error) {
-	return ScanSQLRow(rows, columns)
+func (*earlyCloseConnector) ScanQueryRow(rows *sql.Rows, columns []interfaces.ColumnInfo,
+	options interfaces.QueryRowOptions) (map[string]any, error) {
+	return scanTestQueryRow(rows, columns, options)
 }
 
-func (*earlyCloseConnector) ScanTableReadRow(rows *sql.Rows, columns []interfaces.ColumnInfo,
-	_ map[string]*interfaces.Property, _ *string, binaryContentColumns map[string]bool) (map[string]any, error) {
-
-	return ScanTableReadRow(rows, columns, binaryContentColumns)
+func scanTestQueryRow(rows *sql.Rows, columns []interfaces.ColumnInfo,
+	options interfaces.QueryRowOptions) (map[string]any, error) {
+	values := make([]any, len(columns))
+	destinations := make([]any, len(values))
+	for i := range values {
+		destinations[i] = &values[i]
+	}
+	if err := rows.Scan(destinations...); err != nil {
+		return nil, err
+	}
+	row := make(map[string]any, len(columns))
+	for i, column := range columns {
+		value := values[i]
+		if data, ok := value.([]byte); ok {
+			value = string(data)
+		}
+		row[column.Name] = value
+	}
+	if options.PreserveBinaryContent {
+		for _, i := range options.BinaryColumns {
+			row[columns[i].Name] = values[i]
+		}
+	}
+	return row, nil
 }
 
 func (*tableSessionConnectorMock) SupportsReadTransaction() bool { return true }
@@ -104,12 +131,6 @@ func (*tableSessionConnectorMock) QueryContext(ctx context.Context, tx *sql.Tx, 
 
 func (*tableSessionConnectorMock) QueryRowContext(ctx context.Context, tx *sql.Tx, query string, args ...any) (*sql.Row, error) {
 	return tx.QueryRowContext(ctx, query, args...), nil
-}
-
-func (*tableSessionConnectorMock) ScanTableReadRow(rows *sql.Rows, columns []interfaces.ColumnInfo,
-	_ map[string]*interfaces.Property, _ *string, binaryContentColumns map[string]bool) (map[string]any, error) {
-
-	return ScanTableReadRow(rows, columns, binaryContentColumns)
 }
 
 func TestOpenReadSession(t *testing.T) {
@@ -138,7 +159,7 @@ func TestOpenReadSession(t *testing.T) {
 					query := SQLStatement{Text: "SELECT id"}
 					count := SQLStatement{Text: "SELECT COUNT(*)"}
 					params := &interfaces.ResourceDataQueryParams{Timeout: time.Second}
-					session, err := OpenReadSession(ctx, connector, query, &count, &interfaces.Resource{}, params, nil, nil, 0)
+					session, err := OpenReadSession(ctx, connector, query, &count, &interfaces.Resource{}, params, nil, 0)
 					require.NoError(t, err)
 					defer func() { _ = session.Close() }()
 
@@ -191,10 +212,11 @@ func TestOpenReadSession(t *testing.T) {
 		gomock.InOrder(
 			sessionConnector.EXPECT().BeginReadTx(ctx).Return(tx, nil),
 			base.EXPECT().MapType("BIGINT").Return(interfaces.DataType_Integer),
+			base.EXPECT().IsWallClockType("BIGINT").Return(false),
 			sessionConnector.EXPECT().ClassifyQueryError(cause).Return(want),
 		)
 		session, err := OpenReadSession(ctx, &tableSessionConnectorMock{base, sessionConnector}, query, nil,
-			&interfaces.Resource{}, &interfaces.ResourceDataQueryParams{}, nil, nil, 0)
+			&interfaces.Resource{}, &interfaces.ResourceDataQueryParams{}, nil, 0)
 		require.NoError(t, err)
 		defer func() { _ = session.Close() }()
 		page, err := session.ReadPage(ctx, 1)
@@ -210,24 +232,73 @@ func TestTableReadSessionReadPage(t *testing.T) {
 	t.Run("request cancellation during lookahead leaves the page readable", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		connector := vmock.NewMockTableConnector(gomock.NewController(t))
-		rows := new(sql.Rows)
-		session := &tableReadSession{
-			connector: &tableSessionConnectorMock{MockTableConnector: connector},
-			rows:      rows,
-			pending:   map[string]any{"id": 1},
-		}
-		connector.EXPECT().ScanSQLBuilderRow(rows, nil).
-			DoAndReturn(func(*sql.Rows, []interfaces.ColumnInfo) (map[string]any, error) {
+		driver := &earlyCloseRows{onNext: func(previousRows int) {
+			if previousRows == 1 {
 				cancel()
-				return map[string]any{"id": 2}, nil
-			})
+			}
+		}}
+		db := sql.OpenDB(&earlyCloseDriver{rows: driver})
+		defer func() { _ = db.Close() }()
+		rows, err := db.QueryContext(context.WithoutCancel(ctx), "SELECT id")
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+		columns := []interfaces.ColumnInfo{{Name: "id", Type: interfaces.DataType_Integer}}
+		session := &tableReadSession{
+			connector:   &earlyCloseConnector{},
+			rows:        rows,
+			columns:     columns,
+			scanOptions: PrepareQueryRowOptions(columns, nil, interfaces.QueryRowOptions{RawSQL: true}, nil),
+		}
 
 		page, err := session.ReadPage(ctx, 1)
-
 		require.NoError(t, err)
-		assert.Equal(t, []map[string]any{{"id": 1}}, page.Entries)
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+		assert.Equal(t, []map[string]any{{"id": int64(1)}}, page.Entries)
 		assert.True(t, page.HasMore)
+		require.NoError(t, rows.Err())
+	})
+	t.Run("date format error is reported when its row is emitted", func(t *testing.T) {
+		value := time.Date(2026, 8, 13, 9, 30, 0, 123456789, time.UTC)
+		db, driver, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		driver.ExpectQuery("SELECT at").WillReturnRows(sqlmock.NewRows([]string{"at"}).AddRow(value).AddRow("invalid"))
+		rows, err := db.QueryContext(t.Context(), "SELECT at")
+		require.NoError(t, err)
+		defer func() { _ = rows.Close() }()
+
+		reader := vmock.NewMockTableReadSessionConnector(gomock.NewController(t))
+		columns := []interfaces.ColumnInfo{{Name: "at", Type: interfaces.DataType_Datetime}}
+		options := PrepareQueryRowOptions(columns, nil, interfaces.QueryRowOptions{RawSQL: true}, nil)
+		session := &tableReadSession{
+			connector: &tableSessionConnectorMock{MockTableReadSessionConnector: reader},
+			rows:      rows, columns: columns, scanOptions: options,
+		}
+		scan := func(rows *sql.Rows, columns []interfaces.ColumnInfo, _ interfaces.QueryRowOptions) (map[string]any, error) {
+			var native any
+			if err := rows.Scan(&native); err != nil {
+				return nil, err
+			}
+			if stamp, ok := native.(time.Time); ok {
+				return map[string]any{columns[0].Name: common.MillisTime{Time: stamp}}, nil
+			}
+			return nil, errors.New("invalid date-time result column")
+		}
+		reader.EXPECT().ScanQueryRow(rows, columns, options).DoAndReturn(scan)
+		first, err := session.ReadPage(t.Context(), 1)
+		require.NoError(t, err)
+		assert.True(t, first.HasMore)
+		require.Len(t, first.Entries, 1)
+		instant, ok := first.Entries[0]["at"].(common.MillisTime)
+		require.True(t, ok)
+		assert.True(t, value.Equal(instant.Time))
+		reader.EXPECT().ScanQueryRow(rows, columns, options).DoAndReturn(scan)
+		reader.EXPECT().ClassifyQueryError(gomock.Any()).DoAndReturn(func(err error) error { return err })
+		next, err := session.ReadPage(t.Context(), 1)
+		assert.ErrorContains(t, err, "date-time result column")
+		assert.Nil(t, next)
+		require.NoError(t, rows.Err())
+		require.NoError(t, driver.ExpectationsWereMet())
 	})
 	t.Run("structured continuation gets its own timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -238,7 +309,7 @@ func TestTableReadSessionReadPage(t *testing.T) {
 			ctx := context.WithoutCancel(requestCtx)
 			defer cancel()
 			session, err := OpenReadSession(ctx, &earlyCloseConnector{db: db}, SQLStatement{Text: "SELECT id"},
-				nil, &interfaces.Resource{}, &interfaces.ResourceDataQueryParams{Timeout: time.Second}, nil, nil, 0)
+				nil, &interfaces.Resource{}, &interfaces.ResourceDataQueryParams{Timeout: time.Second}, nil, 0)
 			require.NoError(t, err)
 			defer func() { _ = session.Close() }()
 
@@ -269,7 +340,7 @@ func TestTableReadSessionEarlyCloseCancelsQuery(t *testing.T) {
 			defer func() { _ = db.Close() }()
 			ctx := context.WithoutCancel(t.Context())
 			session, err := OpenReadSession(ctx, &earlyCloseConnector{db: db}, SQLStatement{Text: "SELECT id"},
-				nil, nil, nil, nil, nil, timeout)
+				nil, nil, nil, nil, timeout)
 			require.NoError(t, err)
 			defer func() { _ = session.Close() }()
 
@@ -306,6 +377,7 @@ func testOpenReadSessionRows(t *testing.T, structured bool, first, second any) {
 		readConnector.EXPECT().BeginReadTx(readCtx).
 			DoAndReturn(func(txCtx context.Context) (*sql.Tx, error) { return db.BeginTx(txCtx, nil) }),
 		connector.EXPECT().MapType("TEXT").Return(interfaces.DataType_Text),
+		connector.EXPECT().IsWallClockType("TEXT").Return(false),
 	)
 	var resource *interfaces.Resource
 	var params *interfaces.ResourceDataQueryParams
@@ -315,12 +387,21 @@ func testOpenReadSessionRows(t *testing.T, structured bool, first, second any) {
 		}}
 		binaryMode := interfaces.BinaryModeContent
 		params = &interfaces.ResourceDataQueryParams{BinaryMode: &binaryMode}
-	} else {
-		connector.EXPECT().ScanSQLBuilderRow(gomock.Any(), columns).DoAndReturn(ScanSQLRow).Times(3)
 	}
+	var firstIndexes *interfaces.QueryRowColumnIndexes
+	readConnector.EXPECT().ScanQueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(rows *sql.Rows, columns []interfaces.ColumnInfo, options interfaces.QueryRowOptions) (map[string]any, error) {
+			require.NotNil(t, options.QueryRowColumnIndexes)
+			if firstIndexes == nil {
+				firstIndexes = options.QueryRowColumnIndexes
+			} else {
+				assert.Same(t, firstIndexes, options.QueryRowColumnIndexes)
+			}
+			return scanTestQueryRow(rows, columns, options)
+		}).Times(2)
 
 	sessionConnector := &tableSessionConnectorMock{connector, readConnector}
-	session, err := OpenReadSession(readCtx, sessionConnector, query, &count, resource, params, nil, nil, 0)
+	session, err := OpenReadSession(readCtx, sessionConnector, query, &count, resource, params, nil, 0)
 	cancelRequest()
 	require.NoError(t, err)
 	require.NoError(t, driver.ExpectationsWereMet())
@@ -359,6 +440,36 @@ func testOpenReadSessionRows(t *testing.T, structured bool, first, second any) {
 	_, err = session.ReadPage(ctx, 1)
 	require.ErrorIs(t, err, sql.ErrTxDone)
 	require.NoError(t, driver.ExpectationsWereMet())
+}
+
+func TestDescribeSQLRows(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	connector := vmock.NewMockTableConnector(ctrl)
+	connector.EXPECT().MapType("NUMERIC").Return(interfaces.DataType_Decimal).Times(4)
+	connector.EXPECT().IsWallClockType("NUMERIC").Return(false).Times(4)
+	connector.EXPECT().DecimalSize(gomock.Any()).DoAndReturn((*sql.ColumnType).DecimalSize).Times(4)
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRowsWithColumnDefinition(
+		sqlmock.NewColumn("amount").OfType("NUMERIC", "").WithPrecisionAndScale(12, 2),
+		sqlmock.NewColumn("whole").OfType("NUMERIC", "").WithPrecisionAndScale(12, 0),
+		sqlmock.NewColumn("rounded").OfType("NUMERIC", "").WithPrecisionAndScale(10, -2),
+		sqlmock.NewColumn("unbounded").OfType("NUMERIC", ""),
+	))
+	rows, err := db.QueryContext(t.Context(), "SELECT amount, whole, rounded, unbounded FROM orders")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rows.Close() })
+
+	columns, err := DescribeSQLRows(rows, connector)
+	require.NoError(t, err)
+	assert.Equal(t, []interfaces.ColumnInfo{
+		{Name: "amount", Type: interfaces.DataType_Decimal, NativeType: "NUMERIC", NumPrecision: 12, NumScale: 2},
+		{Name: "whole", Type: interfaces.DataType_Decimal, NativeType: "NUMERIC", NumPrecision: 12, NumScale: 0},
+		{Name: "rounded", Type: interfaces.DataType_Decimal, NativeType: "NUMERIC", NumPrecision: 10, NumScale: -2},
+		{Name: "unbounded", Type: interfaces.DataType_Decimal, NativeType: "NUMERIC"},
+	}, columns)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestStructuredResultFields(t *testing.T) {

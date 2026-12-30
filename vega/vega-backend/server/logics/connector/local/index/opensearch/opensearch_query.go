@@ -13,20 +13,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/logger"
+	osclient "github.com/opensearch-project/opensearch-go/v5"
 	"github.com/opensearch-project/opensearch-go/v5/opensearchapi"
 	"github.com/shopspring/decimal"
 
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/connector/local/index"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 )
 
@@ -34,18 +38,43 @@ const singleHavingGroup = "__vega_single_group"
 
 var errSearchTimedOut = errors.New("index search timed out")
 
+type docValueFields struct {
+	resource      *interfaces.Resource
+	keywordFields map[string]*interfaces.Property
+	sourceFields  map[string]interfaces.IndexFieldMeta
+}
+
+type docValueField struct {
+	name   string
+	native *interfaces.Property
+}
+
 func searchShardsComplete(shards opensearchapi.ShardStatistics) bool {
 	return shards.Failed == 0 && shards.Total > 0 && shards.Successful == shards.Total
 }
 
-func validateSearchResponse(response *opensearchapi.SearchResp, rejectEarlyTermination bool) error {
+func validateSearchResponse(response *opensearchapi.SearchResp, query map[string]any, documentSnapshot bool) error {
 	if response.TimedOut {
 		return errSearchTimedOut
 	}
 	if !searchShardsComplete(response.Shards) {
 		return errors.New("incomplete index search result")
 	}
-	if rejectEarlyTermination && response.TerminatedEarly != nil && *response.TerminatedEarly {
+	if response.TerminatedEarly == nil || !*response.TerminatedEarly {
+		return nil
+	}
+	hasAggregations := query["aggs"] != nil || query["aggregations"] != nil
+	if !documentSnapshot && hasAggregations && len(response.Aggregations) > 0 {
+		size, validSize := common.NumberAsInt64(query["size"])
+		terminateAfter, explicitLimit := query["terminate_after"]
+		limit, validLimit := common.NumberAsInt64(terminateAfter)
+		// OpenSearch 的 size=0 查询可以提前结束 hits 计数，同时完整收集聚合结果。
+		// 请求未限制文档收集时，聚合页无需依赖 hits.total 判断完整性。
+		if validSize && size == 0 && (!explicitLimit || (validLimit && limit == 0)) {
+			return nil
+		}
+	}
+	if documentSnapshot || query["track_total_hits"] == true || hasAggregations {
 		return errors.New("index search terminated before completion")
 	}
 	return nil
@@ -68,10 +97,9 @@ func (c *OpenSearchConnector) searchDocuments(ctx context.Context, indexName str
 		if resp := apiResponse.Inspect().Response; snapshot && resp != nil && resp.StatusCode == http.StatusNotFound {
 			return nil, interfaces.ErrQueryPageSessionExpired
 		}
-		return nil, fmt.Errorf("failed to execute search: %w", err)
+		return apiResponse, fmt.Errorf("failed to execute search: %w", err)
 	}
-	rejectEarlyTermination := snapshot || query["track_total_hits"] == true || query["aggs"] != nil || query["aggregations"] != nil
-	if err := validateSearchResponse(apiResponse, rejectEarlyTermination); err != nil {
+	if err := validateSearchResponse(apiResponse, query, snapshot); err != nil {
 		return nil, err
 	}
 	return apiResponse, nil
@@ -133,12 +161,12 @@ func lastHitSort(hits []opensearchapi.SearchHit) ([]any, error) {
 }
 
 func populateHitMetadata(source map[string]any, hit opensearchapi.SearchHit) {
-	source["_id"] = nil
+	source[interfaces.FieldID] = nil
 	if hit.ID != nil {
-		source["_id"] = *hit.ID
+		source[interfaces.FieldID] = *hit.ID
 	}
 	if hit.Score != nil {
-		source["_score"] = *hit.Score
+		source[interfaces.FieldScore] = *hit.Score
 	}
 }
 
@@ -154,72 +182,20 @@ func searchAggregations(response *opensearchapi.SearchResp) (map[string]any, err
 	return values, nil
 }
 
-func (c *OpenSearchConnector) ExecuteQueryWithDsl(ctx context.Context, resource *interfaces.Resource, dsl string) (*interfaces.ResourceDataQueryResult, error) {
-	if resource == nil || strings.TrimSpace(resource.SourceIdentifier) == "" {
-		return nil, interfaces.NewConditionBuildError("DSL queries require a Resource source index")
-	}
-	// Ensure the connector is enabled
-	if !c.enabled {
-		return nil, fmt.Errorf("OpenSearch connector is not enabled")
-	}
-	// Ensure we have a connection
-	if err := c.Connect(ctx); err != nil {
-		return nil, fmt.Errorf("failed to connect to OpenSearch: %w", err)
-	}
-	// Validate DSL
-	if dsl == "" {
-		return nil, fmt.Errorf("DSL query is empty")
-	}
-	// Parse the DSL to ensure it's valid JSON
-	var dslMap map[string]any
-	if err := jsoncodec.Unmarshal([]byte(dsl), &dslMap); err != nil {
-		return nil, fmt.Errorf("invalid DSL JSON: %w", err)
-	}
-
-	response, err := c.searchDocuments(ctx, resource.SourceIdentifier, dslMap, false)
-	if err != nil {
-		return nil, err
-	}
-	if response.Hits.Hits == nil {
-		return nil, errors.New("index search response has no document list")
-	}
-	total := exactHitTotal(response.Hits)
-	if total == nil && dslMap["track_total_hits"] == true {
-		return nil, errors.New("index search has no exact total")
-	}
-	fieldTypes := rawQueryFieldTypes(resource)
-	documents := make([]map[string]any, 0, len(response.Hits.Hits))
-	for _, hit := range response.Hits.Hits {
-		source := make(map[string]any)
-		if len(hit.Source) > 0 && hit.Source[0] == '{' {
-			if err := jsoncodec.Unmarshal(hit.Source, &source); err != nil {
-				return nil, err
-			}
-		}
-		populateHitMetadata(source, hit)
-		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
-			return nil, err
-		}
-		documents = append(documents, source)
-	}
-
-	return &interfaces.ResourceDataQueryResult{
-		Entries:    documents,
-		TotalCount: total,
-	}, nil
-}
-
 // ExecuteRawQuery executes a raw OpenSearch DSL query on the specified index.
-func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, resource *interfaces.Resource, query map[string]any) (*interfaces.ResourceDataQueryResult, error) {
-	if resource == nil || strings.TrimSpace(resource.SourceIdentifier) == "" {
+func (c *OpenSearchConnector) ExecuteRawQuery(ctx context.Context, res *interfaces.Resource,
+	query map[string]any, aggregationOutputKeys []string) (*interfaces.ResourceDataQueryResult, error) {
+	if res == nil || strings.TrimSpace(res.SourceIdentifier) == "" {
 		return nil, interfaces.NewConditionBuildError("DSL queries require a Resource source index")
 	}
-	return c.executeRawQuery(ctx, resource.SourceIdentifier, query, rawQueryFieldTypes(resource), false)
+	fieldTypes := rawQueryFieldTypes(res)
+	dateProperties := IndexCalendarProperties(res, nil)
+	return c.executeRawQuery(ctx, res.SourceIdentifier, query, fieldTypes, dateProperties, false, aggregationOutputKeys)
 }
 
 func (c *OpenSearchConnector) executeRawQuery(ctx context.Context, indexName string, query map[string]any,
-	fieldTypes map[string]string, snapshot bool) (*interfaces.ResourceDataQueryResult, error) {
-	aggregationPlan, err := compileRawAggregationPlan(query)
+	fieldTypes map[string]string, dateProperties map[string]*interfaces.Property, snapshot bool, outputKeys []string) (*interfaces.ResourceDataQueryResult, error) {
+	aggregationPlan, err := compileRawAggregationPlan(query, outputKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +205,18 @@ func (c *OpenSearchConnector) executeRawQuery(ctx context.Context, indexName str
 
 	searchResp, err := c.searchDocuments(ctx, indexName, query, snapshot)
 	if err != nil {
+		if searchResp != nil {
+			if response := searchResp.Inspect().Response; response != nil {
+				switch response.StatusCode {
+				case http.StatusUnauthorized, http.StatusForbidden:
+					return nil, interfaces.NewSourceReadForbiddenError(err)
+				case http.StatusBadRequest:
+					if invalid, ok := errors.AsType[*osclient.StructError](err); ok && invalid.Status == http.StatusBadRequest && invalid.Err.Type != "" {
+						return nil, interfaces.NewSourceQueryInvalidParameterError(interfaces.SourceQueryInvalidParameterInvalidQuery, err)
+					}
+				}
+			}
+		}
 		return nil, err
 	}
 	totalCount, exact := typedSearchTotal(searchResp.Hits.Total)
@@ -262,6 +250,7 @@ func (c *OpenSearchConnector) executeRawQuery(ctx context.Context, indexName str
 		}, nil
 	}
 
+	dateLocation, _ := common.ServerLocation()
 	var columns []interfaces.ColumnInfo
 	entries := make([]map[string]any, 0, len(searchResp.Hits.Hits))
 	for i, hit := range searchResp.Hits.Hits {
@@ -273,6 +262,9 @@ func (c *OpenSearchConnector) executeRawQuery(ctx context.Context, indexName str
 		}
 		if i == 0 {
 			columns = rawHitColumns(source, fieldTypes)
+		}
+		if err := index.FormatTemporalResultFields(source, dateProperties, dateLocation); err != nil {
+			return nil, err
 		}
 		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
 			return nil, err
@@ -308,23 +300,23 @@ func rawHitColumns(source map[string]any, fieldTypes map[string]string) []interf
 }
 
 // rawQueryFieldTypes 按源字段名取类型，显式 schema 优先于探查记录的对象类型。
-func rawQueryFieldTypes(resource *interfaces.Resource) map[string]string {
-	objects, _ := resource.SourceMetadata["object_fields"].([]any)
-	fieldTypes := make(map[string]string, len(resource.SchemaDefinition)+len(objects))
-	for _, object := range objects {
-		if name, ok := object.(string); ok && name != "" {
+func rawQueryFieldTypes(res *interfaces.Resource) map[string]string {
+	objects := index.ObjectFieldNames(res)
+	fieldTypes := make(map[string]string, len(res.SchemaDefinition)+len(objects))
+	for _, name := range objects {
+		if name != "" {
 			fieldTypes[name] = interfaces.DataType_Json
 		}
 	}
-	for _, field := range resource.SchemaDefinition {
-		if field == nil {
+	for _, prop := range res.SchemaDefinition {
+		if prop == nil {
 			continue
 		}
-		name := field.OriginalName
+		name := prop.OriginalName
 		if name == "" {
-			name = field.Name
+			name = prop.Name
 		}
-		fieldTypes[name] = field.Type
+		fieldTypes[name] = prop.Type
 	}
 	return fieldTypes
 }
@@ -340,8 +332,8 @@ func rawQueryFieldTypes(resource *interfaces.Resource) map[string]string {
 // Return value:
 //   - *interfaces.ResourceDataQueryResult: Query result, including row data and total number
 //     -error: Error message
-func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string, resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams) (*interfaces.ResourceDataQueryResult, error) {
+func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string, res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams) (result *interfaces.ResourceDataQueryResult, err error) {
 
 	// Ensure we have a connection
 	if err := c.Connect(ctx); err != nil {
@@ -351,16 +343,26 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 	if indexName == "" {
 		return nil, fmt.Errorf("index name is empty in resource")
 	}
-	if err := c.validateStoredFilterCondition(resource, params); err != nil {
+	fields, err := filterFieldMetadata(res, params)
+	if err != nil {
 		return nil, err
 	}
-	if params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct" &&
-		params.Aggregation.AllowApproximate != nil && !*params.Aggregation.AllowApproximate {
-		return c.executeExactDistinct(ctx, indexName, resource, params)
+	if err := c.validateStoredFilterCondition(res, params, fields); err != nil {
+		return nil, err
 	}
-
 	// Aggregation query: Executed when any of the parameters Aggregation, GroupBy, or Having exists
 	if params.Aggregation != nil || len(params.GroupBy) > 0 || params.Having != nil {
+		defer func() {
+			if err == nil && result != nil {
+				if err = formatIndexAggregateCalendarRows(res, params, result.Entries); err != nil {
+					result = nil
+				}
+			}
+		}()
+		if params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct" &&
+			params.Aggregation.AllowApproximate != nil && !*params.Aggregation.AllowApproximate {
+			return c.executeExactDistinct(ctx, indexName, res, params, fields)
+		}
 		// Build OpenSearch aggregated queries
 		query := map[string]any{
 			"size": 0, // Aggregation queries do not need to return documents
@@ -371,7 +373,7 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 
 		// Handle the filtration conditions
 		if params.ActualFilterCond != nil {
-			filterQuery, err := c.ConvertFilterCondition(params.ActualFilterCond, resource.SchemaDefinition)
+			filterQuery, err := c.ConvertFilterCondition(params.ActualFilterCond, res.SchemaDefinition, fields)
 			if err != nil {
 				return nil, fmt.Errorf("failed to build filter query: %w", err)
 			}
@@ -388,21 +390,20 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		aggs := map[string]any{}
 
 		// Determine the aggregation function and alias
-		var aggAlias string
+		aggAlias := params.AggregateOutputAlias()
+		docValues := &docValueFields{
+			resource:      res,
+			keywordFields: params.IndexKeywordFields,
+			sourceFields:  fields,
+		}
 		var metricBody map[string]any
 		if params.Aggregation != nil {
-			if params.Aggregation.Alias != "" {
-				aggAlias = params.Aggregation.Alias
-			} else {
-				aggAlias = "__value"
-			}
-
-			aggField := params.Aggregation.Property
-			resolvedField, err := c.exactMatchFieldName(aggField, resource.SchemaDefinition)
+			name := params.Aggregation.Property
+			field, err := c.resolveDocValueField(name, docValues)
 			if err != nil {
-				return nil, fmt.Errorf("resolve aggregation field %q: %w", aggField, err)
+				return nil, fmt.Errorf("resolve aggregation field %q: %w", name, err)
 			}
-			aggField = resolvedField
+			aggField := field.name
 			aggFunc := params.Aggregation.Aggr
 
 			switch aggFunc {
@@ -447,7 +448,10 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		}
 
 		if len(params.GroupBy) > 0 {
-			return c.executeGroupedQuery(ctx, indexName, resource, params, query, metricBody)
+			return c.executeGroupedQuery(ctx, indexName, params, query, metricBody, docValues)
+		}
+		if err := validateAggregateSortFields(params.Sort, nil, aggAlias); err != nil {
+			return nil, err
 		}
 
 		var havingSelector map[string]any
@@ -455,16 +459,11 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 			if aggAlias == "" {
 				aggAlias = "__value"
 			}
-			fields := make(map[string]*interfaces.Property, len(resource.SchemaDefinition))
-			for _, field := range resource.SchemaDefinition {
-				fields[field.Name] = field
+			fields := make(map[string]*interfaces.Property, len(res.SchemaDefinition))
+			for _, prop := range res.SchemaDefinition {
+				fields[prop.Name] = prop
 			}
-			havingField := filter_condition.HavingTemporalField(params, fields)
-			if agg := params.Aggregation; agg != nil && (agg.Aggr == "sum" || agg.Aggr == "min" || agg.Aggr == "max") {
-				if field := fields[agg.Property]; field != nil && field.Type == interfaces.DataType_Decimal {
-					havingField = field
-				}
-			}
+			havingField := indexHavingField(params, fields)
 			selector, err := c.buildHavingBucketSelector(params.Having, aggAlias, havingField)
 			if err != nil {
 				return nil, fmt.Errorf("failed to build HAVING condition: %w", err)
@@ -557,14 +556,16 @@ func (c *OpenSearchConnector) ExecuteQuery(ctx context.Context, indexName string
 		}, nil
 	}
 
-	query, err := c.buildDocumentQuery(resource, params)
+	query, err := c.buildDocumentQuery(res, params, fields)
 	if err != nil {
 		return nil, err
 	}
-	return c.executeDocumentQuery(ctx, indexName, resource, query, false)
+	dateProperties := IndexCalendarProperties(res, params.OutputFields)
+	return c.executeDocumentQuery(ctx, indexName, res, query, params.OutputFields, dateProperties, false)
 }
 
-func (c *OpenSearchConnector) buildDocumentQuery(resource *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (map[string]any, error) {
+func (c *OpenSearchConnector) buildDocumentQuery(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams,
+	fields map[string]interfaces.IndexFieldMeta) (map[string]any, error) {
 	// Build the OpenSearch query
 	query := map[string]any{
 		"query": map[string]any{
@@ -574,38 +575,29 @@ func (c *OpenSearchConnector) buildDocumentQuery(resource *interfaces.Resource, 
 		"size": 100,
 	}
 
-	// Handle output fields (_source)
-	if params != nil && len(params.OutputFields) > 0 {
-		// Filter out _score field as it's not a source field but a calculated score
-		sourceFields := []string{}
-		includeScore := false
-		for _, field := range params.OutputFields {
-			if field != "_score" {
-				sourceFields = append(sourceFields, field)
-			} else {
-				includeScore = true
-			}
-		}
-		if len(sourceFields) > 0 {
-			query["_source"] = sourceFields
-		}
-		// Ensure track_scores is true to get _score when needed
-		if includeScore {
-			query["track_scores"] = true
-		}
+	if params != nil {
+		addDocumentProjection(query, res.SchemaDefinition, params.OutputFields)
 	}
 
 	// Handle sorting
 	if params != nil && len(params.Sort) > 0 {
+		docValues := &docValueFields{
+			resource:      res,
+			keywordFields: params.IndexKeywordFields,
+			sourceFields:  fields,
+		}
 		sort := make([]map[string]any, 0, len(params.Sort))
 		for _, s := range params.Sort {
 			resolvedField := s.Field
 			// 文档元字段仅用于排序，不作为普通 schema 字段放行过滤或聚合。
-			if s.Field != "_score" && s.Field != "_id" {
-				var err error
-				resolvedField, err = c.exactMatchFieldName(s.Field, resource.SchemaDefinition)
+			if !interfaces.IsReservedPublicFieldName(s.Field) || findPropertyByName(s.Field, res.SchemaDefinition) != nil {
+				field, err := c.resolveDocValueField(s.Field, docValues)
 				if err != nil {
 					return nil, fmt.Errorf("resolve sort field %q: %w", s.Field, err)
+				}
+				resolvedField = field.name
+				if resolvedField == interfaces.FieldScore {
+					return nil, interfaces.NewConditionBuildError("OpenSearch cannot sort field %q by its business _score value", s.Field)
 				}
 			}
 			sort = append(sort, map[string]any{
@@ -639,7 +631,7 @@ func (c *OpenSearchConnector) buildDocumentQuery(resource *interfaces.Resource, 
 	// Handle filter conditions
 	if params != nil && params.ActualFilterCond != nil {
 		// Build filter condition query
-		filterQuery, err := c.ConvertFilterCondition(params.ActualFilterCond, resource.SchemaDefinition)
+		filterQuery, err := c.ConvertFilterCondition(params.ActualFilterCond, res.SchemaDefinition, fields)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build filter query: %w", err)
 		}
@@ -651,9 +643,8 @@ func (c *OpenSearchConnector) buildDocumentQuery(resource *interfaces.Resource, 
 	return query, nil
 }
 
-func (c *OpenSearchConnector) executeDocumentQuery(ctx context.Context, indexName string, resource *interfaces.Resource,
-	query map[string]any, snapshot bool,
-) (*interfaces.ResourceDataQueryResult, error) {
+func (c *OpenSearchConnector) executeDocumentQuery(ctx context.Context, indexName string, res *interfaces.Resource,
+	query map[string]any, outputFields []string, dateProperties map[string]*interfaces.Property, snapshot bool) (*interfaces.ResourceDataQueryResult, error) {
 	response, err := c.searchDocuments(ctx, indexName, query, snapshot)
 	if err != nil {
 		return nil, err
@@ -672,23 +663,79 @@ func (c *OpenSearchConnector) executeDocumentQuery(ctx context.Context, indexNam
 		return nil, errors.New("index search returned more documents than its exact total")
 	}
 
-	fieldTypes := make(map[string]string, len(resource.SchemaDefinition))
-	for _, property := range resource.SchemaDefinition {
-		if property != nil {
-			fieldTypes[property.Name] = property.Type
+	fieldTypes := make(map[string]string, len(res.SchemaDefinition))
+	for _, property := range res.SchemaDefinition {
+		fieldTypes[property.Name] = property.Type
+	}
+
+	projections := documentPropertyProjections(res.SchemaDefinition, outputFields)
+	retainedPaths := make([]string, 0, len(projections))
+	var scoreChildren []string
+	for _, projection := range projections {
+		if strings.HasPrefix(projection.propertyName, interfaces.FieldScore+".") {
+			scoreChildren = append(scoreChildren, projection.propertyName)
+		}
+		if !projection.mapped && projection.sourceName == projection.propertyName {
+			retainedPaths = append(retainedPaths, projection.sourceName)
+		}
+	}
+	projections = slices.DeleteFunc(projections, func(projection documentPropertyProjection) bool {
+		return !projection.mapped && projection.sourceName == projection.propertyName
+	})
+	for i := range projections {
+		projection := &projections[i]
+		if !projection.mapped {
+			path := projection.sourceName
+			projection.retainSource = slices.ContainsFunc(retainedPaths, func(retained string) bool {
+				return path == retained || strings.HasPrefix(path, retained+".") || strings.HasPrefix(retained, path+".")
+			})
+		}
+	}
+	sourceExcluded := query["_source"] == false
+	requestedNames := make(map[string]struct{}, len(outputFields))
+	requestedParents := make(map[string]struct{})
+	for _, name := range outputFields {
+		if name == interfaces.FieldScore {
+			continue
+		}
+		requestedNames[name] = struct{}{}
+		for split := strings.LastIndexByte(name, '.'); split > 0; split = strings.LastIndexByte(name[:split], '.') {
+			requestedParents[name[:split]] = struct{}{}
 		}
 	}
 
+	dateLocation, _ := common.ServerLocation()
 	// Extract documents from hits
 	documents := make([]map[string]any, 0, len(hitsArray))
 	for _, hit := range hitsArray {
 		var source map[string]any
-		if len(hit.Source) == 0 || jsoncodec.Unmarshal(hit.Source, &source) != nil || source == nil {
+		if sourceExcluded && len(hit.Source) == 0 {
+			source = make(map[string]any)
+		} else if jsoncodec.Unmarshal(hit.Source, &source) != nil || source == nil {
 			return nil, errors.New("index search hit has no _source object")
 		}
-		populateHitMetadata(source, hit)
-		if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
+		if err := index.FormatTemporalResultFields(source, dateProperties, dateLocation); err != nil {
 			return nil, err
+		}
+		source, err = applyPublicPropertyNames(source, hit.Fields, projections, retainedPaths, dateProperties, dateLocation)
+		if err != nil {
+			return nil, err
+		}
+		if len(outputFields) > 0 {
+			// OpenSearch source filtering treats field names containing wildcards as patterns.
+			projected, _ := selectDocumentOutput(source, "", requestedNames, requestedParents)
+			source = projected.(map[string]any)
+		}
+		businessID, hasBusinessID := source[interfaces.FieldID]
+		prepareDocumentScoreProjection(source, scoreChildren, hit.Score != nil)
+		populateHitMetadata(source, hit)
+		if _, declared := fieldTypes[interfaces.FieldID]; declared && hasBusinessID {
+			source[interfaces.FieldID] = businessID
+		}
+		if res.Category != interfaces.ResourceCategoryAPI {
+			if err := stringifyJSONQueryFields(source, fieldTypes); err != nil {
+				return nil, err
+			}
 		}
 		documents = append(documents, source)
 	}
@@ -700,18 +747,341 @@ func (c *OpenSearchConnector) executeDocumentQuery(ctx context.Context, indexNam
 	return &interfaces.ResourceDataQueryResult{
 		Entries:     documents,
 		TotalCount:  total,
+		IsSorted:    query["sort"] != nil,
 		SearchAfter: searchAfter,
 	}, nil
 }
 
+// prepareDocumentScoreProjection 保留已发布的评分同名前缀子字段，系统评分占用父键时使用子字段的完整公开名。
+func prepareDocumentScoreProjection(source map[string]any, scoreChildren []string, hasScore bool) {
+	sourceScore, exists := source[interfaces.FieldScore]
+	if !exists {
+		return
+	}
+	for _, name := range scoreChildren {
+		if _, projected := source[name]; projected {
+			continue
+		}
+		child := strings.TrimPrefix(name, interfaces.FieldScore+".")
+		value, _, found := takeSourceField(sourceScore, child)
+		if !found {
+			continue
+		}
+		if !hasScore {
+			return
+		}
+		source[name] = value
+	}
+	delete(source, interfaces.FieldScore)
+}
+
+// The public field alias helpers are licensed under the OpenBKN License.
+// See LICENSE-OPENBKN.txt in the project root.
+func findPropertyByName(name string, schemaDefinition []*interfaces.Property) *interfaces.Property {
+	for _, prop := range schemaDefinition {
+		if prop != nil && prop.Name == name {
+			return prop
+		}
+	}
+	return nil
+}
+
+// resolveDocValueField 绑定结构化查询的排序或聚合字段，校验原生索引的实际目标。
+func (c *OpenSearchConnector) resolveDocValueField(name string, fields *docValueFields) (docValueField, error) {
+	schema := fields.resource.SchemaDefinition
+	prop := findPropertyByName(name, schema)
+	if prop == nil {
+		return docValueField{}, interfaces.NewConditionBuildError("field %q not found in schema", name)
+	}
+	if fields.keywordFields != nil {
+		if target := fields.keywordFields[name]; target != nil {
+			return docValueField{name: target.OriginalName}, nil
+		}
+		if prop.Type == interfaces.DataType_Text {
+			return docValueField{}, missingKeywordFieldError(prop.OriginalName)
+		}
+		return docValueField{name: prop.OriginalName}, nil
+	}
+	field, err := c.exactMatchName(prop.OriginalName, schema)
+	if err != nil || fields.resource.Category != interfaces.ResourceCategoryIndex {
+		return docValueField{name: field}, err
+	}
+	target, err := fields.nativeProperty(field)
+	if err != nil {
+		return docValueField{}, err
+	}
+	if target != nil && target.OriginalType == "keyword" && target.Attributes["doc_values"] == false {
+		return docValueField{}, interfaces.NewConditionBuildError("field %q has doc values disabled", name)
+	}
+	return docValueField{name: field, native: target}, nil
+}
+
+// nativeProperty 将已绑定的物理名称或 alias 的 path 解析为源端字段属性。
+func (fields *docValueFields) nativeProperty(field string) (*interfaces.Property, error) {
+	schema := fields.resource.SchemaDefinition
+	if property := exactMatchProperty(field, schema); property != nil {
+		if property.OriginalType != "alias" {
+			return property, nil
+		}
+		field, _ = property.Attributes["path"].(string)
+	}
+	for i := strings.LastIndexByte(field, '.'); i > 0; i = strings.LastIndexByte(field[:i], '.') {
+		parent := exactMatchProperty(field[:i], schema)
+		if parent == nil || parent.OriginalName != field[:i] || parent.OriginalType == "alias" {
+			continue
+		}
+		// 原生物理子字段以探查快照为准，同次查询复用解析结果。
+		if fields.sourceFields == nil {
+			sourceFields, err := index.FieldMetadata(fields.resource)
+			if err != nil {
+				return nil, err
+			}
+			if sourceFields == nil {
+				sourceFields = make(map[string]interfaces.IndexFieldMeta)
+			}
+			fields.sourceFields = sourceFields
+		}
+		for _, sub := range fields.sourceFields[parent.OriginalName].SubFields {
+			if sub.Name == field[i+1:] {
+				return &interfaces.Property{OriginalName: field, OriginalType: sub.Type, Attributes: sub.Attributes}, nil
+			}
+		}
+	}
+	return nil, nil //nolint:nilnil // 无已发布的物理字段属性时沿用原有查询行为。
+}
+
+type documentPropertyProjection struct {
+	propertyName string
+	sourceName   string
+	mapped       bool
+	retainSource bool
+}
+
+// resolveOpenSearchSourcePropertyName 为原生 alias 选择源文档键或索引 mapping 字段。
+func resolveOpenSearchSourcePropertyName(prop *interfaces.Property, sourceNames map[string]bool) (string, bool) {
+	if prop.OriginalType != "alias" {
+		return prop.OriginalName, false
+	}
+	target, _ := prop.Attributes["path"].(string)
+	if sourceNames[target] {
+		return target, false
+	}
+	return prop.OriginalName, true
+}
+
+func documentPropertyProjections(schemaDefinition []*interfaces.Property, output []string) []documentPropertyProjection {
+	sourceNames := make(map[string]bool, len(schemaDefinition))
+	for _, prop := range schemaDefinition {
+		if prop.OriginalType != "alias" {
+			sourceNames[prop.OriginalName] = true
+		}
+	}
+	projections := make([]documentPropertyProjection, 0, len(schemaDefinition))
+	for _, prop := range schemaDefinition {
+		if len(output) > 0 && !slices.Contains(output, prop.Name) {
+			continue
+		}
+		sourceName, mapped := resolveOpenSearchSourcePropertyName(prop, sourceNames)
+		projections = append(projections, documentPropertyProjection{propertyName: prop.Name, sourceName: sourceName, mapped: mapped})
+	}
+	return projections
+}
+
+func addDocumentProjection(query map[string]any, schemaDefinition []*interfaces.Property, output []string) {
+	projections := documentPropertyProjections(schemaDefinition, output)
+	byName := make(map[string]documentPropertyProjection, len(projections))
+	var mappedFields []string
+	for _, projection := range projections {
+		byName[projection.propertyName] = projection
+		if projection.mapped {
+			mappedFields = append(mappedFields, projection.sourceName)
+		}
+	}
+	if len(mappedFields) > 0 {
+		query["fields"] = mappedFields
+	}
+	if len(output) == 0 {
+		return
+	}
+	var sourceFields []string
+	for _, name := range output {
+		if projection, exists := byName[name]; exists {
+			if !projection.mapped {
+				sourceFields = append(sourceFields, projection.sourceName)
+			}
+		} else if name == interfaces.FieldScore {
+			query["track_scores"] = true
+		} else {
+			sourceFields = append(sourceFields, name)
+		}
+	}
+	if len(sourceFields) > 0 {
+		query["_source"] = sourceFields
+	} else if len(mappedFields) > 0 {
+		query["_source"] = false
+	}
+}
+
+func applyPublicPropertyNames(source map[string]any, mappedFields map[string]json.RawMessage,
+	projections []documentPropertyProjection, retainedNames []string, dateProperties map[string]*interfaces.Property, dateLocation *time.Location,
+) (map[string]any, error) {
+	publicValues := make(map[string]any)
+	var removedPaths []string
+	for _, projection := range projections {
+		name, path := projection.propertyName, projection.sourceName
+		if projection.mapped {
+			if raw, exists := mappedFields[path]; exists {
+				var values []any
+				if err := jsoncodec.Unmarshal(raw, &values); err != nil {
+					return nil, fmt.Errorf("decode mapped field %q: %w", path, err)
+				}
+				if property := dateProperties[path]; property != nil {
+					if _, err := index.FormatTemporalResultValue(values, property, dateLocation); err != nil {
+						return nil, fmt.Errorf("format mapped date-time field %q: %w", path, err)
+					}
+				}
+				switch len(values) {
+				case 0:
+				case 1:
+					publicValues[name] = values[0]
+				default:
+					publicValues[name] = values
+				}
+			}
+			continue
+		}
+		value, _, found := takeSourceField(source, path)
+		if !found {
+			continue
+		}
+		publicValues[name] = value
+		if !projection.retainSource {
+			removedPaths = append(removedPaths, path)
+		}
+	}
+	if len(publicValues) == 0 {
+		return source, nil
+	}
+	// A public alias can replace the object that contains a requested original name.
+	// Keep the original value under its complete name in that case.
+	for _, name := range retainedNames {
+		for split := strings.LastIndexByte(name, '.'); split > 0; split = strings.LastIndexByte(name[:split], '.') {
+			if _, replaced := publicValues[name[:split]]; !replaced {
+				continue
+			}
+			if value, _, found := takeSourceField(source, name); found {
+				publicValues[name] = value
+			}
+			break
+		}
+	}
+
+	projected := maps.Clone(source)
+	for _, path := range removedPaths {
+		_, remaining, _ := takeSourceField(projected, path)
+		projected = remaining.(map[string]any)
+	}
+	maps.Copy(projected, publicValues)
+	return projected, nil
+}
+
+// selectDocumentOutput matches public names literally while preserving nested containers and array positions.
+func selectDocumentOutput(node any, prefix string, names, parents map[string]struct{}) (any, bool) {
+	switch node := node.(type) {
+	case map[string]any:
+		projected := make(map[string]any)
+		for key, value := range node {
+			name := prefix + key
+			if _, selected := names[name]; selected {
+				projected[key] = value
+				continue
+			}
+			if _, parent := parents[name]; parent {
+				if child, selected := selectDocumentOutput(value, name+".", names, parents); selected {
+					projected[key] = child
+				}
+			}
+		}
+		return projected, len(projected) > 0
+	case []any:
+		projected := make([]any, len(node))
+		selected := false
+		for i, item := range node {
+			child, found := selectDocumentOutput(item, prefix, names, parents)
+			projected[i] = child
+			selected = selected || found
+		}
+		return projected, selected
+	default:
+		return nil, false
+	}
+}
+
+// takeSourceField reads the selected value and returns a copy of the
+// affected containers with the selected field removed. Literal keys take precedence.
+func takeSourceField(node any, path string) (value any, remainder any, found bool) {
+	switch current := node.(type) {
+	case map[string]any:
+		if value, exists := current[path]; exists {
+			remaining := maps.Clone(current)
+			delete(remaining, path)
+			return value, remaining, true
+		}
+		for split := strings.LastIndex(path, "."); split > 0; split = strings.LastIndex(path[:split], ".") {
+			key := path[:split]
+			child, exists := current[key]
+			if !exists {
+				continue
+			}
+			value, remainingChild, found := takeSourceField(child, path[split+1:])
+			if !found {
+				return nil, node, false
+			}
+			remaining := maps.Clone(current)
+			if object, ok := remainingChild.(map[string]any); ok && len(object) == 0 {
+				delete(remaining, key)
+			} else {
+				remaining[key] = remainingChild
+			}
+			return value, remaining, true
+		}
+	case []any:
+		var values, remaining []any
+		for i, child := range current {
+			value, remainingChild, found := takeSourceField(child, path)
+			if !found {
+				continue
+			}
+			if values == nil {
+				values = make([]any, len(current))
+				remaining = slices.Clone(current)
+			}
+			values[i] = value
+			remaining[i] = remainingChild
+		}
+		if values != nil {
+			return values, remaining, true
+		}
+	}
+	return nil, node, false
+}
+
+func filterFieldMetadata(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams) (map[string]interfaces.IndexFieldMeta, error) {
+	if res.Category != interfaces.ResourceCategoryIndex || params == nil ||
+		(params.ActualFilterCond == nil && params.FixedActualFilterCond == nil) {
+		return nil, nil //nolint:nilnil // 托管索引或无过滤条件的查询不需要源字段元数据。
+	}
+	return index.FieldMetadata(res)
+}
+
 // Compile the saved condition independently before building the merged query.
 // This preserves error provenance when both saved and caller conditions exist.
-func (c *OpenSearchConnector) validateStoredFilterCondition(resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams) error {
+func (c *OpenSearchConnector) validateStoredFilterCondition(res *interfaces.Resource,
+	params *interfaces.ResourceDataQueryParams, fields map[string]interfaces.IndexFieldMeta) error {
 	if params == nil || params.FixedActualFilterCond == nil {
 		return nil
 	}
-	if _, err := c.ConvertFilterCondition(params.FixedActualFilterCond, resource.SchemaDefinition); err != nil {
+	if _, err := c.ConvertFilterCondition(params.FixedActualFilterCond, res.SchemaDefinition, fields); err != nil {
 		return interfaces.NewStoredConditionBuildError(err)
 	}
 	return nil
@@ -730,6 +1100,28 @@ func (c *OpenSearchConnector) mergeMetricIntoRowFromBucket(bucket map[string]any
 			row[aggAlias] = value
 		}
 	}
+}
+
+func indexHavingField(params *interfaces.ResourceDataQueryParams, fields map[string]*interfaces.Property) *interfaces.Property {
+	agg := params.Aggregation
+	if agg == nil {
+		return nil
+	}
+	field := fields[agg.Property]
+	if field == nil {
+		return nil
+	}
+	switch agg.Aggr {
+	case "min", "max":
+		if interfaces.DataType_IsDate(field.Type) || field.Type == interfaces.DataType_Decimal {
+			return field
+		}
+	case "sum":
+		if field.Type == interfaces.DataType_Decimal {
+			return field
+		}
+	}
+	return nil
 }
 
 // buildHavingBucketSelector 使用数值参数比较聚合结果，不把输入值或别名拼入脚本。
@@ -827,8 +1219,8 @@ func (c *OpenSearchConnector) buildHavingBucketSelector(having *interfaces.Havin
 
 // indexHavingValue 保留 Decimal 阈值的十进制文本；日期聚合使用 epoch milliseconds，包括 date_nanos。
 // 保留输入的亚毫秒部分；最终比较精度受 OpenSearch double 聚合值限制。
-func indexHavingValue(field *interfaces.Property, value any) (any, error) {
-	if field != nil && field.Type == interfaces.DataType_Decimal {
+func indexHavingValue(prop *interfaces.Property, value any) (any, error) {
+	if prop != nil && prop.Type == interfaces.DataType_Decimal {
 		text := fmt.Sprint(value)
 		if len(text) > 1024 {
 			return nil, interfaces.NewConditionBuildError("Decimal HAVING value is too large")
@@ -839,24 +1231,30 @@ func indexHavingValue(field *interfaces.Property, value any) (any, error) {
 		}
 		return number.String(), nil
 	}
-	if field != nil {
-		parsed, err := filter_condition.ParseTemporalValue(field.Type, value, common.ServerTimeZone())
+	if prop != nil {
+		parsed, err := filter_condition.ParseTemporalValue(prop.Type, value)
 		if err != nil {
 			return nil, err
 		}
-		var instant time.Time
-		switch field.Type {
-		case interfaces.DataType_Datetime:
-			instant = parsed.(time.Time)
+		if instant, ok := parsed.(time.Time); ok {
+			return indexHavingMillis(instant), nil
+		}
+		switch prop.Type {
 		case interfaces.DataType_Date:
-			instant, err = time.Parse(time.DateOnly, parsed.(string))
+			day, err := parseIndexDateLiteral(parsed.(string))
 			if err != nil {
 				return nil, err
 			}
+			return float64(day.UnixMilli()), nil
+		case interfaces.DataType_Timestamp:
+			value = parsed
 		default:
 			return nil, interfaces.NewConditionBuildError("OpenSearch time fields do not support temporal aggregation")
 		}
-		return float64(instant.UnixMilli()) + float64(instant.Nanosecond()%int(time.Millisecond))/float64(time.Millisecond), nil
+	}
+	if instant, ok := indexCalendarInstant(value); ok {
+		// 旧 TIMESTAMP 指标不携带类型，规范化后的阈值使用绝对时刻。
+		return indexHavingMillis(instant), nil
 	}
 	number, ok := common.NumberAsFloat64(value)
 	if text, isString := value.(string); isString {
@@ -868,6 +1266,10 @@ func indexHavingValue(field *interfaces.Property, value any) (any, error) {
 		return nil, interfaces.NewConditionBuildError("HAVING value must be a finite number")
 	}
 	return number, nil
+}
+
+func indexHavingMillis(instant time.Time) float64 {
+	return float64(instant.UnixMilli()) + float64(instant.Nanosecond()%int(time.Millisecond))/float64(time.Millisecond)
 }
 
 // stringifyJSONQueryFields 只序列化协议已解码的 JSON 字段；文本和空值保持原样。
@@ -886,38 +1288,225 @@ func stringifyJSONQueryFields(source map[string]any, fieldTypes map[string]strin
 		}
 		return names[i] < names[j]
 	})
-	var visit func(any, string) error
-	visit = func(node any, path string) error {
-		switch node := node.(type) {
-		case []any:
-			for _, item := range node {
-				if err := visit(item, path); err != nil {
-					return err
-				}
-			}
-		case map[string]any:
-			// 优先匹配完整键，保留 _source 中含字面点号的字段语义。
-			if value, exists := node[path]; exists {
-				text, err := common.JSONQueryValueText(value)
-				if err != nil {
-					return fmt.Errorf("failed to serialize JSON field %q", path)
-				}
-				node[path] = text
-				return nil
-			}
-			// 最长前缀优先，同时支持嵌套对象及中间节点的字面点号。
-			for split := strings.LastIndex(path, "."); split > 0; split = strings.LastIndex(path[:split], ".") {
-				if child, exists := node[path[:split]]; exists {
-					return visit(child, path[split+1:])
-				}
-			}
-		}
-		return nil
-	}
 	for _, name := range names {
-		if err := visit(source, name); err != nil {
-			return err
+		if err := rewriteQueryField(source, name, func(value any) (any, error) {
+			return common.JSONQueryValueText(value)
+		}); err != nil {
+			return fmt.Errorf("failed to serialize JSON field %q", name)
 		}
 	}
 	return nil
+}
+
+func rewriteQueryField(node any, path string, convert func(any) (any, error)) error {
+	switch node := node.(type) {
+	case []any:
+		for _, item := range node {
+			if err := rewriteQueryField(item, path, convert); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		// 优先匹配完整键，再按最长前缀查找嵌套字段。
+		if value, exists := node[path]; exists {
+			converted, err := convert(value)
+			if err != nil {
+				return err
+			}
+			node[path] = converted
+			return nil
+		}
+		for split := strings.LastIndex(path, "."); split > 0; split = strings.LastIndex(path[:split], ".") {
+			if child, exists := node[path[:split]]; exists {
+				return rewriteQueryField(child, path[split+1:], convert)
+			}
+		}
+	}
+	return nil
+}
+
+func formatIndexAggregateCalendarRows(res *interfaces.Resource, params *interfaces.ResourceDataQueryParams, rows []map[string]any) error {
+	type calendarOutput struct {
+		fieldType string
+		interval  string
+	}
+	dates := make(map[string]string)
+	for _, property := range res.SchemaDefinition {
+		if property != nil && interfaces.DataType_HasDatePart(property.Type) {
+			dates[property.Name] = property.Type
+		}
+	}
+	outputs := make(map[string]calendarOutput, len(params.GroupBy)+1)
+	for _, group := range params.GroupBy {
+		if group == nil {
+			continue
+		}
+		fieldType := dates[group.Property]
+		if fieldType != "" {
+			outputs[group.OutputName()] = calendarOutput{fieldType: fieldType, interval: group.CalendarInterval}
+		}
+	}
+	if metric := params.Aggregation; metric != nil && (metric.Aggr == "min" || metric.Aggr == "max") && dates[metric.Property] != "" {
+		outputs[params.AggregateOutputAlias()] = calendarOutput{fieldType: dates[metric.Property]}
+	}
+	if len(outputs) == 0 {
+		return nil
+	}
+	dateLocation, _ := common.ServerLocation()
+	for _, row := range rows {
+		for name, output := range outputs {
+			value := row[name]
+			if value == nil {
+				continue
+			}
+			var instant time.Time
+			var ok bool
+			if text, isText := value.(string); isText && res.Category != interfaces.ResourceCategoryIndex {
+				if output.fieldType == interfaces.DataType_Date {
+					var err error
+					instant, err = time.Parse(time.DateOnly, text)
+					ok = err == nil
+				} else {
+					instant, ok = index.ParseRFC3339DateTime(text)
+				}
+			} else {
+				instant, ok = parseIndexResultEpoch(fmt.Sprint(value))
+			}
+			if !ok {
+				return fmt.Errorf("invalid date-time result for field %q", name)
+			}
+			if output.interval != "" || output.fieldType == interfaces.DataType_Date {
+				location := dateLocation
+				if output.fieldType == interfaces.DataType_Date {
+					location = time.UTC
+				}
+				result, err := formatIndexDateBucket(instant, location, output.interval)
+				if output.fieldType == interfaces.DataType_Date && errors.Is(err, index.ErrDateYearOutOfRange) {
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("format date result field %q: %w", name, err)
+				}
+				row[name] = result
+				continue
+			}
+			result, err := common.DateTimeInLocation(instant, dateLocation, false)
+			if err != nil {
+				return fmt.Errorf("format date-time result field %q: %w", name, err)
+			}
+			row[name] = common.MillisTime{Time: result}
+		}
+	}
+	return nil
+}
+
+func formatIndexDateBucket(instant time.Time, location *time.Location, interval string) (any, error) {
+	date, err := index.DateInLocation(instant, location)
+	if err != nil {
+		return nil, err
+	}
+	switch interval {
+	case interfaces.CALENDAR_UNIT_MINUTE:
+		return date.Format(common.CalendarBucketMinuteLayout), nil
+	case interfaces.CALENDAR_UNIT_HOUR:
+		return date.Format(common.CalendarBucketHourLayout), nil
+	case interfaces.CALENDAR_UNIT_DAY, interfaces.CALENDAR_UNIT_WEEK:
+		return date.Format(time.DateOnly), nil
+	case interfaces.CALENDAR_UNIT_MONTH:
+		return fmt.Sprintf("%04d-%02d", date.Year(), date.Month()), nil
+	case interfaces.CALENDAR_UNIT_QUARTER:
+		quarter := (int(date.Month())-1)/3 + 1
+		return fmt.Sprintf("%04d-Q%d", date.Year(), quarter), nil
+	case interfaces.CALENDAR_UNIT_YEAR:
+		return fmt.Sprintf("%04d", date.Year()), nil
+	default:
+		return date, nil
+	}
+}
+
+// IndexCalendarProperties 按物理字段名提供日期字段的索引读取属性。
+func IndexCalendarProperties(res *interfaces.Resource, output []string) map[string]*interfaces.Property {
+	if res.Category != interfaces.ResourceCategoryIndex {
+		return index.TemporalResultProperties(res.SchemaDefinition, output)
+	}
+	var properties map[string]*interfaces.Property
+	var mapping map[string]interfaces.IndexFieldMeta
+	for _, property := range res.SchemaDefinition {
+		if property == nil || !isIndexCalendarField(property.Type) {
+			continue
+		}
+		if len(output) > 0 && !slices.ContainsFunc(output, func(name string) bool {
+			return property.Name == name || strings.HasPrefix(property.Name, name+".")
+		}) {
+			continue
+		}
+		if properties == nil {
+			properties = make(map[string]*interfaces.Property)
+			var err error
+			mapping, err = index.FieldMetadata(res)
+			if err != nil {
+				return nil
+			}
+			addIndexSubFields(mapping)
+		}
+		name := property.OriginalName
+		if name == "" {
+			name = property.Name
+		}
+		targetName := name
+		target := property
+		if property.OriginalType == "alias" {
+			if path, _ := property.Attributes["path"].(string); path != "" {
+				targetName = path
+			}
+			if resolved := exactMatchProperty(name, res.SchemaDefinition); resolved != nil {
+				target = resolved
+			}
+		}
+		nativeType, attributes := target.OriginalType, target.Attributes
+		if field, exists := mapping[targetName]; exists {
+			if nativeType == "alias" {
+				// 未发布的别名目标只有 mapping 元数据。
+				attributes = field.Attributes
+			}
+			nativeType = field.Type
+		}
+		// 别名目标缺失时，无法用默认格式解释结果中的数字。
+		if nativeType == "alias" || nativeType != "" &&
+			nativeType != "date" && nativeType != "date_nanos" {
+			continue
+		}
+		resolved := properties[targetName]
+		if resolved == nil {
+			field := *target
+			field.OriginalName = targetName
+			field.OriginalType = nativeType
+			field.Attributes = maps.Clone(attributes)
+			resolved = &field
+			properties[targetName] = resolved
+		}
+		properties[name] = resolved
+	}
+	return properties
+}
+
+func isIndexCalendarField(fieldType string) bool {
+	return fieldType == interfaces.DataType_Datetime || fieldType == interfaces.DataType_Timestamp
+}
+
+func parseIndexResultEpoch(text string) (time.Time, bool) {
+	if millis, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return time.UnixMilli(millis), true
+	}
+	// OpenSearch 的日期聚合结果可能包含小数毫秒或科学计数法。
+	millis, err := decimal.NewFromString(text)
+	if err != nil || millis.Exponent() < -64 || millis.Exponent() > 18 {
+		return time.Time{}, false
+	}
+	whole := millis.BigInt()
+	if !whole.IsInt64() {
+		return time.Time{}, false
+	}
+	fraction := millis.Sub(decimal.NewFromBigInt(whole, 0)).Shift(6).IntPart()
+	return time.UnixMilli(whole.Int64()).Add(time.Duration(fraction)), true
 }

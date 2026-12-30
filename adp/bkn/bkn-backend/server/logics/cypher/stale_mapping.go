@@ -42,6 +42,13 @@ func (s *cypherQueryService) explainSourceFailure(ctx context.Context, compiled 
 		httpErr.ErrorCode != berrors.BknBackend_Cypher_InvalidParameter) {
 		return err
 	}
+	// A failure already given a reason keeps it, whichever reason it is: the
+	// reason is what the caller acts on, and a stale mapping elsewhere in the
+	// plan did not cause it. A failure a stale mapping may explain, such as a
+	// column the data source does not have, is therefore given no reason.
+	if reason, _ := httpErr.Metadata["reason"].(string); reason != "" {
+		return err
+	}
 	stale := s.staleMappings(ctx, compiled)
 	if len(stale) == 0 {
 		return err

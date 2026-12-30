@@ -37,6 +37,11 @@ Rules:
   is always 200 and errors can only be expressed by error frames.
 - **Retry transient errors first.** Upstream 429/502/503/504 use backoff retries through `sleep_before_retry`;
   report the error only after retries are exhausted. 4xx parameter errors are not retried.
+- **Adapt to upstreams that refuse what the gateway adds.** `OtherClient` always sends `top_k`, the two penalties,
+  and, when a caller sets the thinking mode, `thinking`. When a 400/422 names one of them as unknown, the request is
+  resent without it; a penalty other than 0 is never dropped. When Gemini reports a missing `thought_signature`,
+  tool calls without one get Google's placeholder value. What worked is remembered per upstream URL and model until
+  the process restarts.
 
 The compatibility surface also covers the framework layer. Request bodies rejected by pydantic use FastAPI's
 `RequestValidationError` handler and are converted by path into OpenAI error bodies in `_is_openai_compat` inside
@@ -48,6 +53,26 @@ Internal envelopes, including parameter validation, permission, and quota errors
 lands in OpenAI's `code` field, preserving the machine-readable identity.
 
 Regression tests are in `app/test/test_openai_error.py` and `app/test/test_llm_error_contract.py`.
+
+## Model Request Metering Receipts
+
+Internal callers can provide `x-bkn-model-client-request-id` and
+`x-bkn-model-agent-task-id` as UUIDs. The gateway responds with
+`x-bkn-model-request-id`, allocated using the existing metering ID generator.
+The first metering message for that request uses this ID as its `conf_id`.
+The request-start and metering events link the client, Agent task and gateway
+IDs, including subsequent metering entries and whether each entry was queued.
+The gateway ID remains available for failed responses when the gateway creates
+a response. Usage and queue delivery may still be unavailable.
+
+Request-level reconciliation uses the metering transport record and the
+gateway audit events. The Model Manager aggregates usage in its billing table,
+so an individual request ID may be absent from that table.
+
+Gateways sharing a metering store need distinct Snowflake worker identities.
+The optional environment variables `MF_MODEL_SNOWFLAKE_DATACENTER_ID` and
+`MF_MODEL_SNOWFLAKE_WORKER_ID` each accept integers from 0 to 31 and default
+to 1.
 
 ## Optional Streaming Usage
 

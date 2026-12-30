@@ -181,7 +181,7 @@ func planEvidenceRead(plan *Plan, dialect Dialect, defaultLimit int64) (*graphRe
 		case column.Graph != nil && planGraphCollects(column.Graph):
 		case column.Graph != nil:
 			keys.addColumn(column)
-		case column.Expression == nil && column.Aggregate == nil:
+		case column.Expression == nil && column.Aggregate == nil && column.Table != carriedTable:
 			// A returned property is a key, and keeps its alias in the
 			// derived table too, which ORDER BY may name.
 			keys.add(column.Table, column.Column)
@@ -345,13 +345,13 @@ func assembleGraphRows(plan *Plan, read *graphRead, entries []map[string]any) ([
 		if !read.paged {
 			// Nothing beside collect: one conclusion, which SKIP and
 			// LIMIT apply to as they would to any result row.
-			return finishRows(plan, rows, read.conclusionLimit, false)
+			return finishRows(plan, rows, read.conclusionLimit, false, nil)
 		}
 		// The statement chose and paged the conclusions; grouping them is
 		// all that is left.
 		grouped := *plan
 		grouped.Skip, grouped.Limit = nil, nil
-		result, _, err := finishRows(&grouped, rows, -1, false)
+		result, _, err := finishRows(&grouped, rows, -1, false, nil)
 		if err != nil {
 			return nil, false, err
 		}

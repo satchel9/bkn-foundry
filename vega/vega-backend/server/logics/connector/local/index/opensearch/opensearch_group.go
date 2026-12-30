@@ -15,7 +15,6 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/comm-go/jsoncodec"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
-	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/logics/filter_condition"
 	"github.com/shopspring/decimal"
 )
 
@@ -25,10 +24,31 @@ const (
 	groupedTimeout    = 30 * time.Second
 )
 
+// compositeGroupSource 共用普通分组和精确去重的日历分桶规则。
+func compositeGroupSource(position int, group *interfaces.GroupByItem, field string,
+	schema []*interfaces.Property) (map[string]any, error) {
+	definition := map[string]any{"field": field, "missing_bucket": true}
+	kind := "terms"
+	if group.CalendarInterval != "" {
+		property := findPropertyByName(group.Property, schema)
+		kind = "date_histogram"
+		definition["calendar_interval"] = group.CalendarInterval
+		if isIndexCalendarField(property.Type) {
+			location, err := common.ServerLocation()
+			if err != nil {
+				return nil, interfaces.NewServerTimeZoneError()
+			}
+			definition["time_zone"] = location.String()
+		}
+	}
+	return map[string]any{strconv.Itoa(position): map[string]any{kind: definition}}, nil
+}
+
 // executeGroupedQuery 在同一快照上枚举已有分组。NULL 键由引擎直接返回，不使用替代值。
 // 聚合值排序需要所有分组；先完成扫描和 HAVING，再执行稳定排序与业务分页。
-func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName string, resource *interfaces.Resource,
-	params *interfaces.ResourceDataQueryParams, query, metric map[string]any) (*interfaces.ResourceDataQueryResult, error) {
+func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName string,
+	params *interfaces.ResourceDataQueryParams, query, metric map[string]any, docValues *docValueFields) (*interfaces.ResourceDataQueryResult, error) {
+	resource := docValues.resource
 	alias := params.AggregateOutputAlias()
 	timeout := groupedTimeout
 	if params.Timeout > 0 && params.Timeout < timeout {
@@ -47,39 +67,32 @@ func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName
 	for _, field := range resource.SchemaDefinition {
 		fields[field.Name] = field
 	}
-	seen := make(map[string]bool, len(params.GroupBy))
+	groupFields := make(map[string]bool, len(params.GroupBy))
 	for i, group := range params.GroupBy {
-		if seen[group.Property] {
-			return nil, interfaces.NewConditionBuildError("duplicate group_by field %q", group.Property)
+		name := group.OutputName()
+		if groupFields[name] {
+			return nil, interfaces.NewConditionBuildError("duplicate group_by field %q", name)
 		}
-		seen[group.Property] = true
-		if alias != "" && group.Property == alias {
+		groupFields[name] = true
+		if alias != "" && name == alias {
 			return nil, interfaces.NewConditionBuildError("aggregate alias must not shadow a group_by field")
 		}
-		field, err := c.exactMatchFieldName(group.Property, resource.SchemaDefinition)
+		field, err := c.resolveDocValueField(group.Property, docValues)
 		if err != nil {
 			return nil, err
 		}
-		definition := map[string]any{"field": field, "missing_bucket": true}
-		kind := "terms"
-		if group.CalendarInterval != "" {
-			kind = "date_histogram"
-			definition["calendar_interval"] = group.CalendarInterval
+		source, err := compositeGroupSource(i, group, field.name, resource.SchemaDefinition)
+		if err != nil {
+			return nil, err
 		}
-		sources = append(sources, map[string]any{strconv.Itoa(i): map[string]any{kind: definition}})
+		sources = append(sources, source)
 	}
-	for _, field := range params.Sort {
-		if !seen[field.Field] && (alias == "" || field.Field != alias && field.Field != "__value") {
-			return nil, interfaces.NewConditionBuildError("sort field %q is not a group or aggregate output", field.Field)
-		}
+
+	if err := validateAggregateSortFields(params.Sort, groupFields, alias); err != nil {
+		return nil, err
 	}
 	var havingParams map[string]any
-	metricField := filter_condition.HavingTemporalField(params, fields)
-	if agg := params.Aggregation; agg != nil && (agg.Aggr == "sum" || agg.Aggr == "min" || agg.Aggr == "max") {
-		if field := fields[agg.Property]; field != nil && field.Type == interfaces.DataType_Decimal {
-			metricField = field
-		}
-	}
+	metricField := indexHavingField(params, fields)
 	decimalMetric := metricField != nil && metricField.Type == interfaces.DataType_Decimal
 	var decimalScale int32
 	if decimalMetric {
@@ -188,7 +201,7 @@ func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName
 				case json.Number:
 					value = json.Number(strings.Clone(string(v)))
 				}
-				row[cfg.Property] = value
+				row[cfg.OutputName()] = value
 			}
 			var value any
 			if params.Aggregation != nil {
@@ -277,7 +290,8 @@ func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName
 			}
 		}
 		for _, group := range params.GroupBy {
-			if comparison := compareAggregationValues(rows[i][group.Property], rows[j][group.Property]); comparison != 0 {
+			name := group.OutputName()
+			if comparison := compareAggregationValues(rows[i][name], rows[j][name]); comparison != 0 {
 				return comparison < 0
 			}
 		}
@@ -291,7 +305,24 @@ func (c *OpenSearchConnector) executeGroupedQuery(ctx context.Context, indexName
 	if err := ctx.Err(); err != nil {
 		return nil, interfaces.NewQueryExecutionBudgetError("group_aggregation_time", err)
 	}
-	return &interfaces.ResourceDataQueryResult{Entries: rows, TotalCount: total, IsApproximate: params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct"}, nil
+	return &interfaces.ResourceDataQueryResult{
+		Entries:       rows,
+		TotalCount:    total,
+		IsApproximate: params.Aggregation != nil && params.Aggregation.Aggr == "count_distinct",
+		IsSorted:      len(params.Sort) > 0,
+	}, nil
+}
+
+func validateAggregateSortFields(sortFields []*interfaces.SortField, groupFields map[string]bool, alias string) error {
+	for _, field := range sortFields {
+		if field == nil {
+			return interfaces.NewConditionBuildError("sort items must be objects")
+		}
+		if !groupFields[field.Field] && (alias == "" || field.Field != alias && field.Field != "__value") {
+			return interfaces.NewConditionBuildError("sort field %q is not a group or aggregate output", field.Field)
+		}
+	}
+	return nil
 }
 
 func compositeGroupKey(key map[string]any, dimensions int) ([]any, error) {

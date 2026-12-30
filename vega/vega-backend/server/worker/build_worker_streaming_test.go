@@ -19,6 +19,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/common"
 	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces"
 	vmock "github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/interfaces/mock"
+	"github.com/openbkn-ai/bkn-foundry/vega/vega-backend/server/testutil"
 )
 
 func TestStreamingBuildWorkerRun(t *testing.T) {
@@ -34,7 +35,7 @@ func TestStreamingBuildWorkerRun(t *testing.T) {
 		task := &interfaces.BuildTask{
 			ID: "t1", ResourceID: "r1", Status: interfaces.BuildTaskStatusPending, Creator: creator,
 		}
-		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{ID: "r1", CatalogID: "c1"}, nil)
+		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "r1"}, CatalogID: "c1"}, nil)
 
 		var gotAccount interfaces.AccountInfo
 		var hasAccount bool
@@ -78,8 +79,8 @@ func TestStreamingBuildWorkerRun(t *testing.T) {
 		connector.EXPECT().DecodeTableMeta(gomock.Any()).Return(nil, errors.New("incomplete table metadata"))
 		worker := &streamingBuildWorker{cf: cf, bts: bts, rs: rs, cs: cs, lim: vmock.NewMockLocalIndexManager(ctrl)}
 		task := &interfaces.BuildTask{ID: "t1", ResourceID: "r1", Status: interfaces.BuildTaskStatusPending}
-		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{ID: "r1", CatalogID: "c1", Category: interfaces.ResourceCategoryTable, SourceIdentifier: "`app`.`orders`"}, nil)
-		cs.EXPECT().InternalGetByID(gomock.Any(), "c1", true).Return(&interfaces.Catalog{ID: "c1", Enabled: true, ConnectorType: "mysql", ConnectorCfg: interfaces.ConnectorConfig{"databases": []string{"app"}}}, nil)
+		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "r1"}, CatalogID: "c1", Category: interfaces.ResourceCategoryTable, SourceIdentifier: "`app`.`orders`"}, nil)
+		cs.EXPECT().InternalGetByID(gomock.Any(), "c1", true).Return(&interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "c1"}, Enabled: true, ConnectorType: "mysql", ConnectorCfg: interfaces.ConnectorConfig{"databases": []string{"app"}}}, nil)
 		bts.EXPECT().InternalMarkFailed(gomock.Any(), nil, "t1", "incomplete table metadata", nil).Return(true, nil)
 		require.NoError(t, worker.Run(context.Background(), task))
 	})
@@ -94,12 +95,12 @@ func TestStreamingBuildWorkerRun(t *testing.T) {
 		task := &interfaces.BuildTask{
 			ID: "t1", ResourceID: "r1", Status: interfaces.BuildTaskStatusPending,
 		}
-		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{ID: "r1", CatalogID: "c1"}, nil)
+		rs.EXPECT().InternalGetByID(gomock.Any(), nil, "r1").Return(&interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "r1"}, CatalogID: "c1"}, nil)
 		cs.EXPECT().InternalGetByID(gomock.Any(), "c1", true).Return(&interfaces.Catalog{
-			ID:            "c1",
-			Enabled:       true,
-			ConnectorType: "postgresql",
-			ConnectorCfg:  interfaces.ConnectorConfig{},
+			EntityMetadata: interfaces.EntityMetadata{ID: "c1"},
+			Enabled:        true,
+			ConnectorType:  "postgresql",
+			ConnectorCfg:   interfaces.ConnectorConfig{},
 		}, nil)
 		bts.EXPECT().InternalMarkFailed(gomock.Any(), nil, "t1", "PostgreSQL streaming build requires connector_config.database", nil).
 			Return(true, nil)
@@ -152,7 +153,7 @@ func TestGetKafkaKeyValuesUsesConfiguredDocumentIDFields(t *testing.T) {
 	values, err := getKafkaKeyValues([]string{"id", "payload"}, map[string]any{
 		"id":      1,
 		"payload": map[string]any{"region": "cn"},
-	})
+	}, []*interfaces.Property{{Name: "id", OriginalName: "id"}, {Name: "payload", OriginalName: "payload"}})
 
 	require.NoError(t, err)
 	assert.Equal(t, []interfaces.KeyValue{
@@ -161,15 +162,20 @@ func TestGetKafkaKeyValuesUsesConfiguredDocumentIDFields(t *testing.T) {
 	}, values)
 }
 
-func TestFilterBuildDocumentFieldsExcludesUnsupportedFields(t *testing.T) {
-	document := filterBuildDocumentFields(
+func TestProjectStreamingFieldsExcludesUnsupportedFields(t *testing.T) {
+	document := projectStreamingFields(
 		map[string]any{
 			"id":         2,
 			"title":      "created",
 			"attachment": []byte("blob"),
 			"metadata":   []string{"a", "b"},
 		},
-		[]string{"id", "title"},
+		buildIndexableSchema([]*interfaces.Property{
+			{Name: "id", OriginalName: "id", Type: interfaces.DataType_Integer},
+			{Name: "title", OriginalName: "title", Type: interfaces.DataType_String},
+			{Name: "attachment", OriginalName: "attachment", Type: interfaces.DataType_Binary},
+			{Name: "metadata", OriginalName: "metadata", Type: interfaces.DataType_Other},
+		}),
 	)
 
 	assert.Equal(t, map[string]any{"id": 2, "title": "created"}, document)
@@ -195,9 +201,61 @@ func TestHandleCreateOperationExcludesUnsupportedFields(t *testing.T) {
 		"index-1",
 		buildTask,
 		&embeddingPipeline{},
-		[]string{"id", "title"},
+		[]*interfaces.Property{{Name: "id", OriginalName: "id"}, {Name: "title", OriginalName: "title"}},
 		nil,
 		nil))
+}
+
+func TestStreamingBuildUsesSourceColumnsForRenamedProperties(t *testing.T) {
+	for _, documentKey := range []string{"id", "order_id"} {
+		t.Run(documentKey, func(t *testing.T) {
+			lim := vmock.NewMockLocalIndexManager(gomock.NewController(t))
+			worker := &streamingBuildWorker{lim: lim}
+			task := &interfaces.BuildTask{IndexConfig: &interfaces.BuildTaskIndexConfig{
+				IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{documentKey}},
+			}}
+			schema := []*interfaces.Property{
+				{Name: documentKey, OriginalName: "id", Type: interfaces.DataType_Integer},
+				{Name: "order_time", OriginalName: "source_time", Type: interfaces.DataType_Time},
+				{Name: "event_at", OriginalName: "source_event_at", Type: interfaces.DataType_Datetime},
+				{Name: "order_label", OriginalName: "source_label", Type: interfaces.DataType_String},
+				{Name: "order_payload", OriginalName: "source_payload", Type: interfaces.DataType_Json},
+			}
+			temporalFields := buildTemporalFields(schema)
+			var eventSchema map[string]any
+			require.NoError(t, jsoncodec.Unmarshal([]byte(`{"fields":[{"field":"after","fields":[
+				{"field":"source_time","name":"io.debezium.time.MicroTime"},
+				{"field":"source_event_at","name":"io.debezium.time.MicroTimestamp"},
+				{"field":"order_time","name":"io.debezium.time.NanoTime"}
+			]}]}`), &eventSchema))
+			docID, err := generateDocumentID([]interfaces.KeyValue{{Key: documentKey, Value: 2}})
+			require.NoError(t, err)
+			lim.EXPECT().IndexDocuments(gomock.Any(), "index", []interfaces.DocumentWrite{{ID: docID, Document: map[string]any{
+				documentKey: 2, "order_time": "12:00:00.123456", "order_label": "first",
+				"event_at":      "2024-01-01T00:00:00.123456Z",
+				"order_payload": map[string]any{"enabled": true},
+			}}}).DoAndReturn(successfulIndexDocuments)
+			after := map[string]any{"id": 2, "source_time": json.Number("43200123456"), "source_event_at": json.Number("1704067200123456"), "source_label": "first", "source_payload": `{"enabled":true}`}
+			require.NoError(t, worker.handleCreateOperation(t.Context(), map[string]any{"id": 2}, after,
+				"index", task, &embeddingPipeline{}, schema, temporalFields, eventSchema))
+			assert.Equal(t, json.Number("43200123456"), after["source_time"])
+
+			updatedID, err := generateDocumentID([]interfaces.KeyValue{{Key: documentKey, Value: 3}})
+			require.NoError(t, err)
+			gomock.InOrder(
+				lim.EXPECT().IndexDocuments(gomock.Any(), "index", []interfaces.DocumentWrite{{ID: updatedID, Document: map[string]any{
+					documentKey: 3, "order_time": "12:00:00.123456", "order_label": "updated",
+					"event_at": "2024-01-01T00:00:00.123457Z",
+				}}}).DoAndReturn(successfulIndexDocuments),
+				lim.EXPECT().DeleteDocument(gomock.Any(), "index", docID).Return(nil),
+				lim.EXPECT().DeleteDocument(gomock.Any(), "index", updatedID).Return(nil),
+			)
+			updated := map[string]any{"id": 3, "source_time": json.Number("43200123456"), "source_event_at": json.Number("1704067200123457"), "source_label": "updated"}
+			require.NoError(t, worker.handleUpdateOperation(t.Context(), map[string]any{"id": 2}, updated,
+				"index", task, &embeddingPipeline{}, schema, temporalFields, eventSchema))
+			require.NoError(t, worker.handleDeleteOperation(t.Context(), map[string]any{"id": 3}, "index", task, schema))
+		})
+	}
 }
 
 func TestHandleUpdateOperationWritesReplacementBeforeDeletingOldDocument(t *testing.T) {
@@ -229,7 +287,7 @@ func TestHandleUpdateOperationWritesReplacementBeforeDeletingOldDocument(t *test
 		"index-1",
 		buildTask,
 		&embeddingPipeline{},
-		[]string{"id", "title"},
+		[]*interfaces.Property{{Name: "id", OriginalName: "id"}, {Name: "title", OriginalName: "title"}},
 		nil,
 		nil))
 }
@@ -260,7 +318,7 @@ func TestHandleUpdateOperationExcludesUnsupportedFields(t *testing.T) {
 		"index-1",
 		buildTask,
 		&embeddingPipeline{},
-		[]string{"id"},
+		[]*interfaces.Property{{Name: "id", OriginalName: "id"}},
 		nil,
 		nil))
 }
@@ -285,7 +343,7 @@ func TestHandleUpdateOperationKeepsOldDocumentWhenReplacementWriteFails(t *testi
 			if requestFailure {
 				lim.EXPECT().IndexDocuments(gomock.Any(), "index-1", []interfaces.DocumentWrite{{ID: newID, Document: map[string]any{"id": 2}}}).Return(nil, errors.New("write failed"))
 			} else {
-				lim.EXPECT().IndexDocuments(gomock.Any(), "index-1", []interfaces.DocumentWrite{{ID: newID, Document: map[string]any{"id": 2}}}).Return([]interfaces.DocumentWriteResult{{ID: newID, Status: 503}}, nil)
+				lim.EXPECT().IndexDocuments(gomock.Any(), "index-1", []interfaces.DocumentWrite{{ID: newID, Document: map[string]any{"id": 2}}}).Return([]interfaces.DocumentWriteResult{{ID: newID, Status: 503, Retryable: true}}, nil)
 			}
 
 			err = worker.handleUpdateOperation(
@@ -295,13 +353,14 @@ func TestHandleUpdateOperationKeepsOldDocumentWhenReplacementWriteFails(t *testi
 				"index-1",
 				buildTask,
 				&embeddingPipeline{},
-				[]string{"id"},
+				[]*interfaces.Property{{Name: "id", OriginalName: "id"}},
 				nil,
 				nil)
 			if requestFailure {
 				require.ErrorContains(t, err, "write failed")
 			} else {
 				require.ErrorContains(t, err, "failed with status 503")
+				assert.NotErrorIs(t, err, errPermanentIndexWrite)
 			}
 		})
 	}
@@ -312,9 +371,9 @@ func TestBuildConnectorConfigUsesCaptureDatabase(t *testing.T) {
 
 	t.Run("uses database include list for MySQL", func(t *testing.T) {
 		config := worker.buildConnectorConfig("build-c1", &interfaces.Catalog{
-			ID:            "c1",
-			ConnectorType: "mysql",
-			ConnectorCfg:  interfaces.ConnectorConfig{},
+			EntityMetadata: interfaces.EntityMetadata{ID: "c1"},
+			ConnectorType:  "mysql",
+			ConnectorCfg:   interfaces.ConnectorConfig{},
 		}, "app,analytics", "")
 
 		assert.Equal(t, "app,analytics", config["config"].(map[string]any)["database.include.list"])
@@ -322,9 +381,9 @@ func TestBuildConnectorConfigUsesCaptureDatabase(t *testing.T) {
 
 	t.Run("uses connection database for PostgreSQL", func(t *testing.T) {
 		config := worker.buildConnectorConfig("build-c1", &interfaces.Catalog{
-			ID:            "c1",
-			ConnectorType: "postgresql",
-			ConnectorCfg:  interfaces.ConnectorConfig{},
+			EntityMetadata: interfaces.EntityMetadata{ID: "c1"},
+			ConnectorType:  "postgresql",
+			ConnectorCfg:   interfaces.ConnectorConfig{},
 		}, "app", "")
 
 		assert.Equal(t, "app", config["config"].(map[string]any)["database.dbname"])
@@ -340,6 +399,9 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 				{"io.debezium.time.NanoTime", "43200123456789", "12:00:00.123456789"},
 			} {
 				t.Run(operation+"/"+tc.logicalType, func(t *testing.T) {
+					if !testutil.RunInTimeZone(t, "America/Los_Angeles") {
+						return
+					}
 					var event map[string]any
 					require.NoError(t, jsoncodec.Unmarshal([]byte(`{"schema":{"fields":[{"field":"before","fields":[{"field":"clock","name":"unknown"}]},{"field":"after","fields":[{"field":"clock","name":"`+tc.logicalType+`"},{"field":"day","name":"io.debezium.time.Date"}]}]},"payload":{"after":{"id":2,"clock":`+tc.raw+`,"day":20745}}}`), &event))
 					after := event["payload"].(map[string]any)["after"].(map[string]any)
@@ -349,11 +411,18 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 					id, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: json.Number("2")}})
 					require.NoError(t, err)
 					lim.EXPECT().IndexDocuments(gomock.Any(), "index", []interfaces.DocumentWrite{{ID: id, Document: map[string]any{"id": json.Number("2"), "clock": tc.want, "day": "2026-10-19"}}}).DoAndReturn(successfulIndexDocuments)
-					fields := []*interfaces.Property{{Name: "clock", Type: interfaces.DataType_Time}, {Name: "day", Type: interfaces.DataType_Date}}
+					fields := []*interfaces.Property{
+						{Name: "id", OriginalName: "id"},
+						{Name: "clock", OriginalName: "clock", Type: interfaces.DataType_Time},
+						{Name: "day", OriginalName: "day", Type: interfaces.DataType_Date},
+					}
+					temporalFields := buildTemporalFields(fields)
 					if operation == "create" {
-						err = worker.handleCreateOperation(context.Background(), map[string]any{"id": json.Number("2")}, after, "index", task, &embeddingPipeline{}, []string{"id", "clock", "day"}, fields, event["schema"])
+						err = worker.handleCreateOperation(context.Background(), map[string]any{"id": json.Number("2")}, after,
+							"index", task, &embeddingPipeline{}, fields, temporalFields, event["schema"])
 					} else {
-						err = worker.handleUpdateOperation(context.Background(), map[string]any{"id": json.Number("2")}, after, "index", task, &embeddingPipeline{}, []string{"id", "clock", "day"}, fields, event["schema"])
+						err = worker.handleUpdateOperation(context.Background(), map[string]any{"id": json.Number("2")}, after,
+							"index", task, &embeddingPipeline{}, fields, temporalFields, event["schema"])
 					}
 					require.NoError(t, err)
 					assert.Equal(t, json.Number(tc.raw), after["clock"])
@@ -389,7 +458,7 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 				lim := vmock.NewMockLocalIndexManager(gomock.NewController(t))
 				worker := &streamingBuildWorker{lim: lim}
 				task := &interfaces.BuildTask{IndexConfig: &interfaces.BuildTaskIndexConfig{IndexConfigContract: interfaces.IndexConfigContract{PrimaryKeyFields: []string{"id"}}}}
-				schema := []*interfaces.Property{{Name: "payload", Type: tc.fieldType}}
+				schema := []*interfaces.Property{{Name: "id", OriginalName: "id"}, {Name: "payload", OriginalName: "payload", Type: tc.fieldType}}
 				after := map[string]any{"id": 2, "payload": tc.value}
 				if !tc.invalid {
 					docID, err := generateDocumentID([]interfaces.KeyValue{{Key: "id", Value: 2}})
@@ -403,9 +472,9 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 				}
 				var err error
 				if operation == "create" {
-					err = worker.handleCreateOperation(context.Background(), map[string]any{"id": 2}, after, "index", task, &embeddingPipeline{}, []string{"id", "payload"}, schema, nil)
+					err = worker.handleCreateOperation(context.Background(), map[string]any{"id": 2}, after, "index", task, &embeddingPipeline{}, schema, nil, nil)
 				} else {
-					err = worker.handleUpdateOperation(context.Background(), map[string]any{"id": 1}, after, "index", task, &embeddingPipeline{}, []string{"id", "payload"}, schema, nil)
+					err = worker.handleUpdateOperation(context.Background(), map[string]any{"id": 1}, after, "index", task, &embeddingPipeline{}, schema, nil, nil)
 				}
 				if tc.invalid {
 					require.ErrorContains(t, err, `field "payload"`)
@@ -424,7 +493,8 @@ func TestStreamingHandlersNormalizeDocuments(t *testing.T) {
 		require.NoError(t, err)
 		lim.EXPECT().IndexDocuments(gomock.Any(), "index", []interfaces.DocumentWrite{{ID: id, Document: map[string]any{"clock": "12:00:00.1"}}}).DoAndReturn(successfulIndexDocuments)
 		after := map[string]any{"clock": "12:00:00.100"}
-		require.NoError(t, worker.handleUpdateOperation(context.Background(), map[string]any{"clock": "12:00:00.100"}, after, "index", task, &embeddingPipeline{}, []string{"clock"}, []*interfaces.Property{{Name: "clock", Type: interfaces.DataType_Time}}, nil))
+		schema := []*interfaces.Property{{Name: "clock", OriginalName: "clock", Type: interfaces.DataType_Time}}
+		require.NoError(t, worker.handleUpdateOperation(context.Background(), map[string]any{"clock": "12:00:00.100"}, after, "index", task, &embeddingPipeline{}, schema, nil, nil))
 		assert.Equal(t, "12:00:00.100", after["clock"])
 	})
 }
@@ -435,9 +505,9 @@ func TestStreamingBuildWorkerExecuteBuild(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ka := vmock.NewMockKafkaAccess(ctrl)
 		worker := &streamingBuildWorker{kafkaAccess: ka}
-		resource := &interfaces.Resource{ID: "r1", SourceIdentifier: "`app`.`orders`"}
+		resource := &interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{ID: "r1"}, SourceIdentifier: "`app`.`orders`"}
 		ka.EXPECT().CreateTopic(gomock.Any(), interfaces.BuildTopicPrefix+"-c1.app.orders").Return(errors.New("topic creation failed"))
-		err := worker.executeBuild(context.Background(), &interfaces.Catalog{ID: "c1"}, resource, &interfaces.BuildTask{ID: "t1"}, "index", "app", "app.orders")
+		err := worker.executeBuild(context.Background(), &interfaces.Catalog{EntityMetadata: interfaces.EntityMetadata{ID: "c1"}}, resource, &interfaces.BuildTask{ID: "t1"}, "index", "app", "app.orders", nil)
 		require.ErrorContains(t, err, "topic creation failed")
 	})
 }
@@ -448,7 +518,7 @@ func TestStreamingBuildWorkerBuildTableName(t *testing.T) {
 		cf := vmock.NewMockConnectorFactory(ctrl)
 		connector := vmock.NewMockTableConnector(ctrl)
 		cf.EXPECT().CreateConnectorInstance(gomock.Any(), "mysql", gomock.Any()).Return(connector, nil)
-		resource := &interfaces.Resource{Name: "business name", Schema: "app", SourceIdentifier: "`app`.`orders`", SourceMetadata: map[string]any{"schema": "app", "original_name": "app.orders", "original_description": "comment"}}
+		resource := &interfaces.Resource{EntityMetadata: interfaces.EntityMetadata{Name: "business name"}, Schema: "app", SourceIdentifier: "`app`.`orders`", SourceMetadata: map[string]any{"schema": "app", "original_name": "app.orders", "original_description": "comment"}}
 		connector.EXPECT().DecodeTableMeta(resource.SourceMetadata).Return(&interfaces.TableMeta{Name: "orders", Schema: "app", Database: "app", Description: "comment"}, nil)
 		connector.EXPECT().BuildOriginalName(&interfaces.TableMeta{Name: "orders", Schema: "app", Database: "app", Description: "comment"}).Return("app.orders")
 		got, err := (&streamingBuildWorker{cf: cf}).buildTableName(context.Background(), &interfaces.Catalog{ConnectorType: "mysql"}, resource)
@@ -498,6 +568,18 @@ func TestStreamingBuildWorkerBuildTableName(t *testing.T) {
 		require.ErrorContains(t, err, "decode table metadata")
 		assert.Empty(t, got)
 	})
+}
+
+func TestNormalizeCDCDocumentFields(t *testing.T) {
+	fields := []*interfaces.Property{{
+		Name: "recorded_at", OriginalName: "source_timestamp", Type: interfaces.DataType_Timestamp,
+		Attributes: map[string]any{"format": "epoch_millis"},
+	}}
+	value := json.Number("1704067200123")
+	document := map[string]any{"recorded_at": value}
+
+	require.NoError(t, normalizeCDCDocumentFields(document, fields, nil))
+	assert.Equal(t, value, document["recorded_at"])
 }
 
 func TestDebeziumAfterLogicalTypes(t *testing.T) {

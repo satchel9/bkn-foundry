@@ -41,6 +41,20 @@ func (m *MockOntologyManagerAccess) EXPECT() *MockOntologyManagerAccessMockRecor
 	return m.recorder
 }
 
+// GetAccountNames mocks base method.
+func (m *MockOntologyManagerAccess) GetAccountNames(ctx context.Context, accounts []*interfaces.AccountInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAccountNames", ctx, accounts)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GetAccountNames indicates an expected call of GetAccountNames.
+func (mr *MockOntologyManagerAccessMockRecorder) GetAccountNames(ctx, accounts any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAccountNames", reflect.TypeOf((*MockOntologyManagerAccess)(nil).GetAccountNames), ctx, accounts)
+}
+
 // GetActionType mocks base method.
 func (m *MockOntologyManagerAccess) GetActionType(ctx context.Context, knID, branch, atId string) (interfaces.ActionType, map[string]any, bool, error) {
 	m.ctrl.T.Helper()
@@ -133,6 +147,21 @@ func (m *MockOntologyManagerAccess) ListRelationTypes(ctx context.Context, knID,
 func (mr *MockOntologyManagerAccessMockRecorder) ListRelationTypes(ctx, knID, branch, query any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListRelationTypes", reflect.TypeOf((*MockOntologyManagerAccess)(nil).ListRelationTypes), ctx, knID, branch, query)
+}
+
+// MCPIgnoresLocalIndex mocks base method.
+func (m *MockOntologyManagerAccess) MCPIgnoresLocalIndex(ctx context.Context, knID string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MCPIgnoresLocalIndex", ctx, knID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// MCPIgnoresLocalIndex indicates an expected call of MCPIgnoresLocalIndex.
+func (mr *MockOntologyManagerAccessMockRecorder) MCPIgnoresLocalIndex(ctx, knID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MCPIgnoresLocalIndex", reflect.TypeOf((*MockOntologyManagerAccess)(nil).MCPIgnoresLocalIndex), ctx, knID)
 }
 
 // RunCypher mocks base method.

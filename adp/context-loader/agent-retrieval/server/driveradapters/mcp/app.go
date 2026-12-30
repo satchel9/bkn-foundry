@@ -22,6 +22,7 @@ import (
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/bkntrace"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/common"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/config"
+	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/infra/notification"
 	"github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/logics/kncypher"
 	logicsKlp "github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/logics/knlogicpropertyresolver"
 	logicsKqs "github.com/openbkn-ai/bkn-foundry/adp/context-loader/agent-retrieval/server/logics/knquerysubgraph"
@@ -141,17 +142,19 @@ func newMCPServerForProfile(
 	lifecycleClient *bkntrace.LifecycleClient, locale string, profile mcpProfile,
 ) (*server.MCPServer, *toolBuilder) {
 	localeBundle := loadMCPLocaleBundle(locale)
+	profile.locale = localeBundle.locale
 	b := newToolBuilder(localeBundle)
 
 	bknBackend := drivenadapters.NewBknBackendAccess()
 	schemaAccess := drivenadapters.NewObjectSchemaAccess()
-	guide := permissionguide.New(config.NewConfigLoader().PermissionRequest, schemaAccess, bknBackend)
+	guide := permissionguide.New(config.NewConfigLoader().PermissionRequest, schemaAccess, bknBackend,
+		permissionguide.WithPublisher(notification.Publisher()))
 
 	knSearchService := knsearch.NewKnSearchService()
 	b.add(toolKeySearchSchema, handleSearchSchema(knSearchService))
 	b.add(toolKeySearchInstance, handleSearchInstance(knSearchService, guide))
 
-	ontologyQuery := drivenadapters.NewOntologyQueryAccess()
+	ontologyQuery := drivenadapters.NewMCPOntologyQueryAccess()
 	b.add(toolKeyQueryObjectInstance, handleQueryObjectInstance(ontologyQuery, guide))
 
 	knQuerySubgraphService := logicsKqs.NewKnQuerySubgraphService()
@@ -189,6 +192,8 @@ func newMCPServerForProfile(
 		// Outermost of all, so it projects the result the guard completed.
 		options = append(options, server.WithToolHandlerMiddleware(compactResultMiddleware()))
 	}
+	// Inside the text projection, which keeps the text it finds.
+	options = append(options, server.WithToolHandlerMiddleware(shortSchemaMiddleware()))
 	if profile.strictArguments {
 		// Before the guard, so a refused call leaves no Operation.
 		options = append(options, server.WithToolHandlerMiddleware(compactArgumentsMiddleware(
@@ -218,6 +223,7 @@ func newMCPServerForProfile(
 		// network is refused before it records anything.
 		server.WithToolHandlerMiddleware(delegationScopeMiddleware()),
 		server.WithToolHandlerMiddleware(lifecycleToolMiddleware(lifecycleClient)),
+		server.WithToolHandlerMiddleware(repeatLimitMiddleware(managedRepeats)),
 		// Not just a listing filter. Since mcp-go v0.55.0 the filter also runs
 		// on tools/call, and a tool it drops is refused by mcp-go itself with
 		// the same error code and text an unknown tool gets. That is what makes
